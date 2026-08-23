@@ -1,0 +1,3 @@
+# Use a structured Task Plan as shared state
+
+Every task will have a Task Plan containing its goal, steps, dependencies, owners, status, and acceptance criteria; trivial tasks may use a single lightweight step. Only the Orchestrator may move tasks and steps through proposed, approved, running, blocked, failed, cancelled, completed, skipped, and explicit reopen transitions, while other roles return structured progress or change proposals. Interactive cross-file, dependency-changing, and high-risk plans require user approval, while lightweight plans proceed directly and headless evaluation may opt into automatic approval.

@@ -1,0 +1,65 @@
+# context-agent
+
+A structured multi-agent coding assistant built on the public Pi SDK.
+
+## Development
+
+Requires Node.js 22.19 or newer.
+
+```bash
+npm install
+npm run verify
+npm run build
+node dist/cli.js --help
+```
+
+Run interactively:
+
+```bash
+context-agent
+```
+
+Run one prompt:
+
+```bash
+context-agent --print "Summarize this repository"
+```
+
+The interactive product provides `/plan`, `/context`, `/memory`, `/agents`, `/runs`, `/shadow`, and `/sandbox`. Its complete governed feature set is enabled by default; ablation flags only subtract features during evaluation. Shadow Minds are low-frequency, asynchronous, bounded, read-only advisers. Only the Orchestrator judges task state, and material choices remain visible user control points. Product defaults mirror pi-shadow-mind (`low`, 300s Shadow timeout, 120s headless drain); evaluation uses a separate benchmark profile (`off`, 45s, at most two inspections, 240s drain). Use `/memory` for governed memory inspection, confirmation, correction, forgetting, revalidation, and export.
+
+Select a main model explicitly when running headless evaluations. Existing Pi credentials can be reused only through an explicit, provider-scoped import; normal startup never reads `~/.pi/agent`:
+
+```bash
+context-agent --import-pi-provider openai-codex
+context-agent --provider openai-codex --model gpt-5.6-sol --thinking high --print "Summarize this repository"
+```
+
+Stage 9 ablation, cross-session, and Terminal-Bench pilot fixtures are documented in [`evaluation/README.md`](./evaluation/README.md). Prepare and validate the benchmark without making model calls:
+
+```bash
+npm run benchmark:setup
+npm run benchmark:prepare
+npm run benchmark:check -- --auth-file "$HOME/.pi/agent/auth.json"
+npm run benchmark:install-smoke -- --auth-file "$HOME/.pi/agent/auth.json"
+```
+
+The model-backed pilot requires an additional explicit `--yes`; it is never started by normal tests.
+
+Normal event logs contain structured metadata without prompts or retrieved content bodies. Full debug events require explicit opt-in and can be purged immediately:
+
+```bash
+context-agent --debug
+context-agent --purge-debug
+```
+
+The product uses its own configuration and data directories and does not implicitly load `~/.pi/agent`. Guarded mode enforces host policies but is not a sandbox.
+
+For hard tool isolation, explicitly install the digest-pinned image and use Isolated mode:
+
+```bash
+docker pull node:22.19.0-bookworm-slim@sha256:4a4884e8a44826194dff92ba316264f392056cbe243dcc9fd3551e71cea02b90
+context-agent --isolated
+npm run smoke:isolated
+```
+
+Isolated mode keeps model requests and credentials on the host, mounts only the current workspace at `/workspace`, routes every model-callable file/process tool through a fresh Docker container, disables network by default, and fails closed. `--sandbox-network` enables network only for that run; `--sandbox-image IMAGE` selects another already-installed fixed image.

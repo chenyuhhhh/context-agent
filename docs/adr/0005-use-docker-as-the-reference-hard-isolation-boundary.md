@@ -1,0 +1,3 @@
+# Use Docker as the reference hard-isolation boundary
+
+The product exposes a supervised Guarded mode with host-side policy and an Isolated mode in which AgentSession and model calls remain on the host while every model-callable file and process tool is routed into one fresh Docker container with the real workspace mounted read-write at `/workspace`, host credentials excluded, and network disabled. Isolated mode fails closed when Docker is unavailable; images are pinned, trusted project images require approval tied to their digest, and otherwise a pinned base is used. The product records workspace state and resulting diff without unsafe automatic rollback, then destroys the container.

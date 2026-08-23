@@ -1,0 +1,3 @@
+# Protect role contracts from project configuration
+
+Before project trust, AGENTS.md, CLAUDE.md, and project resources are treated as attributed data rather than instructions. Trusted projects may provide constrained configuration and append project knowledge, but they cannot replace cognitive-role contracts, result protocols, credential exclusions, or host security policy; every role combines common base policy with its own independent contract rather than inheriting the Orchestrator identity. User-global guidance may extend visible built-in prompts without allowing repository-controlled content to redefine authority.

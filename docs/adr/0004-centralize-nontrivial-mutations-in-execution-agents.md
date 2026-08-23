@@ -1,0 +1,3 @@
+# Centralize nontrivial mutations in Execution Agents
+
+The Orchestrator retains every capability but may directly perform only one atomic one-file mutation per user task; its direct shell use is limited to inspection, build, and verification rather than dependency installation or source mutation. Up to two Research runs may overlap, but an Execution run is globally exclusive and starts only after delegated research settles; up to two read-only Shadows may overlap it. Cross-file and otherwise nontrivial mutations are therefore delegated synchronously to a single active mutation owner, trading latency for repeatable orchestration and conflict control.

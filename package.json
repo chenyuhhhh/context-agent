@@ -1,0 +1,53 @@
+{
+  "name": "context-agent",
+  "version": "0.1.0",
+  "description": "A structured multi-agent coding assistant built on the Pi SDK",
+  "type": "module",
+  "license": "MIT",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "context-agent": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "evaluation",
+    "CONTEXT.md",
+    "DESIGN.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify": "npm run typecheck && npm test && npm run build",
+    "smoke:isolated": "npm run build && node scripts/isolated-smoke.mjs",
+    "test:evaluation": "vitest run test/stage9.test.ts",
+    "benchmark:setup": "node scripts/benchmark.mjs setup",
+    "benchmark:prepare": "node scripts/benchmark.mjs prepare",
+    "benchmark:check": "node scripts/benchmark.mjs check",
+    "benchmark:install-smoke": "node scripts/benchmark.mjs install-smoke",
+    "benchmark:pilot": "node scripts/benchmark.mjs pilot",
+    "benchmark:summarize": "node scripts/summarize-benchmark.mjs",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "0.84.1",
+    "@earendil-works/pi-coding-agent": "0.84.1",
+    "typebox": "1.3.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

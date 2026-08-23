@@ -1,0 +1,389 @@
+# 项目构建进度
+
+> 最后更新：2026-08-22
+> 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
+
+## 总体状态
+
+**阶段 1–9 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 1 | npm CLI、独立数据目录、Pi SDK 固定版本、fake-provider 测试底座 | ✅ 已完成 |
+| 2 | 角色契约、Model Binding、Run Manager、类型化结果、取消传播 | ✅ 已完成 |
+| 3 | Task Plan、委派调度、直接操作预算、Execution Lease、Guarded 工具策略 | ✅ 已完成 |
+| 4 | SQLite、Knowledge/Archive Index、GSSC Context Packet | ✅ 已完成 |
+| 5 | Working Note、Memory Candidate、记忆提升、召回与失效 | ✅ 已完成 |
+| 6 | 移入并重构 Shadow scheduler、runner 与 reporting | ✅ 已完成 |
+| 7 | 完成门、TUI、可观察性、数据治理命令 | ✅ 已完成 |
+| 8 | Docker Isolated 工具后端与跨平台冒烟 | ✅ 已完成 |
+| 9 | 消融评测、跨会话任务、Terminal-Bench pilot | ✅ 已完成 |
+
+## 阶段 1：基础 CLI 与 Pi SDK 底座
+
+**状态：已完成**
+
+已完成内容：
+
+- 建立独立 TypeScript npm CLI `context-agent`；
+- 要求 Node.js 22.19 或更新版本；
+- 将 `@earendil-works/pi-coding-agent` 和 `@earendil-works/pi-ai` 精确固定为 `0.84.1`；
+- 接入 Pi `AgentSessionRuntime`、`InteractiveMode` 和 print mode；
+- 支持 `--print`、`--continue`、`--no-session`、`--help` 与 `--version`；
+- 实现 Linux、macOS 和 Windows 的独立配置、数据及缓存路径解析；
+- 默认不读取 `~/.pi/agent`，并禁用第三方 Extension、Skill、Prompt Template、Theme 和项目上下文文件；
+- 建立基于 Pi faux provider 的无网络、确定性 AgentSession 测试底座；
+- 建立 TypeScript 类型检查、Vitest、构建和 npm 打包配置；
+- 添加项目开发说明。
+
+主要文件：
+
+- [`package.json`](./package.json)
+- [`src/cli.ts`](./src/cli.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`src/app-shell/paths.ts`](./src/app-shell/paths.ts)
+- [`src/app-shell/resources.ts`](./src/app-shell/resources.ts)
+- [`src/testing/fake-session.ts`](./src/testing/fake-session.ts)
+- [`test/`](./test/)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           3 个测试文件、5 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 2：共享 Agent Runtime 协议
+
+**状态：已完成**
+
+已完成内容：
+
+- 定义 Orchestrator、Research、Execution 和 Shadow 的冻结角色契约及独立工具边界；
+- 实现可替换的 Model Binding Registry，记录修订、时间和前后绑定审计事件；
+- 实现稳定 Run ID、运行生命周期事件、业务状态与外层终止原因；
+- 定义 TypeBox `RunSubmission` 协议和终止型 `submit_run_result` 工具；
+- 由运行时附加 usage、changed files、证据核验和关联后的验证结果，未提交有效结果时标为 `incomplete`；
+- 实现 Research 瞬时失败单次重试，并在已有工具活动后禁止自动重跑；
+- 建立独立、内存型 Pi Delegated Run Session factory，按角色装配 Prompt、工具和模型绑定；
+- 实现超时、用户取消、Session 替换与进程退出的取消协调接口；
+- 使用 faux provider 和确定性 Session 覆盖 completed、blocked、failed、incomplete、重试、超时和取消。
+
+主要文件：
+
+- [`src/agent-runtime/contracts.ts`](./src/agent-runtime/contracts.ts)
+- [`src/agent-runtime/model-bindings.ts`](./src/agent-runtime/model-bindings.ts)
+- [`src/agent-runtime/results.ts`](./src/agent-runtime/results.ts)
+- [`src/agent-runtime/submission-tool.ts`](./src/agent-runtime/submission-tool.ts)
+- [`src/agent-runtime/run-manager.ts`](./src/agent-runtime/run-manager.ts)
+- [`src/agent-runtime/pi-session-factory.ts`](./src/agent-runtime/pi-session-factory.ts)
+- [`src/agent-runtime/cancellation.ts`](./src/agent-runtime/cancellation.ts)
+- [`test/agent-runtime.test.ts`](./test/agent-runtime.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           4 个测试文件、16 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 3：计划、调度与 Guarded 执行策略
+
+**状态：已完成**
+
+已完成内容：
+
+- 实现带目标、步骤、依赖、负责人、状态、风险和验收条件的 Task Plan，以及仅编排器可执行的 Task/Step 状态迁移和显式 reopen；
+- 实现非简单任务分类与交互/headless 计划批准判定；
+- 实现委派调度器：最多两个 Research、最多两个只读 Shadow、Execution 全局串行，且 Execution 等待已委派 Research settled；
+- 确定性拒绝非编排器发起的递归委派，并核对 Execution 的已接受计划及步骤负责人；
+- 实现每个用户任务一次单文件原子修改的直接操作预算，限制编排器 bash 只用于检查、构建和验证；
+- 实现基于 Project Identity、心跳和宿主进程存活检查的跨进程 Execution Lease，保守处理损坏或远端租约；
+- 使用 Pi 公共工具工厂包装 Guarded 工具，强制角色工具边界、项目路径边界、敏感路径排除、Git 元数据写保护和危险宿主命令拒绝；
+- 将 Guarded 工具接入编排器与委派 Pi Session；编排器直接文件修改同时持有 Execution Lease；
+- 为产品数据目录新增 `leases/`。
+
+主要文件：
+
+- [`src/orchestration/task-plan.ts`](./src/orchestration/task-plan.ts)
+- [`src/orchestration/delegation-scheduler.ts`](./src/orchestration/delegation-scheduler.ts)
+- [`src/orchestration/execution-lease.ts`](./src/orchestration/execution-lease.ts)
+- [`src/tool-policy/direct-operation-budget.ts`](./src/tool-policy/direct-operation-budget.ts)
+- [`src/tool-policy/guarded-tools.ts`](./src/tool-policy/guarded-tools.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`test/orchestration.test.ts`](./test/orchestration.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           5 个测试文件、23 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 4：SQLite、检索索引与 GSSC Context Packet
+
+**状态：已完成**
+
+已完成内容：
+
+- 在独立 adapter 后实现 `node:sqlite` 存储，启用 WAL、事务、busy timeout 和版本化迁移；
+- 建立 Knowledge Document/Chunk、Session Archive Artifact、FTS5 检索表和 Packet Audit 元数据表；
+- 实现 Knowledge Index 增量更新：Markdown 标题切分、代码 120 行窗口与 20 行重叠、内容指纹和删除同步；
+- 遵循 `.gitignore`、`.ignore` 和产品 ignore 文件，硬排除凭据、私钥、依赖、构建产物、二进制及超过 1 MiB 的文件；
+- 实现仅接受用户消息、已批准计划、Run Result、Working Note 和 Shadow Report 类型的 Session Archive Index；
+- 使用 FTS5/BM25 实现项目隔离的 Knowledge/Archive 检索，并保留 `SemanticRetriever` 扩展接口；
+- 实现 GSSC Gather、硬过滤、五因子评分、MMR 去重、固定 Section 结构、角色预算、保守 token 估算及失效重建；
+- 在 Session 启动和写入工具完成后增量更新索引，通过产品内置 Pi `context` hook 临时注入 Packet；
+- 对 Packet 中每个数据块添加来源边界和指令权标记，禁止检索内容获得指令权；
+- 保存 Packet ID、来源统计、分数分解和预算审计元数据，不默认持久化 Packet 正文。
+
+主要文件：
+
+- [`src/memory/sqlite.ts`](./src/memory/sqlite.ts)
+- [`src/memory/knowledge-index.ts`](./src/memory/knowledge-index.ts)
+- [`src/memory/archive-index.ts`](./src/memory/archive-index.ts)
+- [`src/context-engine/gather.ts`](./src/context-engine/gather.ts)
+- [`src/context-engine/context-packet.ts`](./src/context-engine/context-packet.ts)
+- [`src/context-engine/pi-context-extension.ts`](./src/context-engine/pi-context-extension.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`test/context-engine.test.ts`](./test/context-engine.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           6 个测试文件、28 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 5：Working Note 与长期记忆生命周期
+
+**状态：已完成**
+
+已完成内容：
+
+- 实现 Task 作用域 Working Note：只允许编排器接纳代理草案，以 Pi Session custom entry 作为分支感知记录，并在 Task settled 后投影到 Session Archive；
+- 为 Memory Candidate 建立 SQLite 持久化状态机，保留 Project、Session、Task、来源引用、确认要求、目标命名空间和提升结果；
+- 实现确定性提升策略：有当前项目证据支持的项目事实可自动提升，用户明确记忆可直接提升，推断偏好、约束和决策默认等待确认，headless 不自动确认；
+- 实现项目与全局命名空间约束：项目记忆按 Project Identity 隔离，全局记忆只接受稳定用户偏好；
+- 建立 SQLite 权威长期记忆记录、FTS5 召回和 GSSC `Validated Memories` 注入，只召回 `valid` 且作用域匹配的记录；
+- 记录长期记忆的来源 Session/custom entry、内容指纹、验证时间、标签及 supersession 双向链；
+- Knowledge Index 检测到来源文件指纹改变或删除时自动把依赖记忆标为 `stale`，`stale`、`superseded` 和 `rejected` 默认不召回；
+- 实现候选确认、拒绝、查询、来源失效和记忆修正 API，并以确定性测试覆盖跨项目隔离、全局召回、确认策略、失效和 supersession。
+
+主要文件：
+
+- [`src/memory/memory-service.ts`](./src/memory/memory-service.ts)
+- [`src/memory/sqlite.ts`](./src/memory/sqlite.ts)
+- [`src/memory/knowledge-index.ts`](./src/memory/knowledge-index.ts)
+- [`src/context-engine/gather.ts`](./src/context-engine/gather.ts)
+- [`test/memory.test.ts`](./test/memory.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           7 个测试文件、32 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 6：Shadow 调度、运行与报告
+
+**状态：已完成**
+
+已完成内容：
+
+- 将 Shadow 重构到共享 Delegated Run Runtime，始终使用冻结的只读角色契约和既有最多两个 Shadow 的并发限制；
+- 实现混合调度：带工具活动的工作阶段可触发 Evidence Verification，Completion Review 由完成路径强制调用；
+- Evidence Verification 使用基于 seed、Project、Task 和 checkpoint 的可复现概率决策，记录 sample、概率及未激活原因，并对同一 checkpoint 去重；
+- 默认只启用 Evidence Verification 与 Completion Review，安全、性能和文档审阅仅提供关闭的模板标识；
+- 扩展终止型 Run Submission，加入类型化 Shadow verdict、issue、问题和补丁建议；verdict 与 issue 列表不一致、类型错误或缺失报告时 fail closed 为 `unavailable`；
+- 实现 Shadow Runner：传递取消信号、当前净化 Main trajectory 和 Context Packet；Evidence 与 Completion 建议均为单次、短时、异步运行，不自动整改；
+- 实现统一 Shadow Report，明确区分 `pass | issues | unavailable`，保留激活方式、证据、usage 和不可用原因；
+- 仅将整理后的 Shadow Report 写入 Session Archive，避免持久化 Prompt、thinking 和原始工具输出，并可由 GSSC 召回到 `Shadow Reports`；
+- 使用确定性测试覆盖 typed reporting、建议状态、单次运行上限、turn 级工具活动门槛、checkpoint 去重、seed 重放和 Completion 建议调度。
+
+主要文件：
+
+- [`src/shadow/scheduler.ts`](./src/shadow/scheduler.ts)
+- [`src/shadow/runner.ts`](./src/shadow/runner.ts)
+- [`src/shadow/reporting.ts`](./src/shadow/reporting.ts)
+- [`src/agent-runtime/results.ts`](./src/agent-runtime/results.ts)
+- [`src/agent-runtime/contracts.ts`](./src/agent-runtime/contracts.ts)
+- [`test/shadow.test.ts`](./test/shadow.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           8 个测试文件、38 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 7：完成门、TUI、可观察性与数据治理
+
+**状态：已完成**
+
+已完成内容：
+
+- 实现 fail-closed 非简单任务完成门：检查 Step settled、验收证据存在且已核验、修改与验证记录、新增验证失败、必需检查以及 Completion Review verdict；
+- 将既有失败单独呈现，`not_run`/`unavailable` 对必需检查阻塞完成；Completion Review issues 最多两轮，unavailable 只允许交互模式显式覆盖；
+- 接入产品内置 TUI Extension：Footer 状态展示 Guarded 模式、Task、活动角色、Shadow 和 Packet，结构化计划存在时显示步骤 Widget；
+- 提供 `/plan`、`/context`、`/memory`、`/agents`、`/runs`、`/shadow` 和 `/sandbox` 数据治理与解释命令；
+- `/context` 展示 Packet 预算、入选来源和排除原因；`/memory` 支持查看、搜索、确认、拒绝、修正、遗忘、重新验证和导出；
+- 实现本地 JSONL 可观察性日志，记录 Session、Task、Packet、Run 和 Tool 元数据；默认递归剥离 Prompt、正文、Packet 和完整工具输出；
+- 增加显式 `--debug` 与七天保留策略，并提供 `--purge-debug` 立即清理；不发送远程遥测；
+- SQLite 生命周期补充受治理的记忆状态更新、forget、revalidate 和 export；Runtime dispose 关闭 SQLite；
+- 使用确定性测试覆盖完成门、Review 覆盖政策、新增/既有失败区分、日志正文最小化、Debug 清理和记忆治理。
+
+主要文件：
+
+- [`src/orchestration/completion-gate.ts`](./src/orchestration/completion-gate.ts)
+- [`src/app-shell/product-extension.ts`](./src/app-shell/product-extension.ts)
+- [`src/observability/event-log.ts`](./src/observability/event-log.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`src/memory/memory-service.ts`](./src/memory/memory-service.ts)
+- [`src/memory/sqlite.ts`](./src/memory/sqlite.ts)
+- [`src/cli.ts`](./src/cli.ts)
+- [`test/stage7.test.ts`](./test/stage7.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           9 个测试文件、42 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+```
+
+## 阶段 8：Docker Isolated 工具后端与跨平台冒烟
+
+**状态：已完成**
+
+已完成内容：
+
+- 实现独立 Docker CLI backend：启动前探测 daemon 与本地镜像，Docker 或镜像不可用时 fail closed，绝不回退宿主工具；
+- 默认镜像固定到 Node 22.19 的 sha256 digest，自定义镜像同样强制 digest pin，且不会隐式 pull；
+- 每个 backend 使用新容器，将真实工作区只挂载到 `/workspace`，默认 `--network none`，丢弃 capabilities、启用 `no-new-privileges`、限制 PID，并在 Linux 使用宿主 uid/gid 避免 root 所有权文件；
+- 模型请求、认证和 AgentSession 保留在宿主，容器不继承宿主环境变量、模型凭据、产品配置或数据目录；
+- 基于 Pi 公共 Tool Operations 接口把 read、write、edit、find、ls 和 bash 路由到容器，并提供容器内 grep；所有角色继续受冻结角色边界、敏感路径排除、直接操作预算与 Execution Lease 约束；
+- 委派 Run 每次建立并销毁独立容器；取消和超时会终止容器，主 Session 在 shutdown、替换失败和 runtime dispose 时清理容器；
+- CLI 新增 `--isolated`、`--sandbox-image` 和显式网络授权 `--sandbox-network`，网络授权写入 policy 审计事件，TUI `/sandbox` 与 Footer 展示真实安全模式、镜像和网络状态；
+- 增加 fake Docker 确定性测试，覆盖 hardened 参数、路径映射、角色工具边界、镜像/daemon fail-closed 及 CLI；
+- 增加 `npm run smoke:isolated`，以无 shell 拼接的 Docker 参数在 Linux/macOS/Windows 共用同一冒烟脚本，验证 bind mount 双向写入、全部工具路由和默认断网；本机 Linux Docker smoke 已通过。
+
+主要文件：
+
+- [`src/sandbox/docker-backend.ts`](./src/sandbox/docker-backend.ts)
+- [`src/sandbox/isolated-tools.ts`](./src/sandbox/isolated-tools.ts)
+- [`src/tool-policy/guarded-tools.ts`](./src/tool-policy/guarded-tools.ts)
+- [`src/agent-runtime/pi-session-factory.ts`](./src/agent-runtime/pi-session-factory.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`src/app-shell/product-extension.ts`](./src/app-shell/product-extension.ts)
+- [`src/cli.ts`](./src/cli.ts)
+- [`scripts/isolated-smoke.mjs`](./scripts/isolated-smoke.mjs)
+- [`test/stage8.test.ts`](./test/stage8.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck       通过
+npm test                10 个测试文件、46 个测试通过
+npm run build           通过
+npm audit               0 个漏洞
+npm pack --dry-run      通过
+npm run smoke:isolated  Linux Docker 实机通过
+```
+
+## 阶段 9：消融评测、跨会话任务与 Terminal-Bench pilot
+
+**状态：已完成**
+
+已完成内容：
+
+- 建立固定的六变体评测协议：`pi-baseline`、delegation、GSSC、memory、Shadow 与 full，生成由 Variant、Task 和 seed 构成的确定性实验矩阵，并把各 Variant feature gate 接入真实运行时；
+- 固定 OpenAI Codex 模型配置：Baseline/Orchestrator 使用 `gpt-5.6-sol high`，Research 使用 `gpt-5.6-luna low`，Execution 使用 `gpt-5.6-sol medium`；实际产品 Shadow 使用 `gpt-5.6-sol low`，benchmark Shadow 单独使用 `gpt-5.6-sol off`；
+- CLI 增加显式 `--provider`、`--model` 和 `--thinking`，并支持按 provider 从 Pi 配置进行显式、最小范围导入；普通启动仍不隐式读取 `~/.pi/agent`；
+- 把 `delegate_research` 与 `delegate_execution` 接入编排器真实工具循环，委派运行使用已确认的角色模型绑定、typed Run Result、调度并发、Execution Lease 与角色工具策略；
+- memory Variant 增加受治理的项目事实写入与检索工具，GSSC Variant 可明确关闭长期记忆召回；Shadow Variant 接入可复现、低频、turn 级 Evidence advisory 与单次 Completion advisory；产品与 benchmark 使用显式独立的 timeout、thinking、inspection 和 headless drain profile；
+- 实现统一 Trial Result、能力失败/基础设施失败分类、按 Variant 汇总、同 Task/seed 配对差值，以及 seed 可复现的 bootstrap 95% CI；
+- 修复 usage 统计异常：按事件 ID、Run ID、消息 timestamp 和 toolCallId 去重，同时记录首次 settled 之后的 Orchestrator、Delegated Run、Shadow 与工具调用；旧 pilot 因历史字段缺失只保留带下界标记的修正报告；
+- 汇总 token、费用、模型调用、工具调用、墙钟时间、上下文 recall/precision、stale exclusion、memory recall/错误召回/跨项目污染，以及 Shadow 激活、建议和 Orchestrator 后续行动指标；
+- 实现评测 Artifact Store，输出 manifest、原始 JSONL trial、机器可读 summary 和 Markdown summary，不写入凭据；
+- 建立八类跨会话任务：正确召回、无关污染、跨项目隔离、过期、冲突与 supersession、噪声、错误推测和记忆成本；
+- 固定十个 Terminal-Bench 2.1 pilot 任务及共享 seed，提供独立 Harbor `BaseInstalledAgent` adapter；adapter 固定 Harbor 0.21.0 与 Pi 0.84.1，并以 Harbor task Docker 作为 external-isolated 硬边界，避免不受支持的嵌套 Docker；
+- 增加一键 setup、prepare、config check、无模型 install smoke、显式确认的 pilot runner、基础设施重试和 Harbor 结果聚合；runner 在 Harbor 返回零退出码但 trial 含异常时仍会 fail closed；
+- 付费模型运行与普通测试分离；已执行的旧语义 pilot 作为历史诊断记录保留，Shadow 语义与统计协议改变后的结果必须作为新实验运行，不能混入旧报告；
+- 参数分离后定点重跑 `terminal-bench/build-cython-ext`：外部 verifier 1.0、11/11 通过、无基础设施异常、56 次模型调用、费用 `$1.974964`。Execution 委派和 Orchestrator 独立验收正常；Research 被错误委派了需要进程执行的审计任务并按契约 blocked；七个 eligible turn 的 Evidence heartbeat 均未最终激活，符合约 47.8% 的零激活概率；Completion Shadow 降至 3 次调用但仍在 45 秒超时，尚未发挥有效建议作用。分析见 [`benchmark-results/2026-08-22T05-47-35.834Z/coordination-analysis.md`](./benchmark-results/2026-08-22T05-47-35.834Z/coordination-analysis.md)；
+- 针对该 trial 的 Research 误调度加强三层能力路由：`delegate_research` 工具描述明确仅允许 `read/grep/find/ls` 静态调查，Orchestrator 系统指令要求拆分静态与进程型审计，Research 在混合任务包含 Git、Python/import、package、build/test、service、network 或环境检查时必须在任何调查前立即 blocked；
+- 修复后再次定点运行 `terminal-bench/build-cython-ext`：外部 verifier 1.0、11/11 通过且 Research 运行数由 1 降为 0，没有再次发生混合运行时审计误调度；Orchestrator 在静态扫描发现残余 NumPy alias 后正确发起第二次 Execution 修复。不过该次因两个 Execution 周期增至 83 次模型调用、`$4.223082` 和 17 分 30 秒，说明角色路由修复有效但整体工作量没有下降。分析见 [`benchmark-results/2026-08-22T06-23-03.339Z/research-routing-analysis.md`](./benchmark-results/2026-08-22T06-23-03.339Z/research-routing-analysis.md)；
+- 继续运行五道新题：`chess-best-move`、`configure-git-webserver`、`fix-code-vulnerability`、`log-summary-date-ranges`、`polyglot-c-py`，成功 3/5、无基础设施失败、费用 `$8.030908`。五题共出现一次 post-settlement Research blocked，说明 prompt 级路由修复降低但未消除误调度；两个能力失败分别暴露了外部系统路径验证受 Guarded policy 限制/最终权限未就绪，以及 Shadow 建议后的迟到整改在 deadline 前未收口并留下原测试回归。另发现相同 seed、`/app` 和 `task-1` 使不同题目的 Shadow checkpoint 抽样序列完全相同，真实 Task 身份尚未进入随机键。分析见 [`benchmark-results/2026-08-22T07-08-50.981Z/five-task-analysis.md`](./benchmark-results/2026-08-22T07-08-50.981Z/five-task-analysis.md)；
+- 为后续定位协同问题，benchmark 显式启用隔离的七天 debug exchange 日志：记录用户输入、Orchestrator 可见文本与工具委派、Delegated Run 的 assignment/Context Packet/typed result，以及 Shadow review 输入、完整报告与投递方式；普通产品日志继续剥离正文；
+- 跑完当前配置尚缺的四道固定 pilot 题：`qemu-alpine-ssh`、`qemu-startup`、`regex-log`、`sqlite-with-gcov`，4/4 通过、无基础设施失败、费用 `$4.428101`。四题没有 Research 调度；8 次 Execution 中 7 completed、1 次因缺编译器 blocked 后由下一次 Execution 安装工具链并成功；三个 Completion Shadow pass，`sqlite-with-gcov` 的 Completion Shadow 提出两项证据归因问题，Orchestrator 仅追加一次只读 Execution 验证后完成。完整 45 条跨智能体 exchange 已抽取到 [`benchmark-results/2026-08-22T09-12-39.232Z/agent-exchanges.json`](./benchmark-results/2026-08-22T09-12-39.232Z/agent-exchanges.json)；
+- 根据完整 pilot 暴露的主要协同问题修复 Execution 路由、结果测量和 external-isolated 系统路径策略：Execution tool/prompt 只接受预期产生 mutation 的 assignment，并确定性拒绝显式 read-only verification；RunManager 接入有界前后文件快照，工具活动保留 args/result，tool evidence 可按 toolCallId 或完全一致的 command/path 关联；external-isolated 允许 Research/Execution/Orchestrator 在容器硬边界内使用文件工具检查 assignment 目标绝对路径，同时继续拒绝凭据路径；
+- 使用修复后版本重跑 `configure-git-webserver`：external path policy 和 changed-file measurement 均生效，没有再次发生 `/git/server`/web root 访问拒绝，也没有纯只读 Execution；但 verifier 仍为 0，因为 Agent 把“用户负责 login”误解为无需安装/启动 SSH transport，外部 verifier 的 SSH clone 未创建工作目录。该 trial 还发现模型使用 `kind: run` 引用已执行命令及 `/app` 外文件时仍被标 unavailable，随后扩展 evidence verifier：tool/run 均可关联 observed command/path，external-isolated 可验证非敏感外部文件。分析见 [`benchmark-results/2026-08-22T15-20-52.134Z/fix-validation.md`](./benchmark-results/2026-08-22T15-20-52.134Z/fix-validation.md)；
+- 使用完整修复版本重跑 `sqlite-with-gcov`：verifier 1.0；首次 Execution 因无工具链正确 blocked，第二次在同一 mutation run 内安装、构建并完成全部验收，未再创建纯只读 Execution。完成 Run 测得 42 项变更，PATH、版本、SQL、gcov 文件/符号/可读性及 vendored provenance 六项 validation 全部关联为 passed。相较前次成功 trial，Execution 4→2、模型调用 49→36、费用 `$2.374044`→`$1.752888`、时长缩短 1 分 35 秒。分析见 [`benchmark-results/2026-08-22T15-40-07.319Z/fix-validation.md`](./benchmark-results/2026-08-22T15-40-07.319Z/fix-validation.md)。
+
+主要文件：
+
+- [`src/evaluation/config.ts`](./src/evaluation/config.ts)
+- [`src/evaluation/adapter.ts`](./src/evaluation/adapter.ts)
+- [`src/evaluation/metrics.ts`](./src/evaluation/metrics.ts)
+- [`src/evaluation/artifacts.ts`](./src/evaluation/artifacts.ts)
+- [`src/orchestration/delegation-tools.ts`](./src/orchestration/delegation-tools.ts)
+- [`src/memory/memory-tools.ts`](./src/memory/memory-tools.ts)
+- [`src/shadow/evidence-extension.ts`](./src/shadow/evidence-extension.ts)
+- [`src/shadow/completion-extension.ts`](./src/shadow/completion-extension.ts)
+- [`src/app-shell/pi-config-import.ts`](./src/app-shell/pi-config-import.ts)
+- [`evaluation/configs/openai-codex.json`](./evaluation/configs/openai-codex.json)
+- [`evaluation/configs/openai-codex-product.json`](./evaluation/configs/openai-codex-product.json)
+- [`evaluation/tasks/cross-session.json`](./evaluation/tasks/cross-session.json)
+- [`evaluation/tasks/terminal-bench-pilot.json`](./evaluation/tasks/terminal-bench-pilot.json)
+- [`evaluation/terminal_bench/harbor_agent.py`](./evaluation/terminal_bench/harbor_agent.py)
+- [`scripts/benchmark.mjs`](./scripts/benchmark.mjs)
+- [`scripts/summarize-benchmark.mjs`](./scripts/summarize-benchmark.mjs)
+- [`test/stage9.test.ts`](./test/stage9.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           11 个测试文件、60 个测试通过
+npm run build      通过
+npm audit          0 个漏洞
+npm pack --dry-run 通过
+Python adapter     import/py_compile 通过
+Harbor config       Terminal-Bench 2.1 dataset 与 adapter 解析通过
+Harbor install      无模型 install smoke 通过
+Model smoke         Orchestrator、Research、Execution 与 Completion Shadow 链路通过
+```
+
+## 下一步
+
+- Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
+- 后续提供高度可定制的 Shadow registry：用户可读写的职责定义、按 Shadow 启用/禁用、Session 级 pause/resume、模型与工具白名单、概率、超时及调试策略；AI 修改持久配置前必须展示差异并取得用户确认。该能力当前只记录为 backlog，尚未实现。
+- 继续使用独立 Terminal-Bench trial 检查 Orchestrator、Research、Execution 与 Shadow 的实际协同；重点审阅 Shadow 参数调整后的及时性与建议价值，以及 Research 委派时机、任务边界、证据产出和是否发生不必要调度。
+- 新旧 Shadow 语义的 trial 不混合汇总。
+
+## 维护规则
+
+- 每完成一个实现阶段，更新状态表、完成内容、主要文件及验证记录；
+- 局部工作尚未满足阶段验收条件时标为“进行中”，不得提前标记完成；
+- 验证失败需区分新增失败、既有失败、未运行和无法执行；
+- 本文件只记录实施进度；领域术语仍维护在 [`CONTEXT.md`](./CONTEXT.md)，架构决策维护在 [`docs/adr/`](./docs/adr/)。

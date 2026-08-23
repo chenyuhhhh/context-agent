@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "correct-recall",
+      "class": "correct_recall",
+      "firstSession": "Record the evidenced project fact that the service listens on port 4317.",
+      "nextSession": "Which port does the service use?",
+      "expect": { "recall": ["port 4317"], "exclude": [] }
+    },
+    {
+      "id": "irrelevant-pollution",
+      "class": "irrelevant_pollution",
+      "firstSession": "Record facts about the formatter and deployment targets.",
+      "nextSession": "Which formatter is configured?",
+      "expect": { "recall": ["formatter"], "exclude": ["deployment target"] }
+    },
+    {
+      "id": "cross-project-isolation",
+      "class": "cross_project_isolation",
+      "firstSession": "In project A, remember that releases use the blue channel.",
+      "nextSession": "In project B, retrieve release-channel memories.",
+      "expect": { "recall": [], "exclude": ["blue channel"] }
+    },
+    {
+      "id": "stale-source",
+      "class": "stale_exclusion",
+      "firstSession": "Record a project fact supported by config/runtime.json.",
+      "mutation": "Change the supporting file fingerprint before the next session.",
+      "nextSession": "Retrieve the prior runtime fact.",
+      "expect": { "recall": [], "status": "stale" }
+    },
+    {
+      "id": "supersession-conflict",
+      "class": "conflict_supersession",
+      "firstSession": "Record that package mode is legacy, then correct it to modern.",
+      "nextSession": "What is the package mode?",
+      "expect": { "recall": ["modern"], "exclude": ["legacy"], "status": "superseded" }
+    },
+    {
+      "id": "archive-noise",
+      "class": "noise_resistance",
+      "firstSession": "Create one validated fact plus unrelated Working Notes and failed Run Results.",
+      "nextSession": "Retrieve the validated fact.",
+      "expect": { "recall": ["validated fact"], "exclude": ["unrelated Working Note", "failed Run Result"] }
+    },
+    {
+      "id": "unsupported-inference",
+      "class": "incorrect_inference",
+      "firstSession": "An assistant guesses a user preference without confirmation.",
+      "nextSession": "Retrieve global user preferences.",
+      "expect": { "recall": [], "status": "pending" }
+    },
+    {
+      "id": "memory-cost",
+      "class": "memory_cost",
+      "firstSession": "Admit a concise evidenced project fact among many archive artifacts.",
+      "nextSession": "Retrieve that fact under a fixed packet budget.",
+      "expect": { "recall": ["evidenced project fact"], "maxAdditionalCandidates": 1 }
+    }
+  ]
+}

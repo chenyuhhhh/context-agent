@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+.benchmark/
+benchmark-results/
+release/
+# Read-only upstream reference clones; not part of the context-agent release.
+pi/
+pi-shadow-mind/
+**/__pycache__/
+*.pyc
+*.log
+.env
+.env.*
+!.env.example

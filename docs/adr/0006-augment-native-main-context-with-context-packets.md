@@ -1,0 +1,3 @@
+# Augment native main context with Context Packets
+
+The Orchestrator retains Pi's native recent session and receives a typed GSSC Context Packet containing task, plan, constraints, memories, evidence, prior results, Shadow reports, open questions, provenance, and budget. The current packet is injected ephemerally at the message-context layer, while sessions retain only audit metadata unless debug is enabled; packets rebuild at task start and invalidate on relevant state changes. Delegated Agents receive only their task, independent role contract, relevant plan, and packet rather than raw main history or thinking, with deterministic selection and conservative compression under role-specific budgets.
