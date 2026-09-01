@@ -31,6 +31,7 @@
     "test": "vitest run",
     "verify": "npm run typecheck && npm test && npm run build",
     "smoke:isolated": "npm run build && node scripts/isolated-smoke.mjs",
+    "smoke:memory": "npm run build && node scripts/memory-smoke.mjs",
     "test:evaluation": "vitest run test/stage9.test.ts",
     "benchmark:setup": "node scripts/benchmark.mjs setup",
     "benchmark:prepare": "node scripts/benchmark.mjs prepare",

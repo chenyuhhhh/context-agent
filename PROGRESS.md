@@ -418,9 +418,14 @@ npm run typecheck  通过
 npm test           11 个测试文件、68 个测试通过
 npm run build      通过
 npm run verify     通过
+npm run smoke:memory  通过（gpt-5.6-luna 实测 11 项检查，2 次 flush + 1 次 consolidation）
 ```
 
-未运行：模型实测（Flush 与 Consolidation 的真实模型链路尚未做 model smoke，仅以注入式 runner 做确定性测试）。
+模型实测结论（`scripts/memory-smoke.mjs`，需 `--yes` 显式确认后才发起付费调用）：
+
+- Flush 对含实质内容的对话产出 478 字符的 `##` 分段 markdown，同时抽到环境陷阱（WSL2/KVM）与存储决策，且未收录寒暄；单次 flush `$0.000231`；
+- Flush 对例行对话（"2+2 等于几"）返回 `NO_REPLY`，未落盘 —— 这是最需要实测的一项，模型倾向产出填充内容而非拒绝；
+- Consolidation 对两条互相矛盾的会话笔记（SQLite 与 markdown）只保留当前事实，并从上下文重建了原因；归并后会话笔记被删除、时间戳被写入。
 
 ## 下一步
 

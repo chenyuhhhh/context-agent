@@ -56,6 +56,12 @@ context-agent --purge-debug
 
 The product uses its own configuration and data directories and does not implicitly load `~/.pi/agent`. Guarded mode enforces host policies but is not a sandbox.
 
+Memory flush and consolidation have a model-backed smoke that makes paid calls, so it is separate from `npm test` and requires an explicit `--yes`:
+
+```bash
+npm run smoke:memory -- --yes
+```
+
 For hard tool isolation, explicitly install the digest-pinned image and use Isolated mode:
 
 ```bash
