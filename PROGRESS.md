@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 15）
+> 最后更新：2026-09-01（阶段 16）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–15 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+**阶段 1–16 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -24,6 +24,7 @@
 | 13 | 复审修复：数据丢失、Consolidation 脱敏、跨进程互斥 | ✅ 已完成 |
 | 14 | Product Runtime 跨会话集成测试 | ✅ 已完成 |
 | 15 | 第三轮复审修复：原子提交、锁互斥性、输入硬上限 | ✅ 已完成 |
+| 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -630,6 +631,38 @@ npm run build         通过
 npm run verify        通过（连续 3 次）
 npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 多进程锁压测          12 次试验零临界区重叠（修复前 8 次试验重叠 1 次）
+```
+
+## 阶段 16：第四轮复审修复
+
+**状态：已完成**
+
+依据第四轮审查修复两个 P0 与两个 P1。四项均在当前 build 上先复现、修复后再验证。
+
+已完成内容：
+
+- **P0-1 心跳停止后仍会夺走活进程的锁**：阶段 15 的实现在 PID 存活时仍以心跳判断是否可回收，与其注释相反。心跳中断的原因常与"被遗弃"无关——长时间同步计算、事件循环阻塞、系统休眠、写入失败。改为本机锁只依据 PID 存活判定，存活即绝不夺锁。复现方式为持有者阻塞事件循环 800ms（`staleAfterMs` 为 100ms）：修复前等待者可进入临界区，修复后 10 次试验零重叠。跨主机锁只能退回心跳判断，该限制已在代码与 DESIGN 中明确写出，不再以注释暗示为强保证；
+- **P0-2 shutdown abort 被当作 `NO_REPLY`**：`MemoryRunner` 在 abort 时返回空文本，而 Consolidation 把空文本视为模型主动判定无价值，随即提交消费状态——完整笔记被标记 declined 且不再归并，partial 笔记的已读 head 被丢弃。改为抛出携带 usage 的 typed cancellation error；Consolidation 返回 `cancelled` 且不改动记忆、笔记与 declined 状态；Flush 在取消后不推进已消费前缀。Runtime 在 abort 后另留 2 秒让任务收尾，不再立即关闭资源；
+- **P1-1 多进程测试在干净 checkout 中静默空跑**：`npm run verify` 顺序为 typecheck → test → build，干净 checkout 尚无 `dist`，三个测试直接 return 却被记为通过（5ms，实际应为约 8 秒）。改为按需构建，缺少产物不再静默跳过；
+- **P1-2 动态 Trust 测试是误报**：断言只检查请求中是否存在任意 `instruction-authority="true"`，而用户请求本身始终携带该属性，因此即使 `AGENTS.md` 仍为 false 也会通过。改为精确匹配 `instruction:AGENTS.md` 块，并已验证在 trust 不生效时确实失败。修复过程中发现 `TrustStore` 缓存后永不重读，另一实例（或另一进程）的授予对运行中的 Runtime 不可见；改为按 mtime 重新校验。
+
+主要文件：
+
+- [`src/memory/memory-lock.ts`](./src/memory/memory-lock.ts)
+- [`src/memory/memory-runner.ts`](./src/memory/memory-runner.ts)
+- [`src/memory/consolidate.ts`](./src/memory/consolidate.ts)
+- [`src/app-shell/trust.ts`](./src/app-shell/trust.ts)
+- [`test/memory-multiprocess.test.ts`](./test/memory-multiprocess.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              13 个测试文件、111 个测试通过（阶段 15 为 108）
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
+阻塞事件循环的持有者   10 次试验零临界区重叠
 ```
 
 ## 下一步
