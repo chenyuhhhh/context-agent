@@ -11,6 +11,7 @@ import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
 import { DEFAULT_CONSOLIDATION_CONFIG, MAX_CONSOLIDATION_INPUT_CHARS, buildConsolidationMessage, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
 import { withMemoryLock } from "../src/memory/memory-lock.js";
+import { MemoryRunnerCancelledError } from "../src/memory/memory-runner.js";
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
 import { MemoryConflictError } from "../src/memory/memory-store.js";
 import { redactSecrets } from "../src/memory/redaction.js";
@@ -871,6 +872,20 @@ describe("Memory lock ownership", () => {
     expect(maxInside).toBe(1);
   });
 
+  it("does not displace a live holder whose heartbeat lapsed", async () => {
+    const root = await temporary();
+    const lock = path.join(root, ".lock");
+    await mkdir(lock, { recursive: true });
+    // This process is alive, but its recorded heartbeat is long past: a blocked event loop, a
+    // suspended machine, or a failed write all look like this, and none of them mean abandonment.
+    const stale = new Date(Date.now() - 60_000).toISOString();
+    await writeFile(path.join(lock, "owner.json"),
+      `${JSON.stringify({ token: "live", pid: process.pid, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
+
+    await expect(withMemoryLock(lock, async () => undefined, { staleAfterMs: 50, timeoutMs: 200 }))
+      .rejects.toThrow(/Timed out waiting for the memory lock/);
+  });
+
   it("reclaims a lock whose holder stopped heartbeating", async () => {
     const root = await temporary();
     const lock = path.join(root, ".lock");
@@ -910,5 +925,51 @@ describe("Memory lock ownership", () => {
     // A late scaffold pass must not overwrite real content.
     await second.ensureScaffold();
     expect(await first.readCurated("workspace")).toContain("written by the winner");
+  });
+});
+
+describe("Memory cancellation", () => {
+  it("does not record a verdict when consolidation is cancelled", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## Notes\n- important fact");
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async () => { throw new MemoryRunnerCancelledError("cancelled", { ...EMPTY_USAGE }); },
+    });
+
+    // A cancelled call read nothing and judged nothing: the note must stay eligible.
+    expect(outcome.status).toBe("cancelled");
+    expect((await store.readState()).declinedStems ?? {}).toEqual({});
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0].content).toContain("important fact");
+  });
+
+  it("does not consume messages when a flush is cancelled", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const statuses: string[] = [];
+    const runner = { complete: async () => { throw new MemoryRunnerCancelledError("cancelled", { ...EMPTY_USAGE }); } };
+
+    const handlers: Record<string, (event: unknown, ctx?: unknown) => unknown> = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1", onFlush: (e) => statuses.push(e.status) })(
+      { on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => { handlers[event] = handler; } } as never,
+    );
+
+    handlers.input?.({ text: "work" });
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [{ role: "assistant", content: [{ type: "text", text: "work" }], timestamp: 0 }], turnPrefixMessages: [] },
+      signal: undefined,
+    });
+
+    expect(statuses[0]).toMatch(/^cancelled:/);
+    expect(await store.listSessionNotes()).toHaveLength(0);
   });
 });

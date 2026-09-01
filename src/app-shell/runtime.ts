@@ -25,6 +25,9 @@ const CONSOLIDATION_TIMEOUT_MS = 120_000;
 
 /** Bound on work started by session_shutdown, so exiting cannot hang on a slow model. */
 const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
+
+/** Grace period for cancelled memory work to unwind after the shutdown abort. */
+const SHUTDOWN_SETTLE_TIMEOUT_MS = 2_000;
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
@@ -410,8 +413,18 @@ export async function createProductRuntime(
         } finally { if (timer) clearTimeout(timer); }
       }
       // Cancel rather than merely stop waiting: an un-aborted flush would keep running against
-      // resources this function is about to close.
+      // resources this function is about to close. Give the cancelled work a brief moment to settle
+      // so its abort path finishes before those resources go away.
       memoryShutdown.abort();
+      if (backgroundRuns.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...backgroundRuns]),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS); }),
+          ]);
+        } finally { if (timer) clearTimeout(timer); }
+      }
     }
     finally {
       await Promise.all([...activeSandboxes].map((sandbox) => sandbox.stop(true)));

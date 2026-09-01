@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 interface TrustFileShape {
@@ -14,18 +14,33 @@ interface TrustFileShape {
  */
 export class TrustStore {
   #trusted = new Set<string>();
+  #loadedMtimeMs?: number;
   #loaded = false;
 
   constructor(readonly file: string) {}
 
+  /**
+   * Load the trust file, re-reading it when it has changed on disk.
+   *
+   * Trust decides whether repository text may instruct the agent, and it is granted and revoked
+   * while sessions are running — including by another process. A cache that never revalidated would
+   * keep applying a decision the user has already reversed.
+   */
   async #load(): Promise<void> {
-    if (this.#loaded) return;
+    let mtimeMs: number | undefined;
+    try {
+      mtimeMs = (await stat(this.file)).mtimeMs;
+    } catch {
+      mtimeMs = undefined;
+    }
+    if (this.#loaded && mtimeMs === this.#loadedMtimeMs) return;
     try {
       const parsed = JSON.parse(await readFile(this.file, "utf8")) as TrustFileShape;
-      if (Array.isArray(parsed.trusted)) this.#trusted = new Set(parsed.trusted);
+      this.#trusted = Array.isArray(parsed.trusted) ? new Set(parsed.trusted) : new Set();
     } catch {
       this.#trusted = new Set();
     }
+    this.#loadedMtimeMs = mtimeMs;
     this.#loaded = true;
   }
 
@@ -34,9 +49,10 @@ export class TrustStore {
     return this.#trusted.has(projectId);
   }
 
-  /** Drop the cache so the next read reflects a change made by another process. */
+  /** Drop the cache so the next read re-reads the file unconditionally. */
   invalidate(): void {
     this.#loaded = false;
+    this.#loadedMtimeMs = undefined;
   }
 
   async setTrusted(projectId: string, trusted: boolean): Promise<void> {
@@ -46,5 +62,10 @@ export class TrustStore {
     await mkdir(path.dirname(this.file), { recursive: true });
     const shape: TrustFileShape = { version: 1, trusted: [...this.#trusted].sort() };
     await writeFile(this.file, `${JSON.stringify(shape, null, 2)}\n`, "utf8");
+    try {
+      this.#loadedMtimeMs = (await stat(this.file)).mtimeMs;
+    } catch {
+      this.#loadedMtimeMs = undefined;
+    }
   }
 }

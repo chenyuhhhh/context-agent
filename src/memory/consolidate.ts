@@ -195,6 +195,7 @@ export function buildConsolidationMessage(
 /** Usage is reported for every outcome that reached the model, including failures. */
 export type ConsolidationOutcome =
   | { status: "skipped"; reason: string }
+  | { status: "cancelled"; reason: string; usage?: UsageSummary }
   | { status: "nothing-to-consolidate"; declinedStems: string[]; usage?: UsageSummary }
   | { status: "conflict"; reason: string; usage?: UsageSummary }
   | { status: "failed"; reason: string; usage?: UsageSummary }
@@ -249,8 +250,12 @@ export async function consolidateMemory(options: {
     }
   } catch (error) {
     const failureUsage = (error as { usage?: UsageSummary }).usage;
-    return { status: "failed", reason: error instanceof Error ? error.message : String(error),
-      ...(failureUsage ? { usage: failureUsage } : {}) };
+    const reason = error instanceof Error ? error.message : String(error);
+    // A cancelled call read nothing and judged nothing. Committing consumption state here would
+    // mark notes declined, or drop a partial note's head, on the strength of an answer that was
+    // never given.
+    const cancelled = (error as { name?: string }).name === "MemoryRunnerCancelledError";
+    return { status: cancelled ? "cancelled" : "failed", reason, ...(failureUsage ? { usage: failureUsage } : {}) };
   }
 
   const now = options.now ?? Date.now();

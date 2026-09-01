@@ -205,21 +205,26 @@ describe("product runtime memory integration", () => {
       memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
     });
     try {
+      // Assert on the instruction block itself: the user's own request always carries instruction
+      // authority, so a bare search for `instruction-authority="true"` would pass either way.
+      const authorityOfInstructionFile = (): string | undefined =>
+        /id=\\?"instruction:AGENTS\.md\\?"[^>]*instruction-authority=\\?"(true|false)\\?"/.exec(sent.at(-1) ?? "")?.[1];
+
       await runtime.session.prompt("what should I run?");
-      // Untrusted by default: present as data, without instruction authority.
       expect(sent.at(-1)).toContain("npm run verify");
-      expect(sent.at(-1)).toContain('instruction-authority=\\"false\\"');
+      // Untrusted by default: present as data, without instruction authority.
+      expect(authorityOfInstructionFile()).toBe("false");
 
       // Granting trust must apply to this session's next message, as /trust project reports.
       const trust = new TrustStore(context.paths.trustFile);
       await trust.setTrusted(context.workspace, true);
       await runtime.session.prompt("and now?");
-      expect(sent.at(-1)).toContain('instruction-authority=\\"true\\"');
+      expect(authorityOfInstructionFile()).toBe("true");
 
       // Revoking must take effect the same way.
       await trust.setTrusted(context.workspace, false);
       await runtime.session.prompt("and now?");
-      expect(sent.at(-1)).toContain('instruction-authority=\\"false\\"');
+      expect(authorityOfInstructionFile()).toBe("false");
     } finally {
       await runtime.dispose();
     }

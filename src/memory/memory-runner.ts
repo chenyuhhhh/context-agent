@@ -35,6 +35,19 @@ export class MemoryRunnerError extends Error {
   }
 }
 
+/**
+ * A call the caller cancelled, distinct from a model that chose to answer nothing.
+ *
+ * Cancellation must never be reported as empty output: callers treat an empty answer as "nothing was
+ * worth keeping" and commit that verdict, which would discard content the model never got to read.
+ */
+export class MemoryRunnerCancelledError extends MemoryRunnerError {
+  constructor(message: string, usage: UsageSummary) {
+    super(message, usage);
+    this.name = "MemoryRunnerCancelledError";
+  }
+}
+
 function memoryResourceLoader(systemPrompt: string): ResourceLoader {
   return {
     getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
@@ -92,7 +105,7 @@ export class MemoryRunner {
     let timedOut = false;
     let timer: NodeJS.Timeout | undefined;
     try {
-      if (signal?.aborted) return { text: "", usage: { ...EMPTY_USAGE } };
+      if (signal?.aborted) throw new MemoryRunnerCancelledError("Memory model call was cancelled before it started", { ...EMPTY_USAGE });
       const abort = (): void => { void session.abort(); };
       signal?.addEventListener("abort", abort, { once: true });
       if (timeoutMs !== undefined) {
@@ -127,7 +140,7 @@ export class MemoryRunner {
       // An aborted turn can leave partial output that still parses as sectioned markdown; treating
       // it as a complete answer would persist a truncated fact.
       if (timedOut) throw new MemoryRunnerError(`Memory model call timed out after ${timeoutMs}ms`, usage);
-      if (signal?.aborted) return { text: "", usage };
+      if (signal?.aborted) throw new MemoryRunnerCancelledError("Memory model call was cancelled", usage);
       return { text: text.trim(), usage };
     } finally {
       session.dispose();

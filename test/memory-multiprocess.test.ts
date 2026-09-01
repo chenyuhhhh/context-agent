@@ -27,15 +27,28 @@ async function temporary(): Promise<string> {
 const distStore = path.resolve("dist/memory/memory-store.js");
 const distLock = path.resolve("dist/memory/memory-lock.js");
 
-/** These drive the built output, which is the only form a separate process can import. */
-async function requireBuild(): Promise<boolean> {
-  try {
+/**
+ * Ensure the built output these child processes import exists.
+ *
+ * `npm run verify` runs tests before build, so a clean checkout has no `dist`. Skipping quietly in
+ * that case would report three passing tests that never started a process — so the build is made a
+ * precondition and its absence is an error, not a silent pass.
+ */
+let buildReady: Promise<void> | undefined;
+async function requireBuild(): Promise<void> {
+  buildReady ??= (async () => {
+    try {
+      await readFile(distStore);
+      await readFile(distLock);
+      return;
+    } catch {
+      // Not built yet.
+    }
+    await run("npm", ["run", "build"], { timeout: 180_000 });
     await readFile(distStore);
     await readFile(distLock);
-    return true;
-  } catch {
-    return false;
-  }
+  })();
+  return buildReady;
 }
 
 async function child(script: string, directory: string, args: string[] = []): Promise<string> {
@@ -47,7 +60,7 @@ async function child(script: string, directory: string, args: string[] = []): Pr
 
 describe("memory concurrency across processes", () => {
   it("loses no append when several processes write at once", async () => {
-    if (!await requireBuild()) return;
+    await requireBuild();
     const root = await temporary();
     const memoryDir = path.join(root, "memory");
     const store = new MemoryStore(memoryDir, "/project");
@@ -72,7 +85,7 @@ describe("memory concurrency across processes", () => {
   }, 120_000);
 
   it("does not hand the lock to another process while a holder is alive", async () => {
-    if (!await requireBuild()) return;
+    await requireBuild();
     const root = await temporary();
     const lock = path.join(root, "memory", ".lock");
     const marker = path.join(root, "inside.log");
@@ -102,7 +115,7 @@ describe("memory concurrency across processes", () => {
   }, 120_000);
 
   it("recovers a lock whose holder was killed mid-critical-section", async () => {
-    if (!await requireBuild()) return;
+    await requireBuild();
     const root = await temporary();
     const lock = path.join(root, "memory", ".lock");
 

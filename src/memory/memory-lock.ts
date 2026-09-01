@@ -11,11 +11,10 @@ import path from "node:path";
  * both pass the check, and rename in turn, so the later write silently wins. Every read-modify-write
  * on memory therefore runs inside this lock.
  *
- * The lock is an exclusively created directory, which is atomic on POSIX and Windows alike. Holders
- * heartbeat while they work, so a lock is only ever reclaimed when its owner has actually stopped —
- * age alone never takes a lock away from a live holder, since doing so would put two writers in the
- * critical section at once. Release is token-checked, so a holder that lost its lock cannot delete
- * the next owner's.
+ * The lock is an exclusively created directory, which is atomic on POSIX and Windows alike. A lock is
+ * reclaimed only when its owning process is gone: neither age nor a lapsed heartbeat displaces a
+ * live holder, since doing so would put two writers in the critical section at once. Release is
+ * token-checked, so a holder that lost its lock cannot delete the next owner's.
  */
 
 interface LockOwner {
@@ -48,12 +47,12 @@ export class MemoryLockTimeoutError extends Error {
 }
 
 /**
- * Whether the owning process is still running.
+ * Whether the owning process is still running on this host.
  *
- * Only decidable for locks taken on this host; one from another machine is judged by its heartbeat.
+ * Returns `undefined` for a lock taken on another machine, where liveness cannot be determined.
  */
-function processAlive(owner: LockOwner): boolean {
-  if (owner.hostname !== os.hostname()) return true;
+function localProcessAlive(owner: LockOwner): boolean | undefined {
+  if (owner.hostname !== os.hostname()) return undefined;
   try {
     process.kill(owner.pid, 0);
     return true;
@@ -86,17 +85,22 @@ async function readOwner(ownerFile: string): Promise<LockOwner | undefined> {
 /**
  * Whether a lock may be taken from its recorded owner.
  *
- * A live local process is never displaced, however long it has held the lock: a slow critical
- * section is not an abandoned one. Reclaim happens only when the owner is gone, or when its
- * heartbeat has stopped long enough that the process cannot still be working.
+ * On this host, liveness is decided by the PID alone: a live process is never displaced, however
+ * long it has held the lock or how long ago it last wrote a heartbeat. A heartbeat can lapse for
+ * reasons that have nothing to do with abandonment — a long synchronous computation, a blocked event
+ * loop, a suspended machine, a failed write — and treating a lapse as death puts two writers in the
+ * critical section at once, which is the exact failure this lock exists to prevent.
+ *
+ * A lock recorded by another host cannot be probed, so there the heartbeat is the only available
+ * signal. That is a weaker guarantee, and memory directories are not intended to be shared across
+ * machines; making that case safe would require a fencing token the writers themselves check.
  */
 function reclaimable(owner: LockOwner, staleAfterMs: number): boolean {
-  if (processAlive(owner)) {
-    const beat = Date.parse(owner.heartbeatAt);
-    if (!Number.isFinite(beat)) return false;
-    return Date.now() - beat > staleAfterMs;
-  }
-  return true;
+  const alive = localProcessAlive(owner);
+  if (alive === true) return false;
+  if (alive === false) return true;
+  const beat = Date.parse(owner.heartbeatAt);
+  return !Number.isFinite(beat) || Date.now() - beat > staleAfterMs;
 }
 
 /** A lock directory that never gets an owner file belongs to a process that died mid-claim. */

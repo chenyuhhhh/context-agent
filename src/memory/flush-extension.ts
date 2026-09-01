@@ -3,7 +3,7 @@ import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-a
 import type { UsageSummary } from "../agent-runtime/results.js";
 import { buildFlushSystemPrompt, DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush, type FlushConfig } from "./flush.js";
 import type { MemoryStore } from "./memory-store.js";
-import { MemoryRunnerError, type MemoryRunner } from "./memory-runner.js";
+import { MemoryRunnerCancelledError, MemoryRunnerError, type MemoryRunner } from "./memory-runner.js";
 import { redactSecrets } from "./redaction.js";
 
 export type FlushTrigger = "compaction" | "threshold" | "idle" | "shutdown";
@@ -150,8 +150,11 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
           ...(rules.length > 0 ? { redacted: rules } : {}),
         });
       } catch (error) {
+        // Cancellation is not a verdict: the messages this flush claimed stay pending so a later
+        // flush can still extract them.
+        const cancelled = error instanceof MemoryRunnerCancelledError;
         report({
-          status: `failed:${error instanceof Error ? error.message : String(error)}`,
+          status: `${cancelled ? "cancelled" : "failed"}:${error instanceof Error ? error.message : String(error)}`,
           chars: 0,
           // A timed-out call already cost tokens; reporting zero would understate memory spend.
           usage: error instanceof MemoryRunnerError ? error.usage : { ...EMPTY_USAGE },
