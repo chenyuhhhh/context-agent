@@ -100,8 +100,9 @@ export interface ConsolidationMessage {
   processedStems: string[];
   /** Hash of the region of each note this message read, checked again before committing. */
   noteHashes: Record<string, string>;
-  /** How many characters of each note's pending region were read, by stem. */
-  consumedLengths: Record<string, number>;
+  /** Absolute offsets read from each note: where reading began and ended, by stem. */
+  consumedFrom: Record<string, number>;
+  consumedTo: Record<string, number>;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -149,7 +150,8 @@ export function buildConsolidationMessage(
   const parts: string[] = [];
   const processedStems: string[] = [];
   const noteHashes: Record<string, string> = {};
-  const consumedLengths: Record<string, number> = {};
+  const consumedFrom: Record<string, number> = {};
+  const consumedTo: Record<string, number> = {};
   const separator = "\n\n";
   let used = 0;
 
@@ -176,7 +178,8 @@ export function buildConsolidationMessage(
       parts.push(whole);
       processedStems.push(note.stem);
       noteHashes[note.stem] = note.hash;
-      consumedLengths[note.stem] = note.content.length;
+      consumedFrom[note.stem] = note.consumedThrough;
+      consumedTo[note.stem] = note.consumedThrough + note.content.length;
       used += cost(whole);
       continue;
     }
@@ -191,14 +194,16 @@ export function buildConsolidationMessage(
     partial = { stem: note.stem, remainder: split.tail };
     // Only the head was read, so only that much may be marked consumed; the tail stays pending and
     // no file is rewritten to represent it.
-    noteHashes[note.stem] = contentHash(body.slice(0, split.head.length));
-    consumedLengths[note.stem] = split.head.length;
+    // Offsets refer to the untrimmed pending region, so they line up with what the commit re-reads.
+    noteHashes[note.stem] = contentHash(note.content.slice(0, split.head.length));
+    consumedFrom[note.stem] = note.consumedThrough;
+    consumedTo[note.stem] = note.consumedThrough + split.head.length;
     break;
   }
 
   if (processedStems.length === 0 && !partial) return undefined;
   const content = parts.join(separator);
-  return { content, processedStems, noteHashes, consumedLengths, ...(partial ? { partial } : {}) };
+  return { content, processedStems, noteHashes, consumedFrom, consumedTo, ...(partial ? { partial } : {}) };
 }
 
 /** Usage is reported for every outcome that reached the model, including failures. */
@@ -238,7 +243,10 @@ export async function consolidateMemory(options: {
   if (!gate.proceed) return { status: "skipped", reason: gate.reason };
 
   const existingRaw = await options.store.readMemory("workspace");
-  const baseHash = await options.store.memoryHash("workspace");
+  // Consolidation replaces only the document it owns; the append log is separate and is recorded as
+  // folded-in rather than overwritten.
+  const baseHash = await options.store.consolidatedHash();
+  const appendedLength = await options.store.appendedLength();
   const existing = await options.store.readCurated("workspace");
   const message = buildConsolidationMessage(gate.notes, existing);
   if (!message) return { status: "skipped", reason: "no readable sessions" };
@@ -279,11 +287,14 @@ export async function consolidateMemory(options: {
     // Even a declined pass must record progress: the partial head was read and paid for, so the
     // remainder becomes the note and only fully-read notes are marked declined. Otherwise the same
     // prefix is resubmitted on every startup.
+    // A declined region was read and judged worthless, so it is consumed like any other: advancing
+    // the offset is what stops it being resubmitted. A separate "declined" verdict on top would
+    // additionally exclude whatever is appended after it.
     const declined = await options.store.commitConsolidation({
       now,
       expectedNoteHashes: message.noteHashes,
-      consumedLengths: message.consumedLengths,
-      declineStems: message.processedStems,
+      consumedFrom: message.consumedFrom,
+      consumedTo: message.consumedTo,
       recordConsolidation: false,
     });
     await lock.rollback(hold);
@@ -316,8 +327,10 @@ export async function consolidateMemory(options: {
   const committed = await options.store.commitConsolidation({
     now,
     memory: { content, expectedHash: baseHash },
+    foldedAppendsThrough: appendedLength,
     expectedNoteHashes: message.noteHashes,
-    consumedLengths: message.consumedLengths,
+    consumedFrom: message.consumedFrom,
+    consumedTo: message.consumedTo,
     recordConsolidation: true,
   });
   if (committed === "conflict") {

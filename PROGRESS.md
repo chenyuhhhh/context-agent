@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 19 第八轮复审）
+> 最后更新：2026-09-01（阶段 20 第九轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–18 已完成，阶段 19 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Trust marker 改造可保留，但 Memory rename claim 仍会丢并发 append 且 crash 后遗留不可见 `.claimed` 文件，修复前不合并发布。
+**阶段 1–19 已完成，阶段 20 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Session Note offset 方向可保留，但 curated check-then-rename 仍丢 append，重复 Consolidation 还会重复累加相对 offset，修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -27,7 +27,8 @@
 | 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ✅ 已完成 |
 | 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ✅ 已被阶段 18 取代 |
 | 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ✅ 已被阶段 19 取代 |
-| 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ⚠️ 第八轮复审重开 |
+| 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ✅ 已被阶段 20 取代 |
+| 20 | 第八轮复审修复：Session Note consumed offset | ⚠️ 第九轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -774,7 +775,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 20：第八轮复审修复
 
-**状态：已完成**
+**状态：第九轮复审重开**
+
+第九轮复审确认 Session Note 不再 rename/delete 后关闭了 claim 与 SIGKILL 数据消失问题，但 curated `MEMORY.md` 仍在 hash check 后 atomic rename，当前 build 可确定性覆盖 check 后的正常 append；两个 duplicate commit 还会基于更新后的 offset 再加同一相对 length，把未处理内容跳过。legacy declined 迁移顺序及 partial trim/offset 另有两个 P1。完整证据见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第九轮复审。
 
 第八轮审查指出阶段 19 的"rename 认领"仍然不成立。两个 P0 与两个 P1 均已在当前 build 上复现。
 

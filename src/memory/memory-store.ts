@@ -48,10 +48,18 @@ export interface ConsolidationCommit {
   now: number;
   /** New curated document, guarded by the hash observed before the model call. */
   memory?: { content: string; expectedHash: string };
+  /** Absolute offset in the append log that this consolidation already reflects. */
+  foldedAppendsThrough?: number;
   /** Hash of each note's pending region as the model read it, by stem. */
   expectedNoteHashes: Record<string, string>;
-  /** How many characters of each note's pending region were actually folded in, by stem. */
-  consumedLengths?: Record<string, number>;
+  /**
+   * Absolute offsets, by stem: where the model started reading, and where it read to.
+   *
+   * Absolute rather than a length added to whatever the offset happens to be at write time — a
+   * duplicate run would otherwise advance past content no model ever saw.
+   */
+  consumedFrom?: Record<string, number>;
+  consumedTo?: Record<string, number>;
   /** Notes the model judged not worth keeping. */
   declineStems?: string[];
   recordConsolidation: boolean;
@@ -88,6 +96,9 @@ async function writeFileAtomic(file: string, content: string): Promise<void> {
   await rename(temporary, file);
 }
 
+/** Pseudo-stem tracking how much of the workspace append log consolidation has folded in. */
+const APPENDS_STEM = "__appends__";
+
 export interface SessionNote {
   stem: string;
   /** The portion not yet folded into curated memory. */
@@ -117,9 +128,13 @@ export class MemoryStore {
   get workspaceDir(): string { return path.join(this.#root, workspaceKey(this.projectId)); }
   get sessionsDir(): string { return path.join(this.workspaceDir, "sessions"); }
 
+  /** Where appends land. Only ever appended to, never replaced. */
   memoryFile(scope: MemoryScope): string {
     return path.join(scope === "global" ? this.globalDir : this.workspaceDir, "MEMORY.md");
   }
+
+  /** Where consolidation writes. Only ever replaced, never appended to. */
+  get consolidatedFile(): string { return path.join(this.workspaceDir, "CONSOLIDATED.md"); }
 
   /** Create the directories memory lives in. Documents appear when something is first written. */
   async ensureScaffold(): Promise<void> {
@@ -135,8 +150,30 @@ export class MemoryStore {
     }
   }
 
+  /**
+   * The document as a reader should see it.
+   *
+   * Consolidated knowledge first, then whatever has been appended since it was produced. The two
+   * live in separate files because one is replaced wholesale and the other is only appended to;
+   * combining them on read is what lets each keep the write pattern that makes it safe.
+   */
   async readCurated(scope: MemoryScope): Promise<string> {
-    return (await this.readMemory(scope)).trim();
+    const appended = (await this.readMemory(scope)).trim();
+    if (scope === "global") return appended;
+    const consolidated = (await readFile(this.consolidatedFile, "utf8").catch(() => "")).trim();
+    const pendingAppends = appended.slice(await this.readConsumed(APPENDS_STEM)).trim();
+    if (!consolidated) return pendingAppends;
+    return pendingAppends ? `${consolidated}\n\n${pendingAppends}` : consolidated;
+  }
+
+  /** Hash of the consolidated document, for a commit to check it has not moved underneath. */
+  async consolidatedHash(): Promise<string> {
+    return contentHash((await readFile(this.consolidatedFile, "utf8").catch(() => "")).trim());
+  }
+
+  /** Length of the append log, so a commit can record how much of it it folded in. */
+  async appendedLength(): Promise<number> {
+    return (await this.readMemory("workspace")).length;
   }
 
   /**
@@ -286,35 +323,46 @@ export class MemoryStore {
     for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
       const raw = await readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8").catch(() => undefined);
       if (raw === undefined) return "conflict";
-      const consumed = await this.readConsumed(stem);
-      // The model read the pending region as it stood; if that prefix changed, the merge is stale.
-      const pending = raw.slice(consumed);
-      const expectedLength = commit.consumedLengths?.[stem] ?? pending.length;
-      if (contentHash(pending.slice(0, expectedLength)) !== expected) return "conflict";
+      const from = commit.consumedFrom?.[stem] ?? 0;
+      const to = commit.consumedTo?.[stem] ?? raw.length;
+      const current = await this.readConsumed(stem);
+      // Already past this region: a duplicate run of the same work, which is a no-op rather than a
+      // failure — but it must not advance the offset again.
+      if (current >= to) continue;
+      // The caller may start past the stored offset because separator whitespace between records is
+      // skipped rather than consumed. Starting before it would mean re-reading consumed content.
+      if (from < current) return "conflict";
+      // The exact region the model read must still be exactly what it read.
+      if (contentHash(raw.slice(from, to)) !== expected) return "conflict";
     }
 
     if (commit.memory) {
-      const file = this.memoryFile("workspace");
+      // Curated memory is written to its own file, never to the one appends go to. Replacing a file
+      // that is simultaneously an append target cannot be made safe: a hash check followed by a
+      // rename is not a compare-and-swap, so an append landing between them is silently discarded.
+      // Splitting the two means consolidation replaces only what it owns, and appends are never in
+      // the path it overwrites.
+      const file = this.consolidatedFile;
       await mkdir(path.dirname(file), { recursive: true });
-      const current = await this.readMemory("workspace");
-      if (contentHash(current) !== commit.memory.expectedHash) return "conflict";
-      // Replacing the document is one atomic rename, so a reader sees either the old or the new one.
-      // A concurrent append can still land first and lose the race; that is why the hash is checked
-      // here and the loser retries, rather than the file being held open across the model call.
+      const current = await readFile(file, "utf8").catch(() => "");
+      if (contentHash(current.trim()) !== commit.memory.expectedHash) return "conflict";
       await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
-      const after = await this.readMemory("workspace");
-      if (!after.includes(commit.memory.content.trim())) return "conflict";
+      // Everything consolidation folded in came from notes, so the appends it summarized can be
+      // retired; anything appended since simply stays.
+      if (commit.foldedAppendsThrough !== undefined) {
+        await this.markConsumed(APPENDS_STEM, commit.foldedAppendsThrough);
+      }
     }
 
-    // Record how far each note has been folded in. Anything appended past this point stays pending.
-    for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
-      const consumed = await this.readConsumed(stem);
-      const length = commit.consumedLengths?.[stem];
-      void expected;
-      if (length !== undefined) await this.markConsumed(stem, consumed + length);
+    // Record how far each note has been folded in, as the absolute offset the model read to.
+    // Re-deriving it from the current offset would let a duplicate run add the same length twice.
+    for (const stem of Object.keys(commit.expectedNoteHashes)) {
+      const to = commit.consumedTo?.[stem];
+      if (to === undefined) continue;
+      if (await this.readConsumed(stem) < to) await this.markConsumed(stem, to);
     }
 
-    await this.clearDeclined(Object.keys(commit.consumedLengths ?? {}));
+    await this.clearDeclined(Object.keys(commit.consumedTo ?? {}));
     await this.markDeclined(commit.declineStems ?? [], commit.now);
     if (commit.recordConsolidation) await this.writeLastConsolidation(commit.now);
     return "committed";
@@ -327,6 +375,9 @@ export class MemoryStore {
    * stem would be excluded from consolidation forever.
    */
   async clearDeclined(stems: readonly string[]): Promise<void> {
+    // Migrate first: a verdict still living only in the legacy map has no marker to delete, and
+    // would otherwise be migrated back into one on the next read and exclude the new content.
+    await this.#migrateLegacyDeclined();
     for (const stem of stems) await rm(this.#declinedMarker(stem), { force: true }).catch(() => {});
   }
 
@@ -346,8 +397,11 @@ export class MemoryStore {
         if (!info.isFile()) continue;
         const stem = entry.slice(0, -3);
         // Only the part past the consumed offset is still pending; earlier bytes are already folded
-        // into curated memory.
-        const consumed = await this.readConsumed(stem);
+        // into curated memory. Leading separator whitespace is skipped by moving the offset rather
+        // than by trimming the string, so every offset and hash refers to the same substring.
+        const recorded = await this.readConsumed(stem);
+        const leading = raw.slice(recorded).length - raw.slice(recorded).trimStart().length;
+        const consumed = recorded + leading;
         const content = raw.slice(consumed);
         if (!content.trim()) continue;
         notes.push({ stem, content, mtimeMs: info.mtimeMs, hash: contentHash(content), consumedThrough: consumed });

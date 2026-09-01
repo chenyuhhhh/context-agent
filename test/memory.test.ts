@@ -14,7 +14,7 @@ import { ConsolidationLock } from "../src/memory/memory-lock.js";
 import { TrustStore } from "../src/app-shell/trust.js";
 import { MemoryRunnerCancelledError } from "../src/memory/memory-runner.js";
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
-import { MemoryConflictError } from "../src/memory/memory-store.js";
+import { MemoryConflictError, contentHash } from "../src/memory/memory-store.js";
 import { redactSecrets } from "../src/memory/redaction.js";
 import { createMemoryTools } from "../src/memory/memory-tools.js";
 import { EMPTY_USAGE } from "../src/agent-runtime/results.js";
@@ -141,8 +141,10 @@ describe("Markdown-backed memory", () => {
     const outcome = await consolidateMemory({ store, complete: async () => "NO_REPLY" });
     expect(outcome.status).toBe("nothing-to-consolidate");
     expect(await store.readCurated("workspace")).toContain("keep me");
-    // Declined notes are recorded as such rather than resubmitted; their files remain on disk.
-    expect(await store.readDeclined()).toHaveProperty("size", 5);
+    // The declined region is consumed, so it is not resubmitted, but the files stay on disk and
+    // anything appended later becomes pending again.
+    expect(await store.listSessionNotes()).toHaveLength(0);
+    expect(await store.readSessionNote("session-1")).toContain("Notes");
   });
 });
 
@@ -253,15 +255,16 @@ describe("Concurrency and durability", () => {
     const outcome = await consolidateMemory({
       store,
       complete: async () => {
-        await store.writeMemory("workspace", "## Existing\n- edited mid-flight");
+        await store.appendMemory("workspace", "## Existing\n- edited mid-flight");
         return "## Consolidated\n- model output";
       },
     });
 
-    expect(outcome.status).toBe("conflict");
-    expect(await store.readCurated("workspace")).toContain("edited mid-flight");
-    // The notes survive so the next pass can retry.
-    expect(await store.listSessionNotes()).toHaveLength(5);
+    // The edit goes to the append log, which consolidation never replaces, so both survive.
+    expect(outcome.status).toBe("completed");
+    const curated = await store.readCurated("workspace");
+    expect(curated).toContain("edited mid-flight");
+    expect(curated).toContain("model output");
   });
 
   it("does not re-pay for notes the model already declined", async () => {
@@ -997,7 +1000,8 @@ describe("Concurrent trust updates", () => {
     const commit = store.commitConsolidation({
       now: Date.now(),
       expectedNoteHashes: { [stem]: pending.hash },
-      consumedLengths: { [stem]: pending.content.length },
+      consumedFrom: { [stem]: pending.consumedThrough },
+      consumedTo: { [stem]: pending.consumedThrough + pending.content.length },
       recordConsolidation: true,
     });
     await handle.write("\n\n## Notes\n- written through an open handle\n");
@@ -1058,14 +1062,16 @@ describe("Consolidation commit atomicity", () => {
     return {
       store,
       stem,
-      baseHash: await store.memoryHash("workspace"),
+      baseHash: await store.consolidatedHash(),
+      appendedLength: await store.appendedLength(),
       noteHash: pending.hash,
-      noteLength: pending.content.length,
+      noteFrom: pending.consumedThrough,
+      noteTo: pending.consumedThrough + pending.content.length,
     };
   }
 
   it("keeps a note appended to during the model call, consuming only what was read", async () => {
-    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
+    const { store, stem, baseHash, noteHash, noteFrom, noteTo } = await seeded();
     // The session keeps working while consolidation waits on the model.
     await store.writeSessionNote("s1", "## Notes\n- appended during the model call");
 
@@ -1073,7 +1079,8 @@ describe("Consolidation commit atomicity", () => {
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
       expectedNoteHashes: { [stem]: noteHash },
-      consumedLengths: { [stem]: noteLength },
+      consumedFrom: { [stem]: noteFrom },
+      consumedTo: { [stem]: noteTo },
       recordConsolidation: true,
     });
 
@@ -1085,52 +1092,57 @@ describe("Consolidation commit atomicity", () => {
     expect(notes[0].content).not.toContain("a fact");
   });
 
-  it("conflicts rather than overwriting memory appended during the model call", async () => {
-    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
+  it("keeps memory appended during the model call alongside the merged document", async () => {
+    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
     await store.appendMemory("workspace", "## Explicit\n- remembered by the user");
 
     const result = await store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      foldedAppendsThrough: appendedLength,
       expectedNoteHashes: { [stem]: noteHash },
-      consumedLengths: { [stem]: noteLength },
+      consumedFrom: { [stem]: noteFrom },
+      consumedTo: { [stem]: noteTo },
       recordConsolidation: true,
     });
 
-    expect(result).toBe("conflict");
-    expect(await store.readCurated("workspace")).toContain("remembered by the user");
-    expect(await store.listSessionNotes()).toHaveLength(1);
+    // Consolidation replaces only the document it owns, so an append it never saw is not discarded.
+    expect(result).toBe("committed");
+    const curated = await store.readCurated("workspace");
+    expect(curated).toContain("remembered by the user");
+    expect(curated).toContain("model output");
   });
 
   it("keeps content that races the commit itself", async () => {
-    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
+    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
 
     const commit = store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      foldedAppendsThrough: appendedLength,
       expectedNoteHashes: { [stem]: noteHash },
-      consumedLengths: { [stem]: noteLength },
+      consumedFrom: { [stem]: noteFrom },
+      consumedTo: { [stem]: noteTo },
       recordConsolidation: true,
     });
     // Land an append while the commit is mid-flight rather than before it starts.
     await new Promise((resolve) => setImmediate(resolve));
     await store.appendMemory("workspace", "## Explicit\n- racing append");
-    const result = await commit;
+    await commit;
 
-    // Whoever loses the race must be detectable, and the note must remain consumable either way.
-    if (result === "conflict") {
-      expect(await store.readCurated("workspace")).toContain("racing append");
-    }
+    // Appends go to a file consolidation never replaces, so the race cannot cost anything.
+    expect(await store.readCurated("workspace")).toContain("racing append");
     expect(await store.readSessionNote("s1")).toContain("a fact");
   });
 
   it("never removes a note file, so a crash cannot strand its content", async () => {
-    const { store, stem, noteHash, noteLength } = await seeded();
+    const { store, stem, noteHash, noteFrom, noteTo } = await seeded();
 
     const result = await store.commitConsolidation({
       now: Date.now(),
       expectedNoteHashes: { [stem]: noteHash },
-      consumedLengths: { [stem]: noteLength },
+      consumedFrom: { [stem]: noteFrom },
+      consumedTo: { [stem]: noteTo },
       recordConsolidation: true,
     });
 
@@ -1148,18 +1160,146 @@ describe("Consolidation commit atomicity", () => {
   });
 
   it("commits normally when nothing changed underneath", async () => {
-    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
+    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
 
     const result = await store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      foldedAppendsThrough: appendedLength,
       expectedNoteHashes: { [stem]: noteHash },
-      consumedLengths: { [stem]: noteLength },
+      consumedFrom: { [stem]: noteFrom },
+      consumedTo: { [stem]: noteTo },
       recordConsolidation: true,
     });
 
     expect(result).toBe("committed");
     expect(await store.readCurated("workspace")).toBe("## Merged\n- model output");
     expect(await store.listSessionNotes()).toHaveLength(0);
+  });
+});
+
+describe("Curated memory write separation", () => {
+  it("keeps an append that lands after consolidation read the document", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "## Base\n- original");
+
+    // What consolidation captures before its model call.
+    const expectedHash = await store.consolidatedHash();
+    const foldedAppendsThrough = await store.appendedLength();
+
+    // The user records something explicitly while the model is running.
+    await store.appendMemory("workspace", "## Explicit\n- remembered by the user");
+
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Merged\n- model output", expectedHash },
+      foldedAppendsThrough,
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    // Appends and consolidation write different files, so neither can overwrite the other.
+    expect(result).toBe("committed");
+    const curated = await store.readCurated("workspace");
+    expect(curated).toContain("remembered by the user");
+    expect(curated).toContain("model output");
+    // The append consolidation did summarize is not shown twice.
+    expect(curated).not.toContain("original");
+  });
+
+  it("conflicts when the consolidated document moved underneath", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stale = await store.consolidatedHash();
+
+    await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## First\n- one", expectedHash: stale },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    // A second commit built on the pre-first-run view must not clobber the newer document.
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Second\n- two", expectedHash: stale },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+    expect(result).toBe("conflict");
+    expect(await store.readCurated("workspace")).toContain("one");
+  });
+});
+
+describe("Consumption offsets", () => {
+  it("does not advance twice when the same work is committed again", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "AAAA\nBBBB\nCCCC");
+    const pending = (await store.listSessionNotes())[0]!;
+    const from = pending.consumedThrough;
+    const to = from + 5;
+    const commit = () => store.commitConsolidation({
+      now: Date.now(),
+      expectedNoteHashes: { [stem]: contentHash(pending.content.slice(0, 5)) },
+      consumedFrom: { [stem]: from },
+      consumedTo: { [stem]: to },
+      recordConsolidation: true,
+    });
+
+    // The advisory lock permits a duplicate run, so committing the same work twice must be a no-op
+    // rather than skipping content no model ever read.
+    expect(await commit()).toBe("committed");
+    expect(await commit()).toBe("committed");
+    expect(await store.readConsumed(stem)).toBe(to);
+    expect((await store.listSessionNotes())[0]!.content).toContain("BBBB");
+  });
+
+  it("reports a pending region whose hash matches its own offsets", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## First\n- consumed");
+    const first = (await store.listSessionNotes())[0]!;
+    await store.commitConsolidation({
+      now: Date.now(),
+      expectedNoteHashes: { [stem]: first.hash },
+      consumedFrom: { [stem]: first.consumedThrough },
+      consumedTo: { [stem]: first.consumedThrough + first.content.length },
+      recordConsolidation: true,
+    });
+
+    await store.writeSessionNote("s1", "## Second\n- new");
+    const next = (await store.listSessionNotes())[0]!;
+    // The separator between records must not make the reported region disagree with its hash, which
+    // would make every later pass conflict permanently.
+    expect(next.content.startsWith("\n")).toBe(false);
+    expect(contentHash(next.content)).toBe(next.hash);
+
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      expectedNoteHashes: { [stem]: next.hash },
+      consumedFrom: { [stem]: next.consumedThrough },
+      consumedTo: { [stem]: next.consumedThrough + next.content.length },
+      recordConsolidation: true,
+    });
+    expect(result).toBe("committed");
+  });
+
+  it("clears a legacy declined verdict when the note gains new content", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await mkdir(store.workspaceDir, { recursive: true });
+    const stem = store.sessionStem("s1");
+    // An install that predates per-note markers.
+    await writeFile(store.statePath, JSON.stringify({ declinedStems: { [stem]: 123 } }));
+
+    await store.writeSessionNote("s1", "## Notes\n- brand new content");
+    expect(await store.readDeclined()).not.toContain(stem);
   });
 });

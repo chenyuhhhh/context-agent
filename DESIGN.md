@@ -284,13 +284,15 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖，因此这两条路径不需要任何锁。这一点是整个并发设计的支点：早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才需要跨进程互斥锁，而该锁又衍生出回收判据、原子心跳、token 释放等一连串问题——需求是自己造出来的。参考实现（xai-grok-build 的 `xai-grok-memory`）同样只用 `O_APPEND`。
 
-只有 Consolidation 会整篇改写文档。它的模型调用可以使用**尽力而为**的建议锁减少重复费用，但该锁不能承担提交安全。当前尝试以 rename 将 mutable append file 移到 claimed 路径也不构成冻结：rename 前已打开的 fd 仍可继续写入旧 inode，rename 后 canonical path 又可被新 appender 创建，进程崩溃还会留下读取方不可见的 `.claimed` orphan。因此最终提交必须使用可恢复事务/CAS，或把写入改为唯一 immutable segments、让 Consolidation 发布 immutable generation/消费记录且不破坏 writer 正在使用的 inode；在此性质实现前不能称归并幂等。
+Session Note 终生只追加，不再 rename、truncate 或 delete；Consolidation 以 per-note consumed offset 记录已处理 prefix，因此 crash 和并发 append 不会移动 writer inode。Offset 必须以模型读取时的 absolute base/target 提交并保持幂等：duplicate run 不能在提交时读取新 offset 后再次累加同一 relative length。
+
+Curated `MEMORY.md` 仍不能同时作为无锁 append target 与 whole-document replace target。Hash check 后的 atomic rename 不是 CAS，check 后落下的 remember/manual append仍会被覆盖。应把显式 append 与 Consolidation generation 分开存储并组合读取，改成 framed append generation log，或使用真正事务；建议锁只能减少模型费用。
 
 记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
 
-信任状态使用每 project 独立 marker：不同项目的 grant/revoke 不共享 snapshot，读取不缓存，因此不需要把 instruction-authority 安全边界放在自旋锁之后。declined verdict 同样使用每 Note marker；旧 `state.json.declinedStems` 需要一次性迁移或可覆盖 tombstone，否则旧 verdict 无法被新内容清除。
+信任状态使用每 project 独立 marker：不同项目的 grant/revoke 不共享 snapshot，读取不缓存，因此不需要把 instruction-authority 安全边界放在自旋锁之后。declined verdict 同样使用每 Note marker；迁移旧 `state.json.declinedStems` 必须发生在 clear 前，或以 tombstone 覆盖，否则新增内容会使旧 verdict 再次复活。
 
-单个文档的临时文件 + `fsync` + 原子 rename（`0600`）只能保证读者不看到截断文件，不会让多次 claim/write/remove 组成可恢复事务。任何中间态必须在启动时可判定并恢复，或通过 immutable 数据模型从根源上不存在。
+临时文件 + `fsync` + 原子 rename（`0600`）只保证单个 replacement 不截断，不提供 compare-and-swap 或多文件事务。
 
 取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
 

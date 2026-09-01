@@ -9,12 +9,13 @@
 - 第五轮修复提交：`b01d619`
 - 第六轮替代实现：`5a44783`
 - 第七轮修复提交：`bbc8af4`
-- 当前复审提交：`267f27d`
+- 第八轮修复提交：`da7bda6`
+- 当前复审提交：`cddfd03`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：按项目 Trust marker 已关闭 whole-set lost update，declined marker 和 verify 顺序也已改善；但“rename 认领”既不能阻止已打开 fd 继续写入被认领 inode，也不能阻止 canonical path 被重新创建后在最终 rename 时覆盖，并且进程崩溃会永久遗留隐藏的 `.claimed` 文件。当前仍有两个 Memory 数据丢失 P0，不建议直接合并发布。本文末尾的第八轮复审结论取代前文历史结论。
+- 当前结论：Session Note 改为 append-only + consumed offset 后不再 rename/delete writer inode，关闭了上一轮 claim/crash P0；但 curated `MEMORY.md` 仍是 hash-check 后 atomic rename，确定性覆盖 check 后 append，且两个允许重复的 Consolidation 会把同一相对 consumed length 累加两次并跳过未处理 Note。当前仍有两个数据丢失 P0，不建议直接合并发布。本文末尾的第九轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -729,6 +730,58 @@ build             通过
 ## 第八轮合并结论
 
 Trust marker 和 per-note declined marker 是正确且可保留的改进；Memory claim-before-consume 则仍把多文件事务、并发 writer 和 crash recovery 建立在路径 rename 的时序假设上。关闭两个数据丢失 P0 前不建议合并或发布。
+
+# 第九轮复审：`cddfd03`
+
+## 已确认关闭
+
+- Session Note 不再 rename、truncate 或 delete；消费进度是独立 marker，SIGKILL 不会让 Note 从标准路径消失。
+- 通过已打开 fd 和正常 `writeSessionNote()` 落下的追加都保留在 consumed offset 之后。
+- Trust marker、per-note declined marker、holder token 和 verify 顺序继续有效。
+- `npm run verify` 通过：13 个测试文件、124 个测试通过。
+
+## P0-1：curated `MEMORY.md` 仍是 check-then-rename，显式 append 会丢失
+
+涉及 `src/memory/memory-store.ts:296-306`。
+
+代码在读取并比较 `expectedHash` 后执行 `writeFileAtomic()`。Atomic rename 只让 reader 看见完整旧版或新版，不会把前置 hash check 变成 CAS。代码注释本身已经承认“concurrent append can still land first and lose the race”，但随后所谓 loser 检测只检查结果是否包含模型输出；模型输出本来就在新文件中，因此无法发现被覆盖的 append。
+
+当前 build 已确定性复现：让 `readMemory()` 返回校验用旧内容后、返回调用者前执行正常 `appendMemory("## Late …")`，commit 仍返回 `committed`，最终 `MEMORY.md` 只剩模型输出，显式 remember 内容消失。
+
+Session Note offset 解决不了 curated document 的双写模型。需要把用户/remember append 与 Consolidation generation 分开存储并在读取时组合，或让 curated memory 本身成为带 framing 的 append event/generation log；继续原地替换 canonical `MEMORY.md` 仍需要真正 CAS/事务。
+
+## P0-2：重复 Consolidation 会把相对 consumed length 累加两次
+
+涉及 `src/memory/memory-store.ts:286-315`。
+
+建议锁明确允许 duplicate run。两个 commit 可以都基于同一个 `consumed=0` 验证同一 prefix；写 marker 时却重新读取当前 offset，再执行 `consumed + length`。若 A 先写入 5，B 随后重读 5，就会写成 10，虽然二者都只处理了前 5 个字符。
+
+本轮通过控制 `readConsumed()` 调度确定性复现：两个 commit 均返回 `committed`，marker 从 0 前进到 10，原 Note `AAAA\nBBBB\nCCCC` 的待处理内容直接变成 `CCCC`，`BBBB` 未进入任何模型输出却被跳过。
+
+消费提交必须携带模型读取时的 absolute base offset 与 absolute target offset。提交时若 current offset 不是 expected base，应 conflict 或把同一 target 作为幂等成功；不能在提交阶段基于新 current offset 再做相对加法。
+
+## P1-1：legacy declined 仍可在新内容追加后复活
+
+`writeSessionNote()` 先调用 `clearDeclined()`，但 legacy map 只在之后第一次 `readDeclined()` 时迁移。旧 state 中被 decline 的 stem 新增内容时没有 marker 可删；下一次读取再把旧 verdict 迁移成 marker，于是新内容仍被排除。当前 build 已复现。应在任何 clear 前完成迁移，或让 clear 同时从 legacy state 删除该 stem/写 tombstone。
+
+## P1-2：已消费 Note 的 partial pass 会因前导 separator 永久 conflict
+
+Note 被完整消费后，后续 `writeSessionNote()` 会追加 `\n\n` separator。`listSessionNotes()` 的 pending content 保留该前导空白，但 partial message 使用 `note.content.trim()` 计算 hash/length；commit 则从原始 pending 起点 slice。对于超长新内容，模型调用成功后 commit 固定 hash mismatch。当前 build 已复现。partial offset/hash 必须基于同一份未经 trim 的原始字符串，或显式把 trim offset 计入 absolute consumed target。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、124 个测试通过
+build             通过
+```
+
+本轮未重新运行付费 `npm run smoke:memory`。此外完成四项当前 build 定点复现：curated append 被覆盖、duplicate commit offset 从 0 错进到 10、legacy declined 新内容被重新排除、消费后超长 pending partial 固定 conflict。
+
+## 第九轮合并结论
+
+offset 模型是上一轮 rename claim 的实质改进，可以保留；但 offset 必须是绝对且幂等的，curated document 也必须停止同时承担 append target 与 replace target。两个 P0 修复前不建议合并或发布。
 
 # 第三轮最终结论（历史）
 
