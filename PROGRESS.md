@@ -772,6 +772,32 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 并发 declined 标记    丢失 0/10
 ```
 
+## 阶段 20：第八轮复审修复
+
+**状态：已完成**
+
+第八轮审查指出阶段 19 的"rename 认领"仍然不成立。两个 P0 与两个 P1 均已在当前 build 上复现。
+
+已完成内容：
+
+- **P0-1 rename 认领既不能冻结文件也不能保护新路径**：rename 只改变路径绑定，**不能撤销追加者早已持有的 fd**——该写入者会在 hash 校验之后继续写入被认领的 inode；也不能阻止 canonical 路径被重新创建后又被最终写入覆盖。已复现"提交前打开的 fd 追加丢失"与"claim 后 canonical 追加丢失"；
+- **P0-2 claim 后崩溃使内容永久消失**：多次 rename/write/remove 组成的事务在中途被 SIGKILL 时，笔记只以隐藏的 `.claimed` 名存在，`readSessionNote()` 返回 undefined（已用真实子进程复现）；
+- **改为记录消费偏移**：会话笔记终生只追加，从不 rename、截断或删除；Consolidation 只记录 `consumed/<stem>.json` 中的偏移量，下次读取偏移之后的部分。提交期间任何时刻落下的追加——无论新打开还是提交前就持有的 fd——都落在偏移之后，自然成为下一轮的待处理内容；崩溃时所有文件都在原处，因为没有任何一步移动过文件。该模型同时消除了 P1-2 所指的 restore 覆盖路径，因为已无需还原；
+- **P1-1 旧 declined 状态无法清除**：`readDeclined()` 此前每次都并入 legacy `state.json` 映射，而 `clearDeclined()` 只删新标记，旧安装中的 stem 即使追加新内容也永远被排除。改为首次读取时一次性迁移为按笔记标记并置迁移位。
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              13 个测试文件、124 个测试通过（阶段 19 为 121）
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
+定点复现              SIGKILL 中断提交后笔记仍可读且重新待处理；提交前打开的 fd 追加得以保留
+```
+
+新增回归测试覆盖：真实子进程 SIGKILL 中断提交、提交前已打开句柄的追加、消费后笔记文件仍在且后续追加重新待处理。
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
