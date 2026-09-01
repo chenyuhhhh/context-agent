@@ -667,6 +667,40 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 阻塞事件循环的持有者   10 次试验零临界区重叠
 ```
 
+## 阶段 17：第五轮复审修复
+
+**状态：已完成**
+
+依据第五轮审查修复两个 P0 与两个 P1。四项均先在当前 build 上复现。
+
+已完成内容：
+
+- **P0-1 dead owner 并发回收破坏互斥**：锁在多轮修复中积累了多处"先读状态再据此行动"的序列（读 owner → 判定已死 → 删除 → 新建），每一处都是竞态。6 个竞争者争抢同一个 dead lock 时，15 次试验中 12 次有两个进程同时进入临界区，并伴随 ENOTEMPTY/ENOENT。**逐个修补症状又衍生出三个同类变体**，因此重写为只依赖单一原语：创建锁目录（文件系统保证串行化），其余一律不参与所有权判定。配套改动：锁目录先在别处组装好 owner 记录再整体 rename 就位，杜绝"目录存在但无 owner"的中间态；心跳记录移出 owner 文件（owner 文件必须保持仅可独占创建）；释放时先 rename 到私有路径再删除，已被回收的旧持有者删不掉新持有者的锁；
+- **P0-2 并发 Trust 更新撤销 revoke**：两个 Runtime 分别撤销 X、授予 Y 时各自写回过期快照，X 被恢复，10 次试验 10 次复现。改为读-改-写在锁内进行并在锁内重读；
+- **P1-1 多进程测试可能验证过期 dist**：原实现仅在 `dist` 缺失时构建，而 `verify` 的顺序是 typecheck → test → build，因此已存在的 `dist` 恰好是上一次运行的产物——正好过期于本次待验证的改动。改为每次运行强制构建一次；
+- **P1-2 超长 Consolidation 输出被截断后提交**：合法 `##` 开头但超出 16000 字符的响应会先截断再覆盖记忆并删除笔记，尾部永久丢失且文档停在半句话上。改为按失败处理并保留笔记。
+
+**测量方法本身也修正了**：早期压测让多个子进程向同一日志文件 append，其交错本身会被误判为临界区重叠。改为每个子进程写各自的文件并用 `process.hrtime.bigint()` 计时后，25 次试验 × 8 竞争者在三种场景（普通争抢、预置 dead owner、持有者阻塞事件循环超过 `staleAfterMs`）下均无重叠。
+
+主要文件：
+
+- [`src/memory/memory-lock.ts`](./src/memory/memory-lock.ts)
+- [`src/app-shell/trust.ts`](./src/app-shell/trust.ts)
+- [`src/memory/consolidate.ts`](./src/memory/consolidate.ts)
+- [`test/memory-multiprocess.test.ts`](./test/memory-multiprocess.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              13 个测试文件、113 个测试通过（阶段 16 为 111）
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
+多进程锁压测          25 次试验 × 8 竞争者 × 3 种场景，零重叠、零异常
+并发 Trust            10 次试验零丢失（修复前 10/10 丢失）
+```
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
