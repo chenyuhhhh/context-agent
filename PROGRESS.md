@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 13）
+> 最后更新：2026-09-01（阶段 14）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–13 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+**阶段 1–14 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -22,6 +22,7 @@
 | 11 | 记忆系统审查修复：产品接线、并发与原子写、凭据脱敏、触发点补全 | ✅ 已完成 |
 | 12 | 审查 P2 修复：指令文件优先级、Trust 命令、Flush 状态恢复 | ✅ 已完成 |
 | 13 | 复审修复：数据丢失、Consolidation 脱敏、跨进程互斥 | ✅ 已完成 |
+| 14 | Product Runtime 跨会话集成测试 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -555,7 +556,41 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 16 项检查）
 并发压测              6 进程 × 30 轮 × 8 写入者，零丢失
 ```
 
-未完成：P2-1 要求的完整 `createProductRuntime()` 跨会话集成测试仍未建立，当前跨会话测试串联了真实的 Flush、Consolidation 与 Packet Builder，但第二个会话的候选是手工构造的。
+P2-1 要求的完整 `createProductRuntime()` 跨会话集成测试已在阶段 14 补齐。
+
+## 阶段 14：Product Runtime 跨会话集成测试
+
+**状态：已完成**
+
+补齐复审 P2-1：此前所有记忆测试都直接驱动 Flush、Consolidation 与 Packet Builder，无法覆盖"实现正确但接线错误"这一类缺陷——而本分支最严重的问题（记忆在产品中被静默关闭）恰好属于此类。
+
+已完成内容：
+
+- 新增 [`test/product-memory-integration.test.ts`](./test/product-memory-integration.test.ts)，全部经由 `createProductRuntime()` 与 faux provider 执行，覆盖 extension 注册、feature 门控、shutdown drain 与下一会话 context hook：
+  - 普通产品运行确实注册 `remember` 与 `search_memory`（针对静默关闭的回归测试）；
+  - 会话 1 Flush → Consolidation → 会话 2 的 Context Packet 中可见该事实，且带 `Curated Memory` 段与未验证声明；
+  - 不同 workspace 不共享记忆；
+  - 评测 trial 不注册记忆工具、结束后不留下任何跨会话状态；
+  - 项目指令文件被加载，未信任时不具指令权。
+
+**测试过程中发现并修复一个真实缺陷**：`dispose()` 才会发出 `session_shutdown`，而 Runtime 的 background drain 在 `dispose()` **之前**执行，导致退出前的最终 Flush 刚被启动就被丢弃——这正是该 Flush 存在的意义（会话未触及压缩阈值即结束）。修正为 dispose 之后再 drain 一次，并设 20 秒上限，避免退出时挂在慢模型上。
+
+为此新增两个刻意收窄的测试接缝：`CreateProductRuntimeOptions.modelRuntime` 与 `memoryModel`。记忆抽取原本解析固定的 provider/model，脚本化 runtime 中并不存在，Flush 会以 "model unavailable" 失败且只在审计日志中可见——这也是该测试最初几次失败难以定位的原因。
+
+主要文件：
+
+- [`test/product-memory-integration.test.ts`](./test/product-memory-integration.test.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              12 个测试文件、96 个测试通过（阶段 13 为 91）
+npm run build         通过
+npm run verify        通过（连续 2 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 16 项检查）
+```
 
 ## 下一步
 
@@ -565,7 +600,6 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 16 项检查）
 - 新旧 Shadow 语义的 trial 不混合汇总。
 - 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
 - 记忆的跨会话专项评测（独立数据目录、first session / mutation / next session 三阶段）尚未以真实模型运行，目前只有确定性链路测试。
-- 需补一个使用 fake provider 的完整 Product Runtime 跨会话集成测试，覆盖产品 feature wiring、shutdown drain 与下一会话 context hook 注入。
 
 ## 维护规则
 
