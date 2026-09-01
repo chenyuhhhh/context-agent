@@ -22,6 +22,9 @@ import { consolidateMemory, MAX_GLOBAL_CHARS } from "../memory/consolidate.js";
 
 /** Consolidation runs in the background but must not outlive a session waiting to exit. */
 const CONSOLIDATION_TIMEOUT_MS = 120_000;
+
+/** Bound on work started by session_shutdown, so exiting cannot hang on a slow model. */
+const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
@@ -61,6 +64,21 @@ export interface CreateProductRuntimeOptions {
     seed: number;
     models?: EvaluationModelConfiguration;
   };
+  /**
+   * Pre-built model runtime, for tests that drive the product with a scripted provider.
+   *
+   * Production always builds its own from the configured credential paths; supplying one here is the
+   * only way to exercise the assembled runtime without network access or real credentials.
+   */
+  modelRuntime?: ModelRuntime;
+  /**
+   * Override the model bound to memory extraction.
+   *
+   * Memory otherwise resolves a fixed provider and model, which a scripted test runtime does not
+   * have; without this a flush fails as "model unavailable" and the failure is only visible in the
+   * audit log.
+   */
+  memoryModel?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
 }
 
 export async function createProductRuntime(
@@ -86,7 +104,7 @@ export async function createProductRuntime(
     return promise;
   };
 
-  const modelRuntime = await ModelRuntime.create({
+  const modelRuntime = options.modelRuntime ?? await ModelRuntime.create({
     authPath: paths.authFile,
     modelsPath: paths.modelsFile,
     modelsStorePath: paths.modelsStoreFile,
@@ -170,7 +188,8 @@ export async function createProductRuntime(
       } });
     const memoryModels = options.evaluation?.models ?? (options.evaluation ? OPENAI_CODEX_EVALUATION_MODELS : OPENAI_CODEX_PRODUCT_MODELS);
     const memoryRunner = new MemoryRunner({
-      modelRuntime, binding: memoryModels.memory, cwd: effectiveCwd, agentDir: paths.configDir,
+      modelRuntime, binding: options.memoryModel ?? memoryModels.memory,
+      cwd: effectiveCwd, agentDir: paths.configDir,
     });
     const extensionFactories = [
       ...(runtimeFeatures.gssc === false ? [] : [{ name: "context-agent-gssc", factory: contextExtension, hidden: true }]),
@@ -373,7 +392,20 @@ export async function createProductRuntime(
         if (backgroundRuns.size === 0) break;
       }
       if (backgroundRuns.size > 0 && Date.now() >= deadline) await runtime.session.abort().catch(() => {});
+      // `dispose()` is what emits session_shutdown, so work started by that event -- the final memory
+      // flush above all -- is only scheduled here. Drain once more afterwards, or the flush that
+      // exists to catch a session ending early would be abandoned the moment it starts.
       await dispose();
+      if (backgroundRuns.size > 0) {
+        const shutdownDeadline = Date.now() + Math.max(drainTimeoutMs, SHUTDOWN_WORK_TIMEOUT_MS);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...backgroundRuns]),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, shutdownDeadline - Date.now())); }),
+          ]);
+        } finally { if (timer) clearTimeout(timer); }
+      }
     }
     finally {
       await Promise.all([...activeSandboxes].map((sandbox) => sandbox.stop(true)));
