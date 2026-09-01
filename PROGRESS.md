@@ -704,6 +704,40 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 并发 Trust            10 次试验零丢失（修复前 10/10 丢失）
 ```
 
+## 阶段 18：按参考实现重构并发设计
+
+**状态：已完成**
+
+阶段 13–17 连续五轮审查都在修同一个跨进程互斥锁，且**每一轮的修复都引入了下一轮的缺陷**。回头查阅本设计的参考实现（xai-grok-build 的 `xai-grok-memory`）后确认：该锁从一开始就不必要。
+
+参考实现的做法：
+
+- `append_to_memory` 使用 `OpenOptions::append(true)`，**不加锁**——文件系统保证并发追加不互相覆盖；
+- 只有 dream（归并）有锁，且 `dream_lock.rs` 的注释明确写着"acquisition is **best-effort** … two processes can rarely both believe they won. Callers must **tolerate duplicate consolidation** (dream is idempotent)"；
+- 锁协议极简：写入 PID → 回读确认；回收条件为 PID 已消失或超时；
+- 锁文件的 mtime 兼作"上次归并时间"，失败时 `rollback` 恢复原值。
+
+已完成内容：
+
+- **`appendMemory` 与 `writeSessionNote` 改为 `O_APPEND`**，去掉这两条路径上的全部锁。这是根因：早期把追加写成"读全文 → 拼接 → 覆盖"，由此才需要互斥锁，而锁又衍生出回收判据、原子心跳、token 释放等一连串问题——**需求是自己造出来的**；
+- **`memory-lock.ts` 从 215 行互斥机制降为 112 行建议锁**（`ConsolidationLock`）：写 PID 回读确认、PID 或超时回收、mtime 兼作时间戳、失败可 rollback。明确记录其为尽力而为且归并幂等；
+- **移除记忆文档的占位文本**。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——本阶段该规则曾以三种方式把真实条目误判为空。改为文件不存在即记忆为空；
+- **信任文件保留互斥锁**：它是整集合快照而非追加日志，两个 Runtime 改动不同项目时会各自写回过期视图（乐观重试无法覆盖此情形，因为二者读到的内容完全相同）。该临界区内无模型调用，用带超时的自旋即可；
+- 多进程测试相应改写：不再验证严格互斥，改为验证跨进程追加不丢内容、建议锁能挡住并发归并、死进程的锁可接管；
+- 记录 [ADR-0031](./docs/adr/0031-append-memory-instead-of-locking-it.md)，说明为何不再追求跨进程强互斥。
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              13 个测试文件、115 个测试通过
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
+跨进程追加压测        20 次试验 × 8 进程 = 160 次并发追加，零丢失（无锁参与）
+记忆测试套件          连续 6 次全绿
+```
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。

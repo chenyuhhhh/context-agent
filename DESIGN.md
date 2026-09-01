@@ -260,9 +260,10 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 <dataDir>/memory/
   MEMORY.md                      全局：跨项目的稳定用户偏好
   <project>-<hash>/
-    MEMORY.md                    项目：已整理的持久知识
+    MEMORY.md                    项目：已整理的持久知识（首次写入时创建）
     sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
-    state.json                   上次整理时间
+    state.json                   归并调度与消费状态
+    .consolidation-lock          归并建议锁；其 mtime 即上次归并时间
 ```
 
 文件即权威存储，用户可直接读写删；`/memory` 提供查看、列出、定位、清空和导出。
@@ -281,15 +282,15 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 安全边界：进入模型前对会话做凭据脱敏（API key、token、密码、私钥、Authorization 头、连接串、`.env` 赋值），模型输出落盘前再次脱敏；System Prompt 声明会话为不可信数据且禁止执行其中指令、禁止记录任何 secret。命中的规则名进入审计事件，正文不记录。
 
-并发与持久性：记忆文件通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。原子 rename 只保证读者不会看到半个文件，不提供 compare-and-swap，因此所有 read-modify-write（记忆文档、会话笔记、`state.json`、scaffold 初始化）都在跨进程互斥锁内执行。
+并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖，因此这两条路径不需要任何锁。这一点是整个并发设计的支点：早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才需要跨进程互斥锁，而该锁又衍生出回收判据、原子心跳、token 释放等一连串问题——需求是自己造出来的。参考实现（xai-grok-build 的 `xai-grok-memory`）同样只用 `O_APPEND`。
 
-互斥必须建立在一个同时覆盖 acquire、crash recovery 与 release 的所有权原语上。仅用 atomic mkdir/rename 获取 Lock 不足以证明互斥：若 stale recovery 先读取 owner、随后删除 canonical lock path，较迟完成的删除可以落在另一个等待者刚获得的新 Lock 上。任何自动 recovery 都必须由 OS crash-release lock、SQLite transaction 或写入者校验的 fencing token提供；否则应失败关闭并要求显式维护恢复。
+只有 Consolidation 会整篇改写文档，它持有一个**尽力而为**的建议锁：写入自己的 PID 后回读确认，缩小但不消除竞争窗口。这是有意的——归并是幂等的，两个进程归并同一批笔记会产生等价结果，且提交阶段还有内容 hash 校验兜底；该锁的目的是避免重复付费调用模型，而非保证严格互斥。锁文件的 mtime 同时记录上次归并时间；运行失败时 `rollback` 恢复原 mtime，避免把失败当成功。锁的回收条件是 PID 已消失或锁超过 30 分钟未更新。
 
-当前 staging-directory + rename 可以避免“目录存在但 owner 尚未写入”的中间态，也能串行普通 acquisition；本机活 PID 也不会因 heartbeat 超时被回收。但 dead owner 的多等待者 cleanup 仍包含 read-then-remove TOCTOU，因此在该路径修复前不能声称完整跨进程互斥。记忆目录不设计为跨机器共享；跨主机共享还需要更严格的 fencing 语义。
+记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
 
-信任文件的读-改-写需要在同一可靠锁内重新读取：这能避免两个普通 Runtime 各自写回旧快照，但其安全性仍依赖底层 Lock 在 crash recovery 时保持互斥。
+信任文件保留互斥锁：它是整集合快照而非追加日志，两个 Runtime 分别改动不同项目时会各自写回过期视图。该临界区内没有模型调用，因此用带超时的自旋即可。
 
-Consolidation 的模型调用在锁外执行，提交则是单个临界区：重新校验 `MEMORY.md` 与所有将被改写或删除的会话笔记的内容 hash，任一不符即整体放弃（返回 conflict），不修改任何文件。这防止模型运行期间追加到笔记的新内容随文件一起被删除。
+单个文档的整篇改写（Consolidation 提交、`state.json` 更新）仍通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。Consolidation 的模型调用在锁外执行，提交时重新校验 `MEMORY.md` 与所有将被改写或删除的会话笔记的内容 hash，任一不符即整体放弃（返回 conflict），不修改任何文件。这防止模型运行期间追加到笔记的新内容随文件一起被删除。
 
 取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
 
