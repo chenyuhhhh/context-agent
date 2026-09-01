@@ -22,7 +22,6 @@ function completed(runId: string, kind: "evidence-verification" | "completion-re
     validation: [],
     changedFiles: [],
     workingNotes: [],
-    memoryCandidates: [],
     usage: { ...EMPTY_USAGE, modelCalls: 1 },
     shadowReport: { kind, verdict, summary: "independent review", issues, questions: [], patchSuggestions: [] },
   };

@@ -13,6 +13,7 @@ export interface ProductPaths {
   trustFile: string;
   logsDir: string;
   leasesDir: string;
+  memoryDir: string;
   cacheDir: string;
   modelsFile: string;
   modelsStoreFile: string;
@@ -65,6 +66,7 @@ export function resolveProductPaths(
     trustFile: join(dataDir, "trust.json"),
     logsDir: join(dataDir, "logs"),
     leasesDir: join(dataDir, "leases"),
+    memoryDir: join(dataDir, "memory"),
     cacheDir,
     modelsFile: join(configDir, "models.json"),
     modelsStoreFile: join(dataDir, "models-store.json"),

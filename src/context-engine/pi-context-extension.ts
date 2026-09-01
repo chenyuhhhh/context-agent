@@ -1,8 +1,10 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { KnowledgeIndex } from "../memory/knowledge-index.js";
+import type { MemoryStore } from "../memory/memory-store.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import { gatherContext } from "./gather.js";
-import { ContextPacketBuilder, createContextCandidate, type ContextPacket } from "./context-packet.js";
+import { ContextPacketBuilder, createContextCandidate, type ContextCandidate, type ContextPacket } from "./context-packet.js";
+import { loadProjectInstructions } from "./project-instructions.js";
 
 export interface ProductContextRuntimeState {
   taskId?: string;
@@ -14,10 +16,35 @@ export interface ProductContextExtensionOptions {
   projectId: string;
   store: RetrievalStore;
   knowledgeIndex: KnowledgeIndex;
+  /** Curated memory documents injected verbatim; omit to disable memory in the packet. */
+  memoryStore?: MemoryStore;
   contextWindow?: number;
   includeMemory?: boolean;
+  /** Workspace root used to load project instruction files. Defaults to `projectId`. */
+  root?: string;
+  /** Trusted projects grant AGENTS.md/CLAUDE.md instruction authority. */
+  trusted?: boolean;
   state?: ProductContextRuntimeState;
   onPacket?: (packet: ContextPacket) => void;
+}
+
+/**
+ * Load curated memory documents.
+ *
+ * Curated memory is small and already consolidated, so it is injected whole rather than retrieved:
+ * partial recall of a merged document is more misleading than omitting it.
+ */
+async function loadCuratedMemory(store: MemoryStore, projectId: string): Promise<ContextCandidate[]> {
+  const candidates: ContextCandidate[] = [];
+  for (const scope of ["global", "workspace"] as const) {
+    const content = await store.readCurated(scope);
+    if (!content) continue;
+    candidates.push(createContextCandidate({
+      id: `memory:${scope}`, sourceType: "memory", sourceLocation: store.memoryFile(scope),
+      content, projectId, section: "Validated Memories",
+    }));
+  }
+  return candidates;
 }
 
 /** Product-owned Pi context hook. Packets are added to the request only and never appended to Session JSONL. */
@@ -27,9 +54,19 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     let query = "";
     let taskId = "";
     let sequence = 0;
+    let instructions: ContextCandidate[] = [];
+    let memories: ContextCandidate[] = [];
+    let instructionsLoaded = false;
 
-    pi.on("input", (event) => {
+    pi.on("input", async (event) => {
       query = event.text;
+      instructions = await loadProjectInstructions({
+        root: options.root ?? options.projectId, projectId: options.projectId, trusted: options.trusted === true,
+      });
+      memories = options.includeMemory === false || !options.memoryStore
+        ? []
+        : await loadCuratedMemory(options.memoryStore, options.projectId);
+      instructionsLoaded = true;
       taskId = `task-${++sequence}`;
       if (options.state) { options.state.query = query; options.state.taskId = taskId; options.state.packet = undefined; }
       builder.invalidate();
@@ -42,20 +79,14 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     });
 
     pi.on("context", (event) => {
-      if (!query || !taskId) return;
+      if (!query || !taskId || !instructionsLoaded) return;
       const task = createContextCandidate({
         id: `${taskId}:user`, sourceType: "current-user", sourceLocation: "current user request",
         content: query, projectId: options.projectId, taskId, section: "Task",
       });
       const candidates = gatherContext({
-        projectId: options.projectId, taskId, query, current: [task],
-        store: options.includeMemory === false
-          ? {
-              searchMemories: () => [],
-              searchKnowledge: options.store.searchKnowledge.bind(options.store),
-              searchArchive: options.store.searchArchive.bind(options.store),
-            }
-          : options.store,
+        projectId: options.projectId, taskId, query, current: [task, ...instructions, ...memories],
+        store: options.store,
       });
       const packet = builder.build({
         projectId: options.projectId, taskId, role: "orchestrator", query, candidates,

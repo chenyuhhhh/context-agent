@@ -51,21 +51,6 @@ export const WorkingNoteDraftSchema = Type.Object(
 );
 export type WorkingNoteDraft = Static<typeof WorkingNoteDraftSchema>;
 
-export const MemoryCandidateDraftSchema = Type.Object(
-  {
-    kind: Type.Union([
-      Type.Literal("project-fact"),
-      Type.Literal("user-preference"),
-      Type.Literal("constraint"),
-      Type.Literal("decision"),
-    ]),
-    statement: NonEmptyString,
-    sourceRefs: Type.Array(EvidenceRefSchema, { minItems: 1 }),
-  },
-  { additionalProperties: false },
-);
-export type MemoryCandidateDraft = Static<typeof MemoryCandidateDraftSchema>;
-
 export const ShadowIssueSchema = Type.Object(
   {
     severity: Type.Union([Type.Literal("blocker"), Type.Literal("warning")]),
@@ -98,7 +83,6 @@ export const RunSubmissionSchema = Type.Object(
     validation: Type.Array(ValidationClaimSchema),
     planChangeProposal: Type.Optional(PlanChangeProposalSchema),
     workingNotes: Type.Array(WorkingNoteDraftSchema),
-    memoryCandidates: Type.Array(MemoryCandidateDraftSchema),
     shadowReport: Type.Optional(ShadowReportSubmissionSchema),
   },
   { additionalProperties: false },

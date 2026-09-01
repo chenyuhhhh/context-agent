@@ -1,11 +1,14 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { gatherContext } from "../src/context-engine/gather.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
 import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
-import { MemoryService, WorkingNoteManager } from "../src/memory/memory-service.js";
+import { WorkingNoteManager } from "../src/memory/working-notes.js";
+import { MemoryStore } from "../src/memory/memory-store.js";
+import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
+import { DEFAULT_CONSOLIDATION_CONFIG, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
 const directories: string[] = [];
@@ -36,60 +39,99 @@ describe("Working Notes", () => {
   });
 });
 
-describe("Long-term memory lifecycle", () => {
-  it("applies promotion policy, namespace isolation, and explicit confirmation", () => {
-    const store = new NodeSqliteStore();
-    const memory = new MemoryService(store);
-    const fact = memory.capture({ projectId: "p1", sessionId: "s", taskId: "t", verifiedProjectEvidence: true,
-      draft: { kind: "project-fact", statement: "Packets use SQLite retrieval", sourceRefs: [sourceRef] } });
-    expect(fact.memory?.status).toBe("valid");
-    expect(memory.recall("p1", "SQLite retrieval")).toHaveLength(1);
-    expect(memory.recall("p2", "SQLite retrieval")).toHaveLength(0);
-
-    const preference = memory.capture({ projectId: "p1", sessionId: "s", taskId: "t", requestedNamespace: "global", headless: true,
-      draft: { kind: "user-preference", statement: "Prefer concise summaries", sourceRefs: [{ kind: "other", source: "user:s" }] } });
-    expect(preference.memory).toBeUndefined();
-    expect(memory.pending("p1")).toHaveLength(1);
-    expect(() => memory.promote(preference.candidate.id)).toThrow(/confirmation/);
-    memory.promote(preference.candidate.id, true);
-    expect(memory.recall("another-project", "concise summaries")).toHaveLength(1);
-    expect(() => memory.capture({ projectId: "p1", sessionId: "s", taskId: "t", requestedNamespace: "global",
-      draft: { kind: "decision", statement: "Use FTS", sourceRefs: [sourceRef] } })).toThrow(/Global memory/);
-    store.close();
-  });
-
-  it("marks source-dependent facts stale and links corrections by supersession", async () => {
+describe("Markdown-backed memory", () => {
+  it("keeps scopes separate and treats untouched scaffold as empty", async () => {
     const root = await temporary();
-    await writeFile(path.join(root, "README.md"), "original memory source\n");
-    const store = new NodeSqliteStore();
-    const index = new KnowledgeIndex({ root, projectId: "p", store });
-    await index.update();
-    const document = store.getKnowledgeDocument("p", "README.md")!;
-    const service = new MemoryService(store);
-    const captured = service.capture({ projectId: "p", sessionId: "s", taskId: "t", verifiedProjectEvidence: true,
-      sourceFingerprints: { "README.md": document.fingerprint },
-      draft: { kind: "project-fact", statement: "The source is original", sourceRefs: [sourceRef] } });
-    await writeFile(path.join(root, "README.md"), "changed memory source\n");
-    await index.update();
-    expect(service.recall("p", "source original")).toHaveLength(0);
-    expect(store.getMemory(captured.memory!.id)?.status).toBe("stale");
+    const store = new MemoryStore(root, "/p1");
+    await store.ensureScaffold();
+    expect(await store.readCurated("workspace")).toBe("");
+    expect(await store.readCurated("global")).toBe("");
 
-    const current = store.getKnowledgeDocument("p", "README.md")!;
-    const fresh = service.capture({ projectId: "p", sessionId: "s", taskId: "t2", verifiedProjectEvidence: true,
-      sourceFingerprints: { "README.md": current.fingerprint },
-      draft: { kind: "project-fact", statement: "The source has changed", sourceRefs: [sourceRef] } }).memory!;
-    const corrected = service.correct(fresh.id, "The source is current", [{ ...sourceRef, fingerprint: current.fingerprint }]);
-    expect(store.getMemory(fresh.id)?.supersededBy).toBe(corrected.id);
-    expect(service.recall("p", "source current").map((hit) => hit.id)).toEqual([corrected.id]);
-    store.close();
+    await store.appendMemory("workspace", "## Build\n- packets use SQLite retrieval");
+    await store.appendMemory("global", "## Preferences\n- prefer concise summaries");
+    expect(await store.readCurated("workspace")).toContain("SQLite retrieval");
+    expect(await store.readCurated("global")).toContain("concise summaries");
+
+    const other = new MemoryStore(root, "/p2");
+    await other.ensureScaffold();
+    expect(await other.readCurated("workspace")).toBe("");
+    expect(await other.readCurated("global")).toContain("concise summaries");
   });
 
-  it("gathers only valid scoped memory into Validated Memories", () => {
-    const store = new NodeSqliteStore();
-    new MemoryService(store).capture({ projectId: "p", sessionId: "s", taskId: "t", explicitRemember: true,
-      draft: { kind: "constraint", statement: "Validation must remain deterministic", sourceRefs: [sourceRef] } });
-    const gathered = gatherContext({ projectId: "p", taskId: "next", query: "deterministic validation", current: [], store });
-    expect(gathered).toEqual(expect.arrayContaining([expect.objectContaining({ sourceType: "memory", section: "Validated Memories", instructionAuthority: false })]));
-    store.close();
+  it("rejects flush output that is unusable and stores what is not", () => {
+    expect(processFlushResponse("NO_REPLY", DEFAULT_FLUSH_CONFIG).status).toBe("nothing-to-store");
+    expect(processFlushResponse("   ", DEFAULT_FLUSH_CONFIG).status).toBe("nothing-to-store");
+    expect(processFlushResponse("just prose, no headers", DEFAULT_FLUSH_CONFIG).status).toBe("rejected");
+    const accepted = processFlushResponse("## Decisions\n- chose FTS5", DEFAULT_FLUSH_CONFIG);
+    expect(accepted).toMatchObject({ status: "accepted", truncated: false });
+
+    const long = `## Decisions\n${"x".repeat(DEFAULT_FLUSH_CONFIG.maxFlushWriteChars)}`;
+    const truncated = processFlushResponse(long, DEFAULT_FLUSH_CONFIG);
+    expect(truncated).toMatchObject({ status: "accepted", truncated: true });
+    if (truncated.status === "accepted") {
+      expect([...truncated.content]).toHaveLength(DEFAULT_FLUSH_CONFIG.maxFlushWriteChars);
+    }
+  });
+
+  it("flushes once per compaction cycle as context approaches the threshold", () => {
+    const base = { contextWindow: 100_000, compactThresholdRatio: 0.8, config: DEFAULT_FLUSH_CONFIG, compactionCount: 1 };
+    expect(shouldFlush({ ...base, contextTokens: 70_000 })).toBe(false);
+    expect(shouldFlush({ ...base, contextTokens: 76_000 })).toBe(true);
+    expect(shouldFlush({ ...base, contextTokens: 76_000, lastFlushCompaction: 1 })).toBe(false);
+    expect(shouldFlush({ ...base, contextTokens: 76_000, lastFlushCompaction: 0 })).toBe(true);
+    expect(shouldFlush({ ...base, contextTokens: 99_000, config: { ...DEFAULT_FLUSH_CONFIG, enabled: false } })).toBe(false);
+  });
+
+  it("consolidates session notes into curated memory and removes only what it read", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const old = Date.now() - 3_600_000;
+    for (const index of [1, 2, 3, 4, 5]) {
+      const stem = await store.writeSessionNote(`session-${index}`, `## Technical context\n- note ${index}`);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+
+    const seen: string[] = [];
+    const outcome = await consolidateMemory({
+      store,
+      complete: async (_system, user) => { seen.push(user); return "## Technical context\n- consolidated"; },
+    });
+    expect(outcome.status).toBe("completed");
+    expect(await store.readCurated("workspace")).toContain("consolidated");
+    expect(await store.listSessionNotes()).toHaveLength(0);
+    expect(seen[0]).toContain("note 1");
+  });
+
+  it("skips consolidation until the session and time gates pass", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const old = Date.now() - 3_600_000;
+    for (const index of [1, 2]) {
+      const stem = await store.writeSessionNote(`session-${index}`, `## Notes\n- ${index}`);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+    const tooFew = await consolidateMemory({ store, complete: async () => "## X\n- y" });
+    expect(tooFew).toMatchObject({ status: "skipped" });
+
+    const notes = await store.listSessionNotes();
+    expect(evaluateGates({ config: DEFAULT_CONSOLIDATION_CONFIG, notes, lastRunMs: Date.now() }).proceed).toBe(false);
+  });
+
+  it("leaves memory untouched when consolidation finds nothing worth keeping", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "## Existing\n- keep me");
+    const old = Date.now() - 3_600_000;
+    for (const index of [1, 2, 3, 4, 5]) {
+      const stem = await store.writeSessionNote(`session-${index}`, `## Notes\n- ${index}`);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+    const outcome = await consolidateMemory({ store, complete: async () => "NO_REPLY" });
+    expect(outcome.status).toBe("nothing-to-consolidate");
+    expect(await store.readCurated("workspace")).toContain("keep me");
+    expect(await store.listSessionNotes()).toHaveLength(5);
   });
 });

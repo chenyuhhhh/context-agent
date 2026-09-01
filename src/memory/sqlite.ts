@@ -51,50 +51,11 @@ export interface ArchiveArtifactRecord {
   fingerprint: string;
 }
 
-export type MemoryNamespace = "global" | "project";
-export type MemoryKind = "project-fact" | "user-preference" | "constraint" | "decision";
-export type MemoryStatus = "valid" | "stale" | "superseded" | "rejected";
-export type MemoryCandidateStatus = "pending" | "promoted" | "rejected";
-
 export interface MemorySourceRef {
   kind: "file" | "tool" | "run" | "other";
   source: string;
   description?: string;
   fingerprint?: string;
-}
-
-export interface MemoryRecord {
-  id: string;
-  namespace: MemoryNamespace;
-  kind: MemoryKind;
-  statement: string;
-  status: MemoryStatus;
-  sourceRefs: MemorySourceRef[];
-  createdAt: string;
-  validatedAt: string;
-  projectId?: string;
-  sourceSessionId?: string;
-  sourceEntryId?: string;
-  supersedes?: string;
-  supersededBy?: string;
-  tags: string[];
-  contentFingerprint: string;
-}
-
-export interface MemoryCandidateRecord {
-  id: string;
-  projectId: string;
-  sessionId: string;
-  taskId: string;
-  kind: MemoryKind;
-  statement: string;
-  sourceRefs: MemorySourceRef[];
-  createdAt: string;
-  status: MemoryCandidateStatus;
-  requestedNamespace: MemoryNamespace;
-  needsConfirmation: boolean;
-  promotedMemoryId?: string;
-  sourceEntryId?: string;
 }
 
 export interface PacketAuditRecord {
@@ -119,16 +80,6 @@ export interface RetrievalStore {
   searchKnowledge(projectId: string, query: string, limit?: number): SearchHit[];
   upsertArchiveArtifact(artifact: ArchiveArtifactRecord): void;
   searchArchive(projectId: string, query: string, limit?: number): SearchHit[];
-  upsertMemoryCandidate(candidate: MemoryCandidateRecord): void;
-  getMemoryCandidate(id: string): MemoryCandidateRecord | undefined;
-  listMemoryCandidates(projectId: string, status?: MemoryCandidateStatus): MemoryCandidateRecord[];
-  upsertMemory(memory: MemoryRecord): void;
-  getMemory(id: string): MemoryRecord | undefined;
-  listMemories(projectId: string, includeInvalid?: boolean): MemoryRecord[];
-  searchMemories(projectId: string, query: string, limit?: number): SearchHit[];
-  supersedeMemory(previousId: string, replacement: MemoryRecord): void;
-  setMemoryStatus(id: string, status: MemoryStatus, validatedAt?: string): MemoryRecord;
-  invalidateMemoriesBySource(source: string, currentFingerprint: string): string[];
   savePacketAudit(record: PacketAuditRecord): void;
   close(): void;
 }
@@ -185,6 +136,12 @@ const MIGRATIONS = [
   CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(id UNINDEXED, statement, tokenize='unicode61');
   `,
   `ALTER TABLE memory_candidates ADD COLUMN source_entry_id TEXT;`,
+  // Long-term memory moved to markdown files; the governed-record tables are obsolete.
+  `
+  DROP TABLE IF EXISTS memories_fts;
+  DROP TABLE IF EXISTS memories;
+  DROP TABLE IF EXISTS memory_candidates;
+  `,
 ] as const;
 
 function ftsQuery(query: string): string | undefined {
@@ -302,122 +259,6 @@ export class NodeSqliteStore implements RetrievalStore {
         const row = objectRow(raw); const rank = Math.abs(Number(row.rank));
         return { id: String(row.id), content: String(row.content), source: String(row.source), score: 1 / (1 + rank), metadata: { sessionId: row.session_id, taskId: row.task_id, kind: row.kind, createdAt: row.created_at, fingerprint: row.fingerprint } };
       });
-  }
-
-  upsertMemoryCandidate(candidate: MemoryCandidateRecord): void {
-    this.#database.prepare(`INSERT INTO memory_candidates(id,project_id,session_id,task_id,kind,statement,source_refs_json,created_at,status,requested_namespace,needs_confirmation,promoted_memory_id,source_entry_id)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,needs_confirmation=excluded.needs_confirmation,promoted_memory_id=excluded.promoted_memory_id,source_entry_id=excluded.source_entry_id`)
-      .run(candidate.id, candidate.projectId, candidate.sessionId, candidate.taskId, candidate.kind, candidate.statement,
-        JSON.stringify(candidate.sourceRefs), candidate.createdAt, candidate.status, candidate.requestedNamespace,
-        candidate.needsConfirmation ? 1 : 0, candidate.promotedMemoryId ?? null, candidate.sourceEntryId ?? null);
-  }
-
-  getMemoryCandidate(id: string): MemoryCandidateRecord | undefined {
-    const raw = this.#database.prepare("SELECT * FROM memory_candidates WHERE id=?").get(id);
-    return raw ? this.#memoryCandidateFromRow(objectRow(raw)) : undefined;
-  }
-
-  listMemoryCandidates(projectId: string, status?: MemoryCandidateStatus): MemoryCandidateRecord[] {
-    const rows = status
-      ? this.#database.prepare("SELECT * FROM memory_candidates WHERE project_id=? AND status=? ORDER BY created_at,id").all(projectId, status)
-      : this.#database.prepare("SELECT * FROM memory_candidates WHERE project_id=? ORDER BY created_at,id").all(projectId);
-    return rows.map((row) => this.#memoryCandidateFromRow(objectRow(row)));
-  }
-
-  upsertMemory(memory: MemoryRecord): void {
-    this.#database.exec("BEGIN IMMEDIATE");
-    try {
-      this.#upsertMemoryInTransaction(memory);
-      this.#database.exec("COMMIT");
-    } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
-  }
-
-  getMemory(id: string): MemoryRecord | undefined {
-    const raw = this.#database.prepare("SELECT * FROM memories WHERE id=?").get(id);
-    return raw ? this.#memoryFromRow(objectRow(raw)) : undefined;
-  }
-
-  listMemories(projectId: string, includeInvalid = false): MemoryRecord[] {
-    const statusClause = includeInvalid ? "" : " AND status='valid'";
-    return this.#database.prepare(`SELECT * FROM memories WHERE (namespace='global' OR (namespace='project' AND project_id=?))${statusClause} ORDER BY validated_at DESC,id`)
-      .all(projectId).map((row) => this.#memoryFromRow(objectRow(row)));
-  }
-
-  searchMemories(projectId: string, query: string, limit = 20): SearchHit[] {
-    const match = ftsQuery(query);
-    if (!match) return [];
-    return this.#database.prepare(`SELECT m.*, bm25(memories_fts,0,4) rank FROM memories_fts
-      JOIN memories m ON m.id=memories_fts.id WHERE memories_fts MATCH ? AND m.status='valid'
-      AND (m.namespace='global' OR (m.namespace='project' AND m.project_id=?)) ORDER BY rank LIMIT ?`)
-      .all(match, projectId, limit).map((raw) => {
-        const row = objectRow(raw); const rank = Math.abs(Number(row.rank));
-        return { id: String(row.id), content: String(row.statement), source: `memory:${String(row.id)}`,
-          score: 1 / (1 + rank), metadata: { namespace: row.namespace, kind: row.kind, status: row.status,
-            validatedAt: row.validated_at, fingerprint: row.content_fingerprint, projectId: row.project_id } };
-      });
-  }
-
-  supersedeMemory(previousId: string, replacement: MemoryRecord): void {
-    this.#database.exec("BEGIN IMMEDIATE");
-    try {
-      const previous = this.getMemory(previousId);
-      if (!previous) throw new Error(`Unknown memory: ${previousId}`);
-      if (previous.status !== "valid") throw new Error(`Only valid memory can be superseded: ${previousId}`);
-      this.#database.prepare("UPDATE memories SET status='superseded',superseded_by=? WHERE id=?").run(replacement.id, previousId);
-      this.#upsertMemoryInTransaction({ ...replacement, supersedes: previousId });
-      this.#database.exec("COMMIT");
-    } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
-  }
-
-  setMemoryStatus(id: string, status: MemoryStatus, validatedAt?: string): MemoryRecord {
-    const current = this.getMemory(id);
-    if (!current) throw new Error(`Unknown memory: ${id}`);
-    this.#database.prepare("UPDATE memories SET status=?,validated_at=? WHERE id=?")
-      .run(status, validatedAt ?? current.validatedAt, id);
-    return this.getMemory(id)!;
-  }
-
-  invalidateMemoriesBySource(source: string, currentFingerprint: string): string[] {
-    const records = this.#database.prepare("SELECT * FROM memories WHERE status='valid'").all()
-      .map((row) => this.#memoryFromRow(objectRow(row)))
-      .filter((memory) => memory.sourceRefs.some((ref) => ref.source === source && ref.fingerprint !== undefined && ref.fingerprint !== currentFingerprint));
-    const update = this.#database.prepare("UPDATE memories SET status='stale' WHERE id=? AND status='valid'");
-    this.#database.exec("BEGIN IMMEDIATE");
-    try { for (const memory of records) update.run(memory.id); this.#database.exec("COMMIT"); }
-    catch (error) { this.#database.exec("ROLLBACK"); throw error; }
-    return records.map((memory) => memory.id);
-  }
-
-  #upsertMemoryInTransaction(memory: MemoryRecord): void {
-    if (memory.namespace === "project" && !memory.projectId) throw new Error("Project memory requires projectId");
-    if (memory.namespace === "global" && memory.kind !== "user-preference") throw new Error("Global memory only accepts stable user preferences");
-    this.#database.prepare("DELETE FROM memories_fts WHERE id=?").run(memory.id);
-    this.#database.prepare(`INSERT INTO memories(id,namespace,kind,statement,status,source_refs_json,created_at,validated_at,project_id,source_session_id,source_entry_id,supersedes,superseded_by,tags_json,content_fingerprint)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET statement=excluded.statement,status=excluded.status,source_refs_json=excluded.source_refs_json,validated_at=excluded.validated_at,supersedes=excluded.supersedes,superseded_by=excluded.superseded_by,tags_json=excluded.tags_json,content_fingerprint=excluded.content_fingerprint`)
-      .run(memory.id, memory.namespace, memory.kind, memory.statement, memory.status, JSON.stringify(memory.sourceRefs), memory.createdAt,
-        memory.validatedAt, memory.projectId ?? null, memory.sourceSessionId ?? null, memory.sourceEntryId ?? null,
-        memory.supersedes ?? null, memory.supersededBy ?? null, JSON.stringify(memory.tags), memory.contentFingerprint);
-    this.#database.prepare("INSERT INTO memories_fts(id,statement) VALUES(?,?)").run(memory.id, memory.statement);
-  }
-
-  #memoryFromRow(row: Record<string, unknown>): MemoryRecord {
-    return { id: String(row.id), namespace: String(row.namespace) as MemoryNamespace, kind: String(row.kind) as MemoryKind,
-      statement: String(row.statement), status: String(row.status) as MemoryStatus,
-      sourceRefs: JSON.parse(String(row.source_refs_json)) as MemorySourceRef[], createdAt: String(row.created_at),
-      validatedAt: String(row.validated_at), projectId: row.project_id ? String(row.project_id) : undefined,
-      sourceSessionId: row.source_session_id ? String(row.source_session_id) : undefined,
-      sourceEntryId: row.source_entry_id ? String(row.source_entry_id) : undefined,
-      supersedes: row.supersedes ? String(row.supersedes) : undefined, supersededBy: row.superseded_by ? String(row.superseded_by) : undefined,
-      tags: JSON.parse(String(row.tags_json)) as string[], contentFingerprint: String(row.content_fingerprint) };
-  }
-
-  #memoryCandidateFromRow(row: Record<string, unknown>): MemoryCandidateRecord {
-    return { id: String(row.id), projectId: String(row.project_id), sessionId: String(row.session_id), taskId: String(row.task_id),
-      kind: String(row.kind) as MemoryKind, statement: String(row.statement), sourceRefs: JSON.parse(String(row.source_refs_json)) as MemorySourceRef[],
-      createdAt: String(row.created_at), status: String(row.status) as MemoryCandidateStatus,
-      requestedNamespace: String(row.requested_namespace) as MemoryNamespace, needsConfirmation: Number(row.needs_confirmation) === 1,
-      promotedMemoryId: row.promoted_memory_id ? String(row.promoted_memory_id) : undefined,
-      sourceEntryId: row.source_entry_id ? String(row.source_entry_id) : undefined };
   }
 
   savePacketAudit(record: PacketAuditRecord): void {

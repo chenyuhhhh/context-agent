@@ -13,8 +13,9 @@ import { createPiRunSessionFactory } from "../agent-runtime/pi-session-factory.j
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
+import { TrustStore } from "./trust.js";
 import { KnowledgeIndex } from "../memory/knowledge-index.js";
-import { MemoryService } from "../memory/memory-service.js";
+import { MemoryStore } from "../memory/memory-store.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
@@ -132,10 +133,17 @@ export async function createProductRuntime(
     const shadowScheduler = new ShadowScheduler({ runner: shadowRunner, seed: options.evaluation?.seed,
       heartbeatProbability: shadowProfile.heartbeatProbability,
       evidenceActivationProbability: shadowProfile.evidenceActivationProbability });
+    const memoryStore = new MemoryStore(paths.memoryDir, effectiveCwd);
+    await memoryStore.ensureScaffold();
+    const trustStore = new TrustStore(paths.trustFile);
+    const projectTrusted = await trustStore.isTrusted(effectiveCwd);
     const contextExtension = createProductContextExtension({
       projectId: effectiveCwd,
+      root: effectiveCwd,
+      trusted: projectTrusted,
       store: retrievalStore,
       knowledgeIndex,
+      memoryStore,
       includeMemory: runtimeFeatures.memory,
       state: uiState,
       onPacket: (packet) => { void eventLog.append({ category: "packet", type: "packet_built", projectId: effectiveCwd,
@@ -144,7 +152,7 @@ export async function createProductRuntime(
           excludedCount: packet.excluded.length, tokenEstimate: packet.budget.tokenEstimate, tokenBudget: packet.budget.tokenBudget } }); },
     });
     const productExtension = createProductExtension({ projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
-      store: retrievalStore, eventLog, exportsDirectory: `${paths.logsDir}/exports`, state: uiState,
+      store: retrievalStore, memoryStore, eventLog, exportsDirectory: `${paths.logsDir}/exports`, state: uiState,
       shadowProfile,
       onSessionShutdown: async () => {
         await runManager.cancelAll("session_replaced");
@@ -230,8 +238,7 @@ export async function createProductRuntime(
       },
     }) : [];
     const memoryTools = runtimeFeatures.memory ? createMemoryTools({
-      memory: new MemoryService(retrievalStore), store: retrievalStore,
-      projectId: effectiveCwd, sessionId: sessionManager.getSessionId(), taskId: () => activeTaskId,
+      store: memoryStore, projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
     }) : [];
     const tools = [...baseTools, ...delegationTools, ...memoryTools];
     let created;

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,7 @@ import { featuresForVariant } from "../src/evaluation/features.js";
 import { createDelegationTools } from "../src/orchestration/delegation-tools.js";
 import { comparePaired, summarizeVariant, type EvaluationUsage, type TrialResult } from "../src/evaluation/metrics.js";
 import { DEFAULT_ISOLATED_IMAGE } from "../src/sandbox/docker-backend.js";
-import { MemoryService } from "../src/memory/memory-service.js";
+import { MemoryStore } from "../src/memory/memory-store.js";
 import { createMemoryTools } from "../src/memory/memory-tools.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
@@ -67,7 +67,7 @@ describe("stage 9 evaluation", () => {
       scheduler: { schedule: async (request) => {
         requests.push(request);
         return { runId: "run-1", status: "completed", summary: "done", evidence: [], validation: [], changedFiles: [],
-          workingNotes: [], memoryCandidates: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 1 } };
+          workingNotes: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 1 } };
       } },
     });
     const research = tools.find((tool) => tool.name === "delegate_research")!;
@@ -84,16 +84,23 @@ describe("stage 9 evaluation", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("admits and recalls only evidenced project memory through model-callable tools", async () => {
-    const store = new NodeSqliteStore();
-    store.upsertKnowledgeDocument({ path: "config.md", projectId: "/project", mtimeMs: 1, size: 4, fingerprint: "fp" }, []);
-    const tools = createMemoryTools({ memory: new MemoryService(store), store, projectId: "/project", sessionId: "session", taskId: () => "task" });
-    const remember = tools.find((tool) => tool.name === "remember_project_fact")!;
-    await remember.execute("call", { statement: "service port is 4317", sourcePath: "config.md", explicitUserRequest: true }, undefined, undefined, {} as never);
-    const search = tools.find((tool) => tool.name === "search_memory")!;
-    expect(JSON.stringify(await search.execute("call", { query: "4317" }, undefined, undefined, {} as never))).toContain("service port is 4317");
-    await expect(remember.execute("call", { statement: "guess", sourcePath: "missing.md", explicitUserRequest: false }, undefined, undefined, {} as never)).rejects.toThrow(/not currently indexed/);
-    store.close();
+  it("writes user-requested memory and searches pending session notes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "context-agent-stage9-memory-"));
+    try {
+      const store = new MemoryStore(root, "/project");
+      await store.ensureScaffold();
+      const tools = createMemoryTools({ store, projectId: "/project", sessionId: "session" });
+      const remember = tools.find((tool) => tool.name === "remember")!;
+      await remember.execute("call", { content: "service port is 4317", scope: "workspace" }, undefined, undefined, {} as never);
+      expect(await store.readCurated("workspace")).toContain("service port is 4317");
+
+      await store.writeSessionNote("session", "## Technical context\n- the collector listens on 4317");
+      const search = tools.find((tool) => tool.name === "search_memory")!;
+      const found = JSON.stringify(await search.execute("call", { query: "collector" }, undefined, undefined, {} as never));
+      expect(found).toContain("listens on 4317");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("excludes infrastructure failures and computes paired bootstrap metrics", () => {

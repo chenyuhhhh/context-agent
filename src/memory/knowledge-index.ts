@@ -7,6 +7,8 @@ const MAX_FILE_SIZE = 1024 * 1024;
 const HARD_DIRECTORY_EXCLUSIONS = new Set([
   ".git", "node_modules", "vendor", "dist", "build", "coverage", ".next", ".nuxt", "target", "__pycache__", ".context-agent",
 ]);
+/** Project instruction files are loaded verbatim as trusted instructions, never as retrievable chunks. */
+const INSTRUCTION_FILE = /^(AGENTS(\.override)?|CLAUDE)\.(md|MD)$/;
 const SENSITIVE_PARTS = /(^|\/)(\.env(?:\..*)?|\.ssh|\.aws|\.gnupg|\.kube|credentials?|secrets?|auth)(\/|$)/i;
 const PRIVATE_KEY = /(^|\/)(id_(rsa|dsa|ecdsa|ed25519)|.*\.(pem|p12|pfx|key))$/i;
 
@@ -121,7 +123,8 @@ export class KnowledgeIndex {
         const relative = path.relative(this.#root, absolute).replaceAll(path.sep, "/");
         const hardExcluded = relative.split("/").some((part) => HARD_DIRECTORY_EXCLUSIONS.has(part))
           || SENSITIVE_PARTS.test(relative) || PRIVATE_KEY.test(relative)
-          || this.#sensitive.some((sensitive) => relative === sensitive || relative.startsWith(`${sensitive}/`));
+          || this.#sensitive.some((sensitive) => relative === sensitive || relative.startsWith(`${sensitive}/`))
+          || INSTRUCTION_FILE.test(relative);
         if (hardExcluded || ignored(relative, entry.isDirectory(), rules)) { report.excluded += 1; continue; }
         if (entry.isDirectory()) { await visit(absolute); continue; }
         if (!entry.isFile() || entry.isSymbolicLink()) { report.excluded += 1; continue; }
@@ -137,7 +140,6 @@ export class KnowledgeIndex {
         if (existing?.fingerprint === hash) { report.unchanged += 1; continue; }
         const language = languageFor(relative);
         this.#store.upsertKnowledgeDocument({ path: relative, projectId: this.#projectId, mtimeMs: info.mtimeMs, size: info.size, fingerprint: hash, language }, chunks(this.#projectId, relative, content, language));
-        if (existing) this.#store.invalidateMemoriesBySource(relative, hash);
         report.indexed += 1;
       }
     };
@@ -145,7 +147,6 @@ export class KnowledgeIndex {
     for (const indexedPath of this.#store.listKnowledgePaths(this.#projectId)) {
       if (!seen.has(indexedPath)) {
         this.#store.deleteKnowledgeDocument(this.#projectId, indexedPath);
-        this.#store.invalidateMemoriesBySource(indexedPath, "<deleted>");
         report.removed += 1;
       }
     }

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextPacketBuilder, createContextCandidate, estimateTokens } from "../src/context-engine/context-packet.js";
 import { gatherContext } from "../src/context-engine/gather.js";
+import { loadProjectInstructions } from "../src/context-engine/project-instructions.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
 import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
@@ -88,5 +89,39 @@ describe("GSSC Context Packet", () => {
     expect(gathered.map((item) => item.sourceType)).toEqual(expect.arrayContaining(["current-code", "run-result"]));
     expect(estimateTokens(gathered[0].content)).toBeGreaterThan(0);
     store.close();
+  });
+});
+
+describe("Project instructions", () => {
+  it("grants instruction authority only to trusted projects", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "context-agent-instructions-"));
+    try {
+      await writeFile(path.join(root, "AGENTS.md"), "# Rules\nAlways run npm run verify.\n");
+      const untrusted = await loadProjectInstructions({ root, projectId: root, trusted: false });
+      expect(untrusted).toHaveLength(1);
+      expect(untrusted[0]).toMatchObject({ sourceType: "external", instructionAuthority: false, section: "Constraints" });
+
+      const trusted = await loadProjectInstructions({ root, projectId: root, trusted: true });
+      expect(trusted[0]).toMatchObject({ sourceType: "trusted-instruction", instructionAuthority: true });
+      expect(trusted[0].content).toContain("npm run verify");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps instruction files out of the knowledge index so they are never chunked", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "context-agent-instructions-index-"));
+    try {
+      await writeFile(path.join(root, "AGENTS.md"), "# Rules\nUnique instruction marker.\n");
+      await writeFile(path.join(root, "CLAUDE.md"), "# Rules\nUnique instruction marker.\n");
+      await writeFile(path.join(root, "notes.md"), "# Notes\nOrdinary indexable content.\n");
+      const store = new NodeSqliteStore();
+      await new KnowledgeIndex({ root, projectId: "p", store }).update();
+      expect(store.searchKnowledge("p", "instruction marker")).toHaveLength(0);
+      expect(store.searchKnowledge("p", "indexable content").length).toBeGreaterThan(0);
+      store.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
