@@ -57,7 +57,11 @@ const EMPTY_USAGE: UsageSummary = {
 export class MemoryRunner {
   constructor(readonly options: MemoryRunnerOptions) {}
 
-  async complete(systemPrompt: string, userMessage: string, signal?: AbortSignal): Promise<MemoryCompletion> {
+  /**
+   * @param timeoutMs Abort the call after this long. Memory work is always secondary to the main
+   * session, so every caller bounds it rather than waiting indefinitely on a stalled request.
+   */
+  async complete(systemPrompt: string, userMessage: string, signal?: AbortSignal, timeoutMs?: number): Promise<MemoryCompletion> {
     const { binding } = this.options;
     const model = this.options.modelRuntime.getModel(binding.provider, binding.modelId);
     if (!model) throw new Error(`Memory model ${binding.provider}/${binding.modelId} is unavailable`);
@@ -77,14 +81,21 @@ export class MemoryRunner {
       }),
     });
 
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
     try {
       if (signal?.aborted) return { text: "", usage: { ...EMPTY_USAGE } };
-      const abort = signal ? () => { void session.abort(); } : undefined;
-      if (abort) signal?.addEventListener("abort", abort, { once: true });
+      const abort = (): void => { void session.abort(); };
+      signal?.addEventListener("abort", abort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
+        timer.unref?.();
+      }
       try {
         await session.prompt(userMessage);
       } finally {
-        if (abort) signal?.removeEventListener("abort", abort);
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
       }
 
       const usage: UsageSummary = { ...EMPTY_USAGE };
@@ -105,6 +116,10 @@ export class MemoryRunner {
           }
         }
       }
+      // An aborted turn can leave partial output that still parses as sectioned markdown; treating
+      // it as a complete answer would persist a truncated fact.
+      if (timedOut) throw new Error(`Memory model call timed out after ${timeoutMs}ms`);
+      if (signal?.aborted) return { text: "", usage };
       return { text: text.trim(), usage };
     } finally {
       session.dispose();

@@ -19,11 +19,14 @@ import { MemoryStore } from "../memory/memory-store.js";
 import { MemoryRunner } from "../memory/memory-runner.js";
 import { createFlushExtension } from "../memory/flush-extension.js";
 import { consolidateMemory } from "../memory/consolidate.js";
+
+/** Consolidation runs in the background but must not outlive a session waiting to exit. */
+const CONSOLIDATION_TIMEOUT_MS = 120_000;
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
 import { createEvaluationBindings, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS, type EvaluationModelConfiguration, type EvaluationVariant } from "../evaluation/config.js";
-import { featuresForVariant, type EvaluationFeatures } from "../evaluation/features.js";
+import { featuresForVariant, productFeatures, type EvaluationFeatures } from "../evaluation/features.js";
 import { createDelegationTools } from "../orchestration/delegation-tools.js";
 import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
 import { ExecutionLease } from "../orchestration/execution-lease.js";
@@ -73,7 +76,7 @@ export async function createProductRuntime(
   // The product runs its complete governed feature set by default; evaluation variants only subtract features.
   const runtimeFeatures: EvaluationFeatures = options.evaluation
     ? featuresForVariant(options.evaluation.variant)
-    : featuresForVariant("full");
+    : productFeatures();
   const shadowProfile = options.evaluation ? BENCHMARK_SHADOW_PROFILE : PRODUCT_SHADOW_PROFILE;
   const activeSandboxes = new Set<DockerIsolatedBackend>();
   const backgroundRuns = new Set<Promise<unknown>>();
@@ -170,9 +173,11 @@ export async function createProductRuntime(
       ...(runtimeFeatures.memory ? [{ name: "context-agent-memory-flush", hidden: true,
         factory: createFlushExtension({
           store: memoryStore, runner: memoryRunner, sessionId: sessionManager.getSessionId(),
+          track: trackBackground,
           onFlush: (event) => { void eventLog.append({ category: "memory", type: "memory_flush",
             projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
-            data: { status: event.status, chars: event.chars, trigger: event.trigger, usage: event.usage } }); },
+            data: { status: event.status, chars: event.chars, trigger: event.trigger, usage: event.usage,
+              ...(event.redacted ? { redacted: event.redacted } : {}) } }); },
         }) }] : []),
       { name: "context-agent-product", factory: productExtension, hidden: true },
       ...(runtimeFeatures.shadow ? [
@@ -274,15 +279,25 @@ export async function createProductRuntime(
     // Consolidation is a background maintenance pass; evaluation runs keep memory out of the loop
     // entirely so trials stay independent and their usage stays attributable.
     if (runtimeFeatures.memory && !options.evaluation) {
+      const auditConsolidation = (data: Record<string, unknown>): Promise<unknown> => eventLog.append({
+        category: "memory", type: "memory_consolidation", projectId: effectiveCwd,
+        sessionId: sessionManager.getSessionId(), data,
+      });
       trackBackground(consolidateMemory({
         store: memoryStore,
-        complete: async (systemPrompt, userMessage) => (await memoryRunner.complete(systemPrompt, userMessage)).text,
-      }).then((outcome) => eventLog.append({ category: "memory", type: "memory_consolidation",
-        projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
-        data: { status: outcome.status, ...(outcome.status === "completed"
-          ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length }
-          : outcome.status === "skipped" ? { reason: outcome.reason } : {}) } }))
-        .catch(() => undefined));
+        complete: async (systemPrompt, userMessage) =>
+          (await memoryRunner.complete(systemPrompt, userMessage, undefined, CONSOLIDATION_TIMEOUT_MS)).text,
+        onOversizedGlobal: (chars) => { void auditConsolidation({ status: "global_memory_oversized", chars }); },
+      }).then((outcome) => auditConsolidation({
+        status: outcome.status,
+        ...(outcome.status === "completed" ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length }
+          : outcome.status === "nothing-to-consolidate" ? { declined: outcome.declinedStems.length }
+          : outcome.status === "skipped" ? { reason: outcome.reason }
+          : { reason: outcome.reason }),
+      }))
+        // A failure here must still be visible; only the audit write itself may be dropped.
+        .catch((error) => auditConsolidation({ status: "failed",
+          reason: error instanceof Error ? error.message : String(error) }).catch(() => undefined)));
     }
 
     created.session.subscribe((event) => {

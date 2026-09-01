@@ -18,12 +18,11 @@ This copies the `openai-codex` entry from `~/.pi/agent/auth.json` into context-a
 pi-baseline
 + delegation
 + GSSC
-+ memory   (long-term memory disabled; currently equivalent to GSSC)
 + Shadow
 full
 ```
 
-`src/evaluation/adapter.ts` creates deterministic headless command cells. `pi-baseline` invokes Pi without extensions or user resources. Product feature gates are active runtime behavior: delegation adds governed Research/Execution tools, GSSC adds ephemeral packets, and Shadow adds seeded, turn-level Evidence advisory plus one asynchronous Completion advisory with bounded headless drain; only the Orchestrator judges task state. Long-term memory is disabled in every variant, including `memory` and `full`: a flush writes session notes that a later trial would read, which would make trials order-dependent and their usage non-comparable, so the `memory` variant currently matches `gssc` and memory work is measured separately. Local commands use Isolated mode; Harbor uses its externally managed task Docker boundary. Trial results distinguish `capability_failure` from `infrastructure_failure`; infrastructure failures are excluded from capability denominators.
+`src/evaluation/adapter.ts` creates deterministic headless command cells. `pi-baseline` invokes Pi without extensions or user resources. Product feature gates are active runtime behavior: delegation adds governed Research/Execution tools, GSSC adds ephemeral packets, and Shadow adds seeded, turn-level Evidence advisory plus one asynchronous Completion advisory with bounded headless drain; only the Orchestrator judges task state. Long-term memory is disabled in every variant: a flush writes session notes that a later trial would read, which would make trials order-dependent and their usage non-comparable. There is deliberately no `memory` variant — it would be indistinguishable from `gssc` — and memory is measured by the cross-session suite instead. Ordinary product runs enable memory; the two feature sets are defined separately so the benchmark's restriction cannot reach users. Local commands use Isolated mode; Harbor uses its externally managed task Docker boundary. Trial results distinguish `capability_failure` from `infrastructure_failure`; infrastructure failures are excluded from capability denominators.
 
 ## Cross-session suite
 

@@ -3,13 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { gatherContext } from "../src/context-engine/gather.js";
+import { ContextPacketBuilder, createContextCandidate } from "../src/context-engine/context-packet.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
 import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
 import { DEFAULT_CONSOLIDATION_CONFIG, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
-import { createFlushExtension } from "../src/memory/flush-extension.js";
+import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
+import { MemoryConflictError } from "../src/memory/memory-store.js";
+import { redactSecrets } from "../src/memory/redaction.js";
 import { EMPTY_USAGE } from "../src/agent-runtime/results.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
@@ -75,13 +78,13 @@ describe("Markdown-backed memory", () => {
     }
   });
 
-  it("flushes once per compaction cycle as context approaches the threshold", () => {
-    const base = { contextWindow: 100_000, compactThresholdRatio: 0.8, config: DEFAULT_FLUSH_CONFIG, compactionCount: 1 };
-    expect(shouldFlush({ ...base, contextTokens: 70_000 })).toBe(false);
-    expect(shouldFlush({ ...base, contextTokens: 76_000 })).toBe(true);
-    expect(shouldFlush({ ...base, contextTokens: 76_000, lastFlushCompaction: 1 })).toBe(false);
-    expect(shouldFlush({ ...base, contextTokens: 76_000, lastFlushCompaction: 0 })).toBe(true);
-    expect(shouldFlush({ ...base, contextTokens: 99_000, config: { ...DEFAULT_FLUSH_CONFIG, enabled: false } })).toBe(false);
+  it("flushes early once context nears Pi's compaction threshold", () => {
+    const base = { contextWindow: 100_000, reserveTokens: 16_000, config: DEFAULT_FLUSH_CONFIG };
+    // Pi compacts above 84_000; flush should start 4_000 earlier.
+    expect(shouldFlush({ ...base, contextTokens: 79_000 })).toBe(false);
+    expect(shouldFlush({ ...base, contextTokens: 80_000 })).toBe(true);
+    expect(shouldFlush({ ...base, contextTokens: 90_000 })).toBe(true);
+    expect(shouldFlush({ ...base, contextTokens: 90_000, config: { ...DEFAULT_FLUSH_CONFIG, enabled: false } })).toBe(false);
   });
 
   it("consolidates session notes into curated memory and removes only what it read", async () => {
@@ -212,5 +215,318 @@ describe("Flush extension", () => {
 
     expect(events).toEqual(["nothing-to-store"]);
     expect(await store.listSessionNotes()).toHaveLength(0);
+  });
+});
+
+describe("Concurrency and durability", () => {
+  it("detects a concurrent edit instead of overwriting it", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.writeMemory("workspace", "## A\n- original");
+
+    const baseHash = await store.memoryHash("workspace");
+    // Someone edits the file while a consolidation is in flight.
+    await store.writeMemory("workspace", "## A\n- edited by the user");
+
+    await expect(store.writeMemory("workspace", "## A\n- from the model", baseHash))
+      .rejects.toBeInstanceOf(MemoryConflictError);
+    expect(await store.readCurated("workspace")).toContain("edited by the user");
+  });
+
+  it("keeps a user edit made while consolidation is running", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.writeMemory("workspace", "## Existing\n- keep me");
+    const old = Date.now() - 3_600_000;
+    for (const index of [1, 2, 3, 4, 5]) {
+      const stem = await store.writeSessionNote(`session-${index}`, `## Notes\n- ${index}`);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+
+    const outcome = await consolidateMemory({
+      store,
+      complete: async () => {
+        await store.writeMemory("workspace", "## Existing\n- edited mid-flight");
+        return "## Consolidated\n- model output";
+      },
+    });
+
+    expect(outcome.status).toBe("conflict");
+    expect(await store.readCurated("workspace")).toContain("edited mid-flight");
+    // The notes survive so the next pass can retry.
+    expect(await store.listSessionNotes()).toHaveLength(5);
+  });
+
+  it("does not re-pay for notes the model already declined", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const old = Date.now() - 3_600_000;
+    for (const index of [1, 2, 3, 4, 5]) {
+      const stem = await store.writeSessionNote(`session-${index}`, `## Notes\n- ${index}`);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+
+    let calls = 0;
+    const run = () => consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 5 },
+      complete: async () => { calls += 1; return "NO_REPLY"; },
+    });
+
+    expect((await run()).status).toBe("nothing-to-consolidate");
+    expect(calls).toBe(1);
+    expect((await run()).status).toBe("skipped");
+    expect(calls).toBe(1);
+  });
+});
+
+describe("Secret redaction", () => {
+  it("removes common credential shapes", () => {
+    const cases: Array<[string, string]> = [
+      ["openai_key", "use sk-abcdefghijklmnopqrstuvwx for the call"],
+      ["github_token", "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"],
+      ["aws_access_key", "AKIAIOSFODNN7EXAMPLE is the key"],
+      ["jwt", "bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"],
+      ["secret_assignment", "OPENAI_API_KEY=super-secret-value"],
+      ["url_credentials", "postgres://admin:hunter2@db.example.com/app"],
+      ["private_key", "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\n-----END RSA PRIVATE KEY-----"],
+    ];
+    for (const [rule, input] of cases) {
+      const result = redactSecrets(input);
+      expect(result.matched).toContain(rule);
+      expect(result.content).toContain("[redacted]");
+    }
+    expect(redactSecrets("postgres://admin:hunter2@db.example.com/app").content).not.toContain("hunter2");
+    expect(redactSecrets("OPENAI_API_KEY=super-secret-value").content).not.toContain("super-secret-value");
+  });
+
+  it("leaves ordinary technical prose untouched", () => {
+    const text = "Run npm run verify; the qemu tests fail under WSL2 because KVM is unavailable.";
+    expect(redactSecrets(text)).toEqual({ content: text, matched: [] });
+  });
+
+  it("keeps secrets out of stored memory even when the model echoes one", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const seen: string[] = [];
+    const runner = {
+      complete: async (_system: string, user: string) => {
+        seen.push(user);
+        return { text: "## Technical context\n- The key is sk-abcdefghijklmnopqrstuvwx", usage: EMPTY_USAGE };
+      },
+    };
+
+    const handlers: Record<string, (event: unknown, ctx?: unknown) => unknown> = {};
+    const events: FlushEvent[] = [];
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1", onFlush: (e) => events.push(e) })(
+      { on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => { handlers[event] = handler; } } as never,
+    );
+
+    handlers.input?.({ text: "here is my key sk-abcdefghijklmnopqrstuvwx" });
+    await handlers.session_before_compact?.({
+      preparation: {
+        messagesToSummarize: [{ role: "user", content: "key sk-abcdefghijklmnopqrstuvwx", timestamp: 0 }],
+        turnPrefixMessages: [],
+      },
+      signal: undefined,
+    });
+
+    expect(seen[0]).not.toContain("sk-abcdefghijklmnopqrstuvwx");
+    const notes = await store.listSessionNotes();
+    expect(notes[0]?.content ?? "").not.toContain("sk-abcdefghijklmnopqrstuvwx");
+    expect(events[0]?.redacted).toContain("openai_key");
+  });
+});
+
+describe("Flush lifecycle", () => {
+  interface Handlers { [key: string]: (event: unknown, ctx?: unknown) => unknown }
+  const fakePi = (handlers: Handlers) =>
+    ({ on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => { handlers[event] = handler; } }) as never;
+  const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 0 });
+
+  it("does not discard messages that arrive while a flush is running", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+
+    let release: (() => void) | undefined;
+    const seen: string[] = [];
+    const runner = {
+      complete: async (_system: string, user: string) => {
+        seen.push(user);
+        if (seen.length === 1) await new Promise<void>((resolve) => { release = resolve; });
+        return { text: `## Notes\n- flush ${seen.length}`, usage: EMPTY_USAGE };
+      },
+    };
+
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers));
+
+    handlers.input?.({ text: "first request" });
+    const first = handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [assistant("first work")], turnPrefixMessages: [] }, signal: undefined,
+    }) as Promise<unknown>;
+
+    // A new turn lands while the first flush is still awaiting the model.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    handlers.turn_end?.({ message: assistant("second work, must not be lost"), toolResults: [] });
+    release?.();
+    await first;
+
+    // The later message is still pending, so the idle path flushes it rather than dropping it.
+    await handlers.session_shutdown?.({});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toContain("must not be lost");
+  });
+
+  it("flushes on shutdown when the session never reached compaction", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const triggers: string[] = [];
+    const runner = { complete: async () => ({ text: "## Notes\n- captured at exit", usage: EMPTY_USAGE }) };
+
+    const handlers: Handlers = {};
+    const pending: Array<Promise<unknown>> = [];
+    createFlushExtension({
+      store, runner: runner as never, sessionId: "s1",
+      onFlush: (event) => triggers.push(event.trigger),
+      track: (promise) => { pending.push(promise); return promise; },
+    })(fakePi(handlers));
+
+    handlers.input?.({ text: "do something" });
+    handlers.turn_end?.({ message: assistant("did something"), toolResults: [] });
+    handlers.session_shutdown?.({});
+    await Promise.all(pending);
+
+    expect(triggers).toEqual(["shutdown"]);
+    expect((await store.listSessionNotes())[0]?.content).toContain("captured at exit");
+  });
+
+  it("flushes early once context approaches the compaction threshold", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const triggers: string[] = [];
+    const runner = { complete: async () => ({ text: "## Notes\n- early", usage: EMPTY_USAGE }) };
+
+    const handlers: Handlers = {};
+    const pending: Array<Promise<unknown>> = [];
+    createFlushExtension({
+      store, runner: runner as never, sessionId: "s1", reserveTokens: 16_000,
+      onFlush: (event) => triggers.push(event.trigger),
+      track: (promise) => { pending.push(promise); return promise; },
+    })(fakePi(handlers));
+
+    handlers.input?.({ text: "work" });
+    const ctx = { getContextUsage: () => ({ tokens: 81_000, contextWindow: 100_000, percent: 81 }) };
+    handlers.turn_end?.({ message: assistant("more work"), toolResults: [] }, ctx);
+    await Promise.all(pending);
+
+    expect(triggers).toEqual(["threshold"]);
+  });
+
+  it("treats a timed-out flush as a failure rather than storing partial output", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const statuses: string[] = [];
+    const runner = { complete: async () => { throw new Error("Memory model call timed out after 60000ms"); } };
+
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1", onFlush: (e) => statuses.push(e.status) })(
+      fakePi(handlers),
+    );
+
+    handlers.input?.({ text: "work" });
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [assistant("work")], turnPrefixMessages: [] }, signal: undefined,
+    });
+
+    expect(statuses[0]).toContain("failed:");
+    expect(await store.listSessionNotes()).toHaveLength(0);
+  });
+});
+
+describe("Cross-session recall", () => {
+  interface Handlers { [key: string]: (event: unknown, ctx?: unknown) => unknown }
+  const fakePi = (handlers: Handlers) =>
+    ({ on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => { handlers[event] = handler; } }) as never;
+  const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 0 });
+
+  /** Drives the real chain: session 1 flush -> consolidation -> session 2 Context Packet. */
+  async function recallAcrossSessions(projectId: string, root: string, query: string) {
+    const store = new MemoryStore(root, projectId);
+    await store.ensureScaffold();
+
+    const handlers: Handlers = {};
+    const pending: Array<Promise<unknown>> = [];
+    createFlushExtension({
+      store,
+      runner: { complete: async () => ({ text: "## Technical context\n- The collector listens on port 4317", usage: EMPTY_USAGE }) } as never,
+      sessionId: "session-1",
+      track: (promise) => { pending.push(promise); return promise; },
+    })(fakePi(handlers));
+
+    handlers.input?.({ text: "which port?" });
+    handlers.turn_end?.({ message: assistant("checked the config"), toolResults: [] });
+    handlers.session_shutdown?.({});
+    await Promise.all(pending);
+
+    // Age the note past the recency guard, then consolidate it into curated memory.
+    const old = Date.now() - 3_600_000;
+    for (const note of await store.listSessionNotes()) {
+      await utimes(path.join(store.sessionsDir, `${note.stem}.md`), new Date(old), new Date(old));
+    }
+    await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async (_system, user) => `## Collector\n${user.includes("4317") ? "- Listens on port 4317" : "- unknown"}`,
+    });
+
+    // Session 2: build a packet the way the extension does.
+    const sqlite = new NodeSqliteStore();
+    try {
+      const candidates = [
+        createContextCandidate({ id: "task:user", sourceType: "current-user", sourceLocation: "current user request",
+          content: query, projectId, taskId: "task-1", section: "Task" }),
+      ];
+      const document = await store.readCuratedDocument("workspace");
+      if (document) {
+        candidates.push(createContextCandidate({
+          id: "memory:workspace", sourceType: "memory", sourceLocation: store.memoryFile("workspace"),
+          content: document.content, projectId, section: "Curated Memory", collectedAt: document.modifiedAt,
+        }));
+      }
+      const packet = new ContextPacketBuilder().build({
+        projectId, taskId: "task-1", role: "orchestrator", query, candidates,
+        budget: { contextWindow: 128_000 },
+      });
+      return packet.rendered;
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  it("carries a fact flushed in one session into the next session's packet", async () => {
+    const root = await temporary();
+    const rendered = await recallAcrossSessions("/project-a", root, "which port does the collector use?");
+    expect(rendered).toContain("port 4317");
+    expect(rendered).toContain("## Curated Memory");
+    // Memory is attributed data and must never gain instruction authority.
+    expect(rendered).toMatch(/id="memory:workspace"[^>]*instruction-authority="false"/);
+  });
+
+  it("does not leak memory into a different project", async () => {
+    const root = await temporary();
+    await recallAcrossSessions("/project-a", root, "which port?");
+    const other = new MemoryStore(root, "/project-b");
+    await other.ensureScaffold();
+    expect(await other.readCurated("workspace")).toBe("");
   });
 });

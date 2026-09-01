@@ -7,8 +7,8 @@ import { importPiConfiguration } from "../src/app-shell/pi-config-import.js";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createEvaluationCommand, evaluationMatrix } from "../src/evaluation/adapter.js";
 import { EvaluationArtifactStore } from "../src/evaluation/artifacts.js";
-import { createEvaluationBindings, createEvaluationManifest, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS } from "../src/evaluation/config.js";
-import { featuresForVariant } from "../src/evaluation/features.js";
+import { createEvaluationBindings, createEvaluationManifest, EVALUATION_VARIANTS, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS } from "../src/evaluation/config.js";
+import { featuresForVariant, productFeatures } from "../src/evaluation/features.js";
 import { createDelegationTools } from "../src/orchestration/delegation-tools.js";
 import { comparePaired, summarizeVariant, type EvaluationUsage, type TrialResult } from "../src/evaluation/metrics.js";
 import { DEFAULT_ISOLATED_IMAGE } from "../src/sandbox/docker-backend.js";
@@ -33,15 +33,25 @@ function trial(taskId: string, variant: TrialResult["variant"], outcome: TrialRe
 }
 
 describe("stage 9 evaluation", () => {
-  it("fixes model bindings and produces deterministic isolated command cells", () => {
+  it("fixes model bindings and produces deterministic isolated command cells", async () => {
     const value = manifest();
     expect(createEvaluationBindings(value.models).require("research")).toMatchObject({ modelId: "gpt-5.6-luna", thinkingLevel: "low" });
     expect(createEvaluationBindings(value.models).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "off" });
     expect(createEvaluationBindings(OPENAI_CODEX_PRODUCT_MODELS).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "low" });
     expect(featuresForVariant("delegation")).toEqual({ delegation: true, gssc: false, memory: false, shadow: false });
-    // Long-term memory is cross-session state, so no evaluation variant enables it.
+    // Long-term memory is cross-session state, so no evaluation variant enables it, and there is no
+    // memory variant. The product enables it like any other governed feature.
     expect(featuresForVariant("full")).toEqual({ delegation: true, gssc: true, memory: false, shadow: true });
-    expect(featuresForVariant("memory").memory).toBe(false);
+    expect(EVALUATION_VARIANTS).not.toContain("memory");
+    expect(productFeatures()).toEqual({ delegation: true, gssc: true, memory: true, shadow: true });
+    // Regression: the product must not inherit the benchmark's memory restriction.
+    expect(productFeatures().memory).toBe(true);
+    expect(featuresForVariant("full").memory).toBe(false);
+    // Every checked-in model profile must bind the memory tier the runtime requires.
+    for (const file of ["openai-codex.json", "openai-codex-product.json"]) {
+      const profile = JSON.parse(await readFile(path.resolve("evaluation/configs", file), "utf8"));
+      expect(profile.memory).toMatchObject({ provider: "openai-codex", modelId: "gpt-5.6-luna" });
+    }
     expect(evaluationMatrix(value)).toHaveLength(4);
     const full = createEvaluationCommand(value, "full", tasks[0]!, 7, { piAgentDirectory: "/pi" });
     expect(full.args).toContain("--isolated");

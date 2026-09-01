@@ -1,6 +1,18 @@
-import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+
+/** Raised when a memory file changed between the read a caller based its work on and the write. */
+export class MemoryConflictError extends Error {
+  constructor(readonly file: string) {
+    super(`Memory file changed since it was read: ${file}`);
+    this.name = "MemoryConflictError";
+  }
+}
+
+export function contentHash(content: string): string {
+  return createHash("sha256").update(content.normalize("NFKC")).digest("hex");
+}
 
 export type MemoryScope = "global" | "workspace";
 
@@ -41,6 +53,31 @@ function sessionSlug(sessionId: string): string {
   return `${date}-${sessionId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 24)}`;
 }
 
+export interface MemoryState {
+  lastConsolidationMs?: number;
+  lastAttemptMs?: number;
+  /** Notes the model already judged not worth consolidating, mapped to when it decided that. */
+  declinedStems?: Record<string, number>;
+}
+
+/**
+ * Write via a temporary file, fsync, and rename.
+ *
+ * A crash mid-write must not leave a truncated memory document, and a reader in another process
+ * must never observe a partial file.
+ */
+async function writeFileAtomic(file: string, content: string): Promise<void> {
+  const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  const handle = await open(temporary, "w", 0o600);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await rename(temporary, file);
+}
+
 export interface SessionNote {
   stem: string;
   content: string;
@@ -76,7 +113,7 @@ export class MemoryStore {
       try {
         await stat(file);
       } catch {
-        await writeFile(file, body, "utf8");
+        await writeFileAtomic(file, body);
       }
     }
   }
@@ -95,16 +132,59 @@ export class MemoryStore {
     return isScaffold(content) ? "" : content.trim();
   }
 
-  async writeMemory(scope: MemoryScope, content: string): Promise<void> {
+  /**
+   * Curated memory plus the file's real modification time.
+   *
+   * Packet scoring decays candidates by age, so a document must report when it was actually last
+   * written; using load time would make a months-old file look freshly collected every turn.
+   */
+  async readCuratedDocument(scope: MemoryScope): Promise<{ content: string; modifiedAt: string } | undefined> {
+    const content = await this.readCurated(scope);
+    if (!content) return undefined;
+    let modifiedAt = new Date().toISOString();
+    try {
+      modifiedAt = new Date((await stat(this.memoryFile(scope))).mtimeMs).toISOString();
+    } catch {
+      // Fall back to now; the document exists, so this only affects freshness scoring.
+    }
+    return { content, modifiedAt };
+  }
+
+  /**
+   * Write a memory document atomically.
+   *
+   * `expectedHash` guards against losing a concurrent write: consolidation reads the document,
+   * spends a model call, then writes back, and in that window the user or another process may have
+   * edited the file. Passing the hash observed at read time turns that race into a detectable
+   * conflict instead of a silent overwrite.
+   */
+  async writeMemory(scope: MemoryScope, content: string, expectedHash?: string): Promise<void> {
     const file = this.memoryFile(scope);
     await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, `${content.trim()}\n`, "utf8");
+    if (expectedHash !== undefined) {
+      const current = await this.readMemory(scope);
+      if (contentHash(current) !== expectedHash) throw new MemoryConflictError(file);
+    }
+    await writeFileAtomic(file, `${content.trim()}\n`);
+  }
+
+  /** Hash of a scope's document as it currently stands, for optimistic concurrency. */
+  async memoryHash(scope: MemoryScope): Promise<string> {
+    return contentHash(await this.readMemory(scope));
   }
 
   async appendMemory(scope: MemoryScope, content: string): Promise<void> {
-    const existing = await this.readCurated(scope);
-    const merged = existing ? `${existing}\n\n${content.trim()}` : content.trim();
-    await this.writeMemory(scope, merged);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const raw = await this.readMemory(scope);
+      const existing = isScaffold(raw) ? "" : raw.trim();
+      const merged = existing ? `${existing}\n\n${content.trim()}` : content.trim();
+      try {
+        await this.writeMemory(scope, merged, contentHash(raw));
+        return;
+      } catch (error) {
+        if (!(error instanceof MemoryConflictError) || attempt === 2) throw error;
+      }
+    }
   }
 
   async writeSessionNote(sessionId: string, content: string): Promise<string> {
@@ -118,7 +198,7 @@ export class MemoryStore {
       existing = "";
     }
     const merged = existing.trim() ? `${existing.trim()}\n\n${content.trim()}` : content.trim();
-    await writeFile(file, `${merged}\n`, "utf8");
+    await writeFileAtomic(file, `${merged}\n`);
     return stem;
   }
 
@@ -158,7 +238,31 @@ export class MemoryStore {
 
   async writeLastConsolidation(timestamp: number): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    await writeFile(this.statePath, `${JSON.stringify({ lastConsolidationMs: timestamp })}\n`, "utf8");
+    const state = { ...(await this.readState()), lastConsolidationMs: timestamp };
+    await writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+  }
+
+  async readState(): Promise<MemoryState> {
+    try {
+      const parsed = JSON.parse(await readFile(this.statePath, "utf8")) as MemoryState;
+      return typeof parsed === "object" && parsed ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Record that consolidation ran but produced nothing worth keeping.
+   *
+   * Without this the same notes would clear the gate on every startup and pay for the same
+   * negative answer indefinitely.
+   */
+  async writeConsolidationAttempt(timestamp: number, stems: readonly string[]): Promise<void> {
+    await mkdir(this.workspaceDir, { recursive: true });
+    const state = await this.readState();
+    const declined = { ...(state.declinedStems ?? {}) };
+    for (const stem of stems) declined[stem] = timestamp;
+    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
   }
 
   async removeSessionNotes(stems: readonly string[]): Promise<void> {

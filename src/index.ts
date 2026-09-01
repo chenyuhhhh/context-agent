@@ -138,7 +138,8 @@ export {
   type SessionEntryWriter,
   type WorkingNoteRecord,
 } from "./memory/working-notes.js";
-export { MemoryStore, isScaffold, type MemoryScope, type SessionNote } from "./memory/memory-store.js";
+export { MemoryStore, MemoryConflictError, contentHash, isScaffold, type MemoryScope, type MemoryState, type SessionNote } from "./memory/memory-store.js";
+export { redactSecrets, type RedactionResult } from "./memory/redaction.js";
 export {
   DEFAULT_FLUSH_CONFIG,
   FLUSH_SYSTEM_PROMPT,
@@ -186,7 +187,7 @@ export {
 
 export { EventLog, type EventLogOptions, type ProductEvent, type ProductEventCategory } from "./observability/event-log.js";
 
-export { featuresForVariant, parseProductEvaluationVariant, type EvaluationFeatures } from "./evaluation/features.js";
+export { featuresForVariant, productFeatures, PRODUCT_FEATURES, parseProductEvaluationVariant, type EvaluationFeatures } from "./evaluation/features.js";
 export {
   createEvaluationBindings,
   createEvaluationManifest,

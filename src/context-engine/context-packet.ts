@@ -7,7 +7,7 @@ export type ContextSourceType =
   | "memory" | "session-archive" | "working-note" | "run-result" | "shadow-report" | "external";
 export type CandidateStatus = "valid" | "stale" | "superseded" | "rejected";
 export type ContextSection =
-  | "Task" | "Accepted Plan" | "Constraints" | "Validated Memories" | "Current Evidence"
+  | "Task" | "Accepted Plan" | "Constraints" | "Curated Memory" | "Current Evidence"
   | "Prior Agent Results" | "Shadow Reports" | "Open Questions";
 
 export interface ContextCandidate {
@@ -83,7 +83,7 @@ export interface SemanticRetriever {
 }
 
 const SECTIONS: ContextSection[] = [
-  "Task", "Accepted Plan", "Constraints", "Validated Memories", "Current Evidence",
+  "Task", "Accepted Plan", "Constraints", "Curated Memory", "Current Evidence",
   "Prior Agent Results", "Shadow Reports", "Open Questions",
 ];
 const SOURCE_AUTHORITY: Record<ContextSourceType, number> = {

@@ -1,7 +1,14 @@
 import { ModelBindingRegistry, type ThinkingLevel } from "../agent-runtime/model-bindings.js";
 import { BENCHMARK_SHADOW_PROFILE, PRODUCT_SHADOW_PROFILE } from "../shadow/profile.js";
 
-export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "gssc", "memory", "shadow", "full"] as const;
+/**
+ * Ablation variants.
+ *
+ * There is deliberately no `memory` variant: long-term memory is cross-session state, so enabling it
+ * inside a fixed-task, fixed-seed matrix would make trials order-dependent. Memory is measured by
+ * the separate cross-session suite instead.
+ */
+export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "gssc", "shadow", "full"] as const;
 export type EvaluationVariant = typeof EVALUATION_VARIANTS[number];
 
 export interface EvaluationModel {

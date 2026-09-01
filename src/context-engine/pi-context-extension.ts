@@ -28,23 +28,38 @@ export interface ProductContextExtensionOptions {
   onPacket?: (packet: ContextPacket) => void;
 }
 
+/** Beyond this a document is summarized by section headings rather than injected whole. */
+const MAX_WHOLE_DOCUMENT_CHARS = 8_000;
+
 /**
  * Load curated memory documents.
  *
- * Curated memory is small and already consolidated, so it is injected whole rather than retrieved:
- * partial recall of a merged document is more misleading than omitting it.
+ * Curated memory is small and already consolidated, so it is normally injected whole: partial recall
+ * of a merged document is more misleading than omitting it. A document that has outgrown the budget
+ * is reduced to its section headings instead, which keeps per-turn cost bounded and tells the model
+ * what exists so it can search for the rest.
  */
 async function loadCuratedMemory(store: MemoryStore, projectId: string): Promise<ContextCandidate[]> {
   const candidates: ContextCandidate[] = [];
   for (const scope of ["global", "workspace"] as const) {
-    const content = await store.readCurated(scope);
-    if (!content) continue;
+    const document = await store.readCuratedDocument(scope);
+    if (!document) continue;
+    const oversized = document.content.length > MAX_WHOLE_DOCUMENT_CHARS;
+    const content = oversized ? outline(document.content, store.memoryFile(scope)) : document.content;
     candidates.push(createContextCandidate({
       id: `memory:${scope}`, sourceType: "memory", sourceLocation: store.memoryFile(scope),
-      content, projectId, section: "Validated Memories",
+      content, projectId, section: "Curated Memory", collectedAt: document.modifiedAt,
     }));
   }
   return candidates;
+}
+
+function outline(content: string, file: string): string {
+  const headings = content.split("\n").filter((line) => /^#{1,3}\s+/.test(line));
+  return [
+    `This memory document is too large to include in full. Its sections are listed below; read ${file} for the details.`,
+    ...headings,
+  ].join("\n");
 }
 
 /** Product-owned Pi context hook. Packets are added to the request only and never appended to Session JSONL. */
