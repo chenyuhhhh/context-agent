@@ -260,7 +260,8 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 <dataDir>/memory/
   MEMORY.md                      全局：跨项目的稳定用户偏好
   <project>-<hash>/
-    MEMORY.md                    项目：已整理的持久知识（首次写入时创建）
+    MEMORY.md                    项目：追加日志（只追加，从不替换）
+    CONSOLIDATED.md              项目：归并产物（只替换，从不追加）
     sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
     state.json                   归并调度与消费状态
     .consolidation-lock          归并建议锁；其 mtime 即上次归并时间
