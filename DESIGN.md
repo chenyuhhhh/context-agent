@@ -284,13 +284,13 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖，因此这两条路径不需要任何锁。这一点是整个并发设计的支点：早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才需要跨进程互斥锁，而该锁又衍生出回收判据、原子心跳、token 释放等一连串问题——需求是自己造出来的。参考实现（xai-grok-build 的 `xai-grok-memory`）同样只用 `O_APPEND`。
 
-只有 Consolidation 会整篇改写文档，它持有一个**尽力而为**的建议锁：写入自己的 PID 后回读确认，缩小但不消除竞争窗口。这是有意的——归并是幂等的，两个进程归并同一批笔记会产生等价结果，且提交阶段还有内容 hash 校验兜底；该锁的目的是避免重复付费调用模型，而非保证严格互斥。锁文件的 mtime 同时记录上次归并时间；运行失败时 `rollback` 恢复原 mtime，避免把失败当成功。锁的回收条件是 PID 已消失或锁超过 30 分钟未更新。
+只有 Consolidation 会整篇改写文档。它的模型调用可以使用**尽力而为**的建议锁减少重复费用，但该锁不能承担提交安全：两个模型输出不保证等价，且内容 hash 的“读取后比较”不是 filesystem CAS。若校验后、rename/remove 前发生 append，显式 Memory 或 Session Note 尾部仍会丢失。因此最终提交必须另有事务/CAS，或把 Consolidation 也改成 immutable/append-only、非破坏消费的数据模型；在此性质实现前不能称归并幂等。
 
 记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
 
-信任文件保留互斥锁：它是整集合快照而非追加日志，两个 Runtime 分别改动不同项目时会各自写回过期视图。该临界区内没有模型调用，因此用带超时的自旋即可。
+信任状态不能用会在 timeout 后继续执行的自旋保护 whole-set snapshot：timeout 必须失败关闭，且只有 owner 可以 release。更符合 append-only 方向的替代是每 project 独立 marker 或 trust event log，从数据模型上消除不同 project 更新之间的冲突。
 
-单个文档的整篇改写（Consolidation 提交、`state.json` 更新）仍通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。Consolidation 的模型调用在锁外执行，提交时重新校验 `MEMORY.md` 与所有将被改写或删除的会话笔记的内容 hash，任一不符即整体放弃（返回 conflict），不修改任何文件。这防止模型运行期间追加到笔记的新内容随文件一起被删除。
+单个文档的整篇改写（Consolidation 提交、`state.json` 更新）通过临时文件 + `fsync` + 原子 rename 写入（`0600`），只能保证读者不看到截断文件。它不让前置 hash check 与后续 rename/remove 原子化，也不会合并两个 state snapshot；这些路径在实现事务或可合并数据模型前仍有并发 lost update 风险。
 
 取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -30,6 +31,21 @@ export interface ConsolidationLockOptions {
 export interface ConsolidationLockHold {
   /** The lock file's previous mtime, or undefined when there was no lock file. */
   priorMtimeMs?: number;
+}
+
+/**
+ * Identifies one holder, not one process.
+ *
+ * A pid alone cannot separate two callers inside the same process — an embedding host running
+ * several runtimes hits that immediately, and both would read back their own pid and conclude they
+ * won. The token makes the read-back meaningful in that case too.
+ */
+function ownerToken(): string {
+  return `${process.pid}:${randomUUID()}`;
+}
+
+function pidOf(token: string): number {
+  return Number.parseInt(token.split(":", 1)[0] ?? "", 10);
 }
 
 function processAlive(pid: number): boolean {
@@ -67,7 +83,7 @@ export class ConsolidationLock {
     try {
       const info = await stat(this.file);
       priorMtimeMs = info.mtimeMs;
-      const pid = Number.parseInt((await readFile(this.file, "utf8")).trim(), 10);
+      const pid = pidOf((await readFile(this.file, "utf8")).trim());
       if (Number.isInteger(pid) && Date.now() - info.mtimeMs < staleMs && processAlive(pid)) {
         return undefined;
       }
@@ -76,12 +92,12 @@ export class ConsolidationLock {
     }
 
     await mkdir(path.dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${process.pid}`, { mode: 0o600 });
+    const token = ownerToken();
+    await writeFile(this.file, token, { mode: 0o600 });
 
-    // A concurrent acquirer may have overwritten our pid, so re-read to see who wrote last.
+    // A concurrent acquirer may have overwritten our token, so re-read to see who wrote last.
     try {
-      const winner = Number.parseInt((await readFile(this.file, "utf8")).trim(), 10);
-      if (winner !== process.pid) return undefined;
+      if ((await readFile(this.file, "utf8")).trim() !== token) return undefined;
     } catch {
       return undefined;
     }
@@ -107,6 +123,6 @@ export class ConsolidationLock {
   /** Stamp the lock file so its mtime records this consolidation. */
   async recordConsolidation(): Promise<void> {
     await mkdir(path.dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${process.pid}`, { mode: 0o600 }).catch(() => {});
+    await writeFile(this.file, ownerToken(), { mode: 0o600 }).catch(() => {});
   }
 }

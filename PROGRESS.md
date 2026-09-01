@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 17 第六轮复审）
+> 最后更新：2026-09-01（阶段 18 第七轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–16 已完成，阶段 17 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory dead-owner 多等待者回收仍会破坏互斥，修复前不合并发布。
+**阶段 1–17 已完成，阶段 18 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Append-only 方向保留，但 Consolidation check-then-rewrite/delete 与 Trust timeout 无锁写入两个 P0 修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -25,7 +25,8 @@
 | 14 | Product Runtime 跨会话集成测试 | ✅ 已完成 |
 | 15 | 第三轮复审修复：原子提交、锁互斥性、输入硬上限 | ✅ 已完成 |
 | 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ✅ 已完成 |
-| 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ⚠️ 第六轮复审重开 |
+| 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ✅ 已被阶段 18 取代 |
+| 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ⚠️ 第七轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -706,7 +707,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 18：按参考实现重构并发设计
 
-**状态：已完成**
+**状态：第七轮复审重开**
+
+第七轮复审接受普通 Memory/Session Note 改为 append-only 的简化方向，但确认当前 destructive Consolidation commit 仍是 hash check 后再 rename/remove，并非 CAS：当前 build 可确定性覆盖 check 后的显式 Memory append、删除 check 后的 Session Note append，两个并发 Consolidation 也会同时返回 committed。Trust 自旋在 5 秒 deadline 后会未持锁继续写入并删除他人 Lock。完整复现见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第七轮复审。
 
 阶段 13–17 连续五轮审查都在修同一个跨进程互斥锁，且**每一轮的修复都引入了下一轮的缺陷**。回头查阅本设计的参考实现（xai-grok-build 的 `xai-grok-memory`）后确认：该锁从一开始就不必要。
 

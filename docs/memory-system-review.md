@@ -7,12 +7,13 @@
 - 第三轮复审提交：`3d572e1`
 - 第四轮修复提交：`f000340`
 - 第五轮修复提交：`b01d619`
-- 当前复审提交：`2ceb99c`
+- 第六轮替代实现：`5a44783`
+- 当前复审提交：`5cf3155`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：Consolidation 超限输出和普通并发 Trust lost update 已修复，但 `b01d619` 的 dead-owner cleanup 仍会让延迟 `rm()` 删除新 owner 的 Lock；相同的 8 进程 × 25 轮 `hrtime` 测量复现 18 轮临界区重叠。当前仍有一个 P0，不建议直接合并发布。本文末尾的第六轮复审结论取代前文历史结论。
+- 当前结论：将普通 Memory 写入改为 append-only 是正确的简化方向，但当前实现仍用非原子的“校验 hash → 改写/删除”提交 Consolidation，确定性复现了刚追加的 Memory 和 Session Note 被删除；Trust 自旋超时后还会在未持锁时写入并删除他人的 Lock。当前仍有两个 P0，不建议直接合并发布。本文末尾的第七轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -592,6 +593,71 @@ A、B 临界区重叠
 ## 第六轮合并结论
 
 第五轮的 Trust lost update、stale `dist` 和超限 Consolidation 输出问题基本关闭；但最关键的 dead-owner 多等待者互斥问题没有关闭，新的“单一原语”文档结论已被同样的独立子进程计时反证。修复并加入 checked-in 的 8-way dead-owner reclaim 回归测试前，不建议合并或发布。
+
+# 第七轮复审：`5cf3155`
+
+## 方向判断
+
+放弃通用跨进程目录互斥锁、把普通 Memory/Session Note 写入改为 append-only，是明显更简单且更容易验证的方向。它确实移除了普通追加之间的 read-modify-write lost update，也不再需要 heartbeat、dead-owner reclaim 和 token release。
+
+但当前实现只把**写入端**改成 append；Consolidation 仍会改写 `MEMORY.md`、改写 partial Note、删除完整 Note，并更新 snapshot state。Append-only writer 与 destructive compactor 之间仍需要原子提交边界。参考实现声称“duplicate consolidation is idempotent”不能替代本项目自己的提交证明。
+
+## P0-1：Consolidation 的 hash 校验仍不是 CAS，追加内容会被覆盖或删除
+
+涉及 `src/memory/memory-store.ts:248-290`。
+
+`commitConsolidation()` 当前流程是：
+
+```text
+read MEMORY.md / Note → 比较 expected hash → await
+→ writeFileAtomic(MEMORY.md) / rewrite remainder / rm Note
+```
+
+校验与 destructive action 不是同一原子操作。并发 append 可以发生在校验返回之后、rename/remove 之前。已用当前 build 确定性复现两条路径：
+
+1. 在 `readMemory()` 返回旧内容后执行 `appendMemory("## Explicit …")`，commit 仍返回 `committed`，随后 atomic rename 覆盖显式 append；
+2. 在 `readNoteState()` 返回旧 hash 后执行 `writeSessionNote("… appended between check and delete")`，commit 仍返回 `committed`，随后 Note 被删除，追加内容永久丢失。
+
+两个并发 Consolidation 也不是幂等提交：以相同 base hash 和 Note hash、不同合法模型输出同时调用，连续 5 次均得到两个 `committed`，最终 `MEMORY.md` 在 A/B 之间非确定地 last-writer-wins。模型输出不是确定性函数，不能假设两个结果等价。
+
+因此 README/ADR/DESIGN 中“提交重新校验即可保证手工编辑和 session append 安全”的说法目前不成立。要保留无锁方向，需要把 compaction 数据模型也改成 immutable/append-only（例如唯一版本文件 + 非破坏消费记录），或为 Consolidation commit 使用真正的事务/CAS；仅使用 best-effort model-call lock 不足以保护最终写入。
+
+## P0-2：Trust 获取超时后会无锁写入并删除别人的 Lock
+
+涉及 `src/app-shell/trust.ts:70-106`。
+
+自旋循环在 deadline 到达时直接 `break`，与成功 `open(lockFile, "wx")` 使用相同出口。随后调用者无条件进入 read-modify-write，并在 finally 中无条件 `rm(lockFile)`。当前 build 定点复现：预置一个 fresh lock 后调用 `setTrusted()`，约 5008ms 后它仍写入 trust，并删除预置 Lock。
+
+这既能让两个 writer 同时覆盖 snapshot，也能让超时调用者释放另一个活 writer 的锁。Trust 决定项目文件是否拥有 instruction authority，不能把“用户可以再操作一次”作为安全边界。最低修复要求是 timeout 必须抛错/失败关闭，且只有明确获得 ownership 的调用者才能 release；更简单的无锁模型是按 project 使用独立 marker，或使用 append-only trust event log，而不是共享 whole-set snapshot。
+
+## P1-1：best-effort Consolidation Lock 在同一进程内必然无法区分调用者
+
+`ConsolidationLock` 只写 PID。两个同进程 caller 并发 acquire 时写入相同值，二者都能回读自己的 PID 并认为获胜。这不是“rare”竞争；嵌入式 API 在一个 Node 进程创建多个 Runtime 时可稳定发生。即使改为随机 token，它也只能减少重复模型费用，不能修复 P0-1 的 destructive commit race。
+
+checked-in 测试只断言四个进程中“至少一个 skipped”，没有断言唯一 winner，也没有覆盖同进程调用者；这与建议锁语义一致，但不能作为 Consolidation 提交安全证据。
+
+## P1-2：`state.json` 仍有无保护的 snapshot lost update
+
+`clearDeclined()`、`commitConsolidation()`、`writeLastConsolidation()` 和 `writeConsolidationAttempt()` 都是读取整个 state、修改、atomic rename。Atomic rename 只防止截断，不会合并并发更新。不同 Session 同时 Flush/Consolidate 时可能恢复已清除的 declined stem，或覆盖另一个 stem 的状态。若继续 append-only 方向，state 也应改成可合并事件/每 stem 独立记录，或明确只保留可丢失的 advisory 字段。
+
+## P2：追加测试只覆盖很短的单次写入
+
+`appendFile(..., O_APPEND)` 能保证写入位置取文件末尾，但跨平台并不自动证明一个高层 `appendFile` 调用的整个 markdown record 不会被拆成多个底层 write 后交错。当前多进程测试仅写几十字节；Flush 允许约 8K，remember 允许 2K。建议按最大记录大小验证 block 完整性，并明确支持的本地文件系统边界。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、115 个测试通过
+build             通过
+```
+
+本轮没有重新运行需要付费模型的 `npm run smoke:memory`。另外完成了三项当前 build 定点复现：Memory append 在 hash check 后被覆盖、Session Note append 在 hash check 后被删除、Trust timeout 后无锁写入并删除他人 Lock。
+
+## 第七轮合并结论
+
+新方向比通用互斥锁更合理，可以继续保留；明显问题不在 append 本身，而在系统仍保留一个 destructive compactor 和 whole-set Trust snapshot，却把它们当成 append-only/idempotent。关闭两个 P0 前不建议合并或发布。
 
 # 第三轮最终结论（历史）
 

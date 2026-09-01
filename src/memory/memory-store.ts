@@ -62,7 +62,11 @@ export interface ConsolidationCommit {
 export interface MemoryState {
   lastConsolidationMs?: number;
   lastAttemptMs?: number;
-  /** Notes the model already judged not worth consolidating, mapped to when it decided that. */
+  /**
+   * @deprecated Superseded by per-note marker files; kept so an existing state.json still parses.
+   * A shared map is a snapshot, and two sessions updating different notes would each write their
+   * own stale copy.
+   */
   declinedStems?: Record<string, number>;
 }
 
@@ -247,38 +251,89 @@ export class MemoryStore {
    */
   async commitConsolidation(commit: ConsolidationCommit): Promise<"committed" | "conflict"> {
     {
-      if (commit.memory && contentHash(await this.readMemory("workspace")) !== commit.memory.expectedHash) {
-        return "conflict";
-      }
+      // Claim every note this commit consumes by moving it aside. `rename` is atomic and takes
+      // whatever the file holds *now*, so a concurrent append is carried along rather than being
+      // read past: the hash of what was actually claimed then tells us whether it is what the model
+      // read. Checking first and deleting afterwards can never be safe, because an append landing
+      // between the two is invisible to the check and destroyed by the delete.
+      const claimed = new Map<string, { path: string; content: string }>();
+      const restore = async (): Promise<void> => {
+        for (const [stem, entry] of claimed) {
+          await rename(entry.path, path.join(this.sessionsDir, `${stem}.md`)).catch(() => {});
+        }
+      };
+
       for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
-        const current = await this.readNoteState(stem);
-        if (!current || current.hash !== expected) return "conflict";
+        const source = path.join(this.sessionsDir, `${stem}.md`);
+        const staged = path.join(this.sessionsDir, `.${stem}.${randomBytes(6).toString("hex")}.claimed`);
+        try {
+          await rename(source, staged);
+        } catch {
+          await restore();
+          return "conflict";
+        }
+        const content = await readFile(staged, "utf8").catch(() => "");
+        claimed.set(stem, { path: staged, content });
+        if (contentHash(content) !== expected) {
+          // Someone appended after the model read this note; put everything back untouched.
+          await restore();
+          return "conflict";
+        }
       }
 
       if (commit.memory) {
         const file = this.memoryFile("workspace");
         await mkdir(path.dirname(file), { recursive: true });
-        await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
+        // Same reasoning for the curated document, which is appended to as well.
+        const staged = `${file}.${randomBytes(6).toString("hex")}.claimed`;
+        let observed = "";
+        try {
+          await rename(file, staged);
+          observed = await readFile(staged, "utf8").catch(() => "");
+        } catch {
+          observed = "";
+        }
+        if (contentHash(observed) !== commit.memory.expectedHash) {
+          if (observed) await rename(staged, file).catch(() => {});
+          await restore();
+          return "conflict";
+        }
+        // An append can recreate the file in the window between claiming it and writing the merged
+        // document. Anything that appeared there is content this commit never saw, so it is carried
+        // over rather than overwritten.
+        const raced = await readFile(file, "utf8").catch(() => "");
+        const merged = raced.trim()
+          ? `${commit.memory.content.trim()}\n\n${raced.trim()}`
+          : commit.memory.content.trim();
+        await writeFileAtomic(file, `${merged}\n`);
+        await rm(staged, { force: true }).catch(() => {});
       }
-      // Write the unread tail back before removing anything, so a crash cannot lose it.
+
+      // Write the unread tail back before discarding claims, so a crash cannot lose it.
       for (const [stem, remainder] of Object.entries(commit.remainders ?? {})) {
         await writeFileAtomic(path.join(this.sessionsDir, `${stem}.md`), `${remainder.trim()}\n`);
       }
-      for (const stem of commit.removeStems ?? []) {
-        await rm(path.join(this.sessionsDir, `${stem}.md`), { force: true });
+      // Claimed notes that were fully consumed are dropped, but an append may have recreated the
+      // note after it was claimed; that content is unseen by this commit and must survive.
+      for (const [stem, entry] of claimed) {
+        const live = path.join(this.sessionsDir, `${stem}.md`);
+        if (commit.removeStems?.includes(stem) || commit.remainders?.[stem] !== undefined) {
+          if (commit.removeStems?.includes(stem)) {
+            const raced = await readFile(live, "utf8").catch(() => "");
+            if (raced.trim()) await writeFileAtomic(live, `${raced.trim()}\n`);
+          }
+          await rm(entry.path, { force: true }).catch(() => {});
+        } else {
+          await rename(entry.path, live).catch(() => {});
+        }
       }
 
-      const state = await this.readState();
-      const declined = { ...(state.declinedStems ?? {}) };
-      // A rewritten remainder is new content, so any earlier verdict no longer describes it.
-      for (const stem of Object.keys(commit.remainders ?? {})) delete declined[stem];
-      for (const stem of commit.declineStems ?? []) declined[stem] = commit.now;
-      for (const stem of commit.removeStems ?? []) delete declined[stem];
-      const next: MemoryState = { ...state, declinedStems: declined };
-      if (commit.recordConsolidation) next.lastConsolidationMs = commit.now;
-      else next.lastAttemptMs = commit.now;
-      await mkdir(this.workspaceDir, { recursive: true });
-      await writeFileAtomic(this.statePath, `${JSON.stringify(next, null, 2)}\n`);
+      // A rewritten remainder is new content, so any earlier verdict no longer describes it, and a
+      // consumed note has no verdict to keep. Each is its own file, so these cannot clobber a
+      // decision another session made about a different note.
+      await this.clearDeclined([...Object.keys(commit.remainders ?? {}), ...(commit.removeStems ?? [])]);
+      await this.markDeclined(commit.declineStems ?? [], commit.now);
+      if (commit.recordConsolidation) await this.writeLastConsolidation(commit.now);
       return "committed";
     }
   }
@@ -290,16 +345,7 @@ export class MemoryStore {
    * stem would be excluded from consolidation forever.
    */
   async clearDeclined(stems: readonly string[]): Promise<void> {
-    const state = await this.readState();
-    if (!state.declinedStems) return;
-    const declined = { ...state.declinedStems };
-    let changed = false;
-    for (const stem of stems) {
-      if (declined[stem] !== undefined) { delete declined[stem]; changed = true; }
-    }
-    if (!changed) return;
-    await mkdir(this.workspaceDir, { recursive: true });
-    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, declinedStems: declined }, null, 2)}\n`);
+    for (const stem of stems) await rm(this.#declinedMarker(stem), { force: true }).catch(() => {});
   }
 
   async listSessionNotes(): Promise<SessionNote[]> {
@@ -327,6 +373,43 @@ export class MemoryStore {
   sessionStem(sessionId: string): string { return sessionStemFor(sessionId); }
 
   get statePath(): string { return path.join(this.workspaceDir, "state.json"); }
+
+  /** Where per-note "not worth consolidating" markers live. */
+  get declinedDir(): string { return path.join(this.workspaceDir, "declined"); }
+
+  #declinedMarker(stem: string): string { return path.join(this.declinedDir, `${stem}.json`); }
+
+  /**
+   * Notes the model already judged not worth keeping.
+   *
+   * One file per note rather than one map: two sessions declining different notes would otherwise
+   * each write a whole-state snapshot and the later write would drop the other's decision.
+   */
+  async readDeclined(): Promise<Set<string>> {
+    const declined = new Set<string>();
+    let entries: string[];
+    try {
+      entries = await readdir(this.declinedDir);
+    } catch {
+      // Fall back to a legacy state.json map so existing installs keep their verdicts.
+      const legacy = (await this.readState()).declinedStems;
+      return new Set(Object.keys(legacy ?? {}));
+    }
+    for (const entry of entries) {
+      if (entry.endsWith(".json")) declined.add(entry.slice(0, -5));
+    }
+    for (const stem of Object.keys((await this.readState()).declinedStems ?? {})) declined.add(stem);
+    return declined;
+  }
+
+  async markDeclined(stems: readonly string[], now: number): Promise<void> {
+    if (stems.length === 0) return;
+    await mkdir(this.declinedDir, { recursive: true });
+    for (const stem of stems) {
+      await writeFile(this.#declinedMarker(stem), `${JSON.stringify({ stem, declinedAt: now })}\n`, { mode: 0o600 })
+        .catch(() => {});
+    }
+  }
 
   /** Advisory lock file for consolidation; its mtime records the last successful run. */
   get consolidationLockPath(): string { return path.join(this.workspaceDir, ".consolidation-lock"); }
@@ -363,11 +446,7 @@ export class MemoryStore {
    * negative answer indefinitely.
    */
   async writeConsolidationAttempt(timestamp: number, stems: readonly string[]): Promise<void> {
-    await mkdir(this.workspaceDir, { recursive: true });
-    const state = await this.readState();
-    const declined = { ...(state.declinedStems ?? {}) };
-    for (const stem of stems) declined[stem] = timestamp;
-    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
+    await this.markDeclined(stems, timestamp);
   }
 
   async removeSessionNotes(stems: readonly string[]): Promise<void> {

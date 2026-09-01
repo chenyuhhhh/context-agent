@@ -28,17 +28,23 @@ const distStore = path.resolve("dist/memory/memory-store.js");
 const distLock = path.resolve("dist/memory/memory-lock.js");
 
 /**
- * Build the output these child processes import.
+ * Ensure the output these child processes import exists and matches this run.
  *
- * `npm run verify` runs tests before build, so a clean checkout has no `dist` and an existing one is
- * from the previous run — stale by exactly the change under test. Skipping quietly would report
- * passing tests that never started a process, and reusing a stale `dist` would verify the old
- * implementation, so the build is always refreshed once per run.
+ * `npm run verify` builds before testing, so the artifacts are normally already current. Building
+ * here as a fallback keeps a bare `vitest` invocation honest, but doing it while the rest of the
+ * suite runs rewrites `dist` underneath other tests, so it is only a fallback: a missing build is
+ * reported rather than silently skipped, which would pass tests that never start a process.
  */
 let buildReady: Promise<void> | undefined;
 async function requireBuild(): Promise<void> {
   buildReady ??= (async () => {
-    await run("npm", ["run", "build"], { timeout: 300_000 });
+    try {
+      await readFile(distStore);
+      await readFile(distLock);
+      return;
+    } catch {
+      await run("npm", ["run", "build"], { timeout: 300_000 });
+    }
     await readFile(distStore);
     await readFile(distLock);
   })();
@@ -103,6 +109,37 @@ describe("memory concurrency across processes", () => {
     expect(notes).toHaveLength(1);
     for (let index = 0; index < writers; index += 1) {
       expect(notes[0].content).toContain(`entry ${index}`);
+    }
+  }, 120_000);
+
+  it("keeps full-size records intact when processes append at once", async () => {
+    await requireBuild();
+    const root = await temporary();
+    const memoryDir = path.join(root, "memory");
+    const store = new MemoryStore(memoryDir, "/project");
+    await store.ensureScaffold();
+
+    // Flush allows about 8K per record, so a short write is not evidence that real ones survive.
+    const script = `
+      import { MemoryStore } from ${JSON.stringify(distStore)};
+      const [dir, project, index, startAt] = process.argv.slice(2);
+      const wait = Number(startAt) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      const filler = ("line " + index + " ").repeat(900);
+      await new MemoryStore(dir, project)
+        .appendMemory("workspace", "## BEGIN-" + index + "\\n" + filler + "\\n## END-" + index);
+    `;
+
+    const writers = 6;
+    const startAt = Date.now() + 500;
+    await Promise.all(Array.from({ length: writers }, (_, index) =>
+      child(script, root, [memoryDir, "/project", String(index), String(startAt)])));
+
+    const content = await store.readCurated("workspace");
+    for (let index = 0; index < writers; index += 1) {
+      // Each record must appear whole: a torn write would separate its markers or lose the filler.
+      const record = new RegExp(`## BEGIN-${index}\\n(?:line ${index} )+\\n## END-${index}`);
+      expect(record.test(content)).toBe(true);
     }
   }, 120_000);
 

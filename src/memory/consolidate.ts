@@ -220,13 +220,12 @@ export async function consolidateMemory(options: {
 }): Promise<ConsolidationOutcome> {
   const config = options.config ?? DEFAULT_CONSOLIDATION_CONFIG;
   const lock = new ConsolidationLock(options.store.consolidationLockPath);
-  const state = await options.store.readState();
-  const declined = state.declinedStems ?? {};
+  const declined = await options.store.readDeclined();
   const allNotes = await options.store.listSessionNotes();
   // Notes the model already declined are not re-submitted; otherwise every startup repays for the
   // same negative answer.
-  const notes = allNotes.filter((note) => declined[note.stem] === undefined);
-  const lastRunMs = options.lastRunMs ?? state.lastConsolidationMs;
+  const notes = allNotes.filter((note) => !declined.has(note.stem));
+  const lastRunMs = options.lastRunMs ?? await options.store.readLastConsolidation();
   const gate = evaluateGates({ config, notes, lastRunMs, now: options.now });
   if (!gate.proceed) return { status: "skipped", reason: gate.reason };
 

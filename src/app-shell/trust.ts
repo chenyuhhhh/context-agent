@@ -1,109 +1,102 @@
-import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-
-interface TrustFileShape {
-  version: 1;
-  trusted: string[];
-}
 
 /**
  * Explicit, per-project trust for repository instruction files.
  *
  * Trust is never inferred: an untrusted project's AGENTS.md/CLAUDE.md still reaches the model, but
  * only as attributed data without instruction authority.
+ *
+ * Each project's decision is its own file, rather than one document listing every trusted project.
+ * A shared list is a whole-set snapshot, so two runtimes changing different projects each write
+ * their own stale view and the later write restores what the earlier revoked — and guarding that
+ * with a lock puts a security boundary behind a lock whose failure modes then have to be right.
+ * Independent files have no such interaction: granting one project cannot resurrect another.
  */
-export class TrustStore {
-  #trusted = new Set<string>();
-  #loadedMtimeMs?: number;
-  #loaded = false;
 
-  constructor(readonly file: string) {}
+interface TrustRecord {
+  version: 1;
+  projectId: string;
+  trustedAt: string;
+}
+
+/** Filesystem-safe name that still identifies the project on inspection. */
+function markerName(projectId: string): string {
+  const digest = createHash("sha256").update(projectId).digest("hex").slice(0, 16);
+  const readable = path.basename(projectId).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "project";
+  return `${readable}-${digest}.json`;
+}
+
+export class TrustStore {
+  readonly #directory: string;
 
   /**
-   * Load the trust file, re-reading it when it has changed on disk.
-   *
-   * Trust decides whether repository text may instruct the agent, and it is granted and revoked
-   * while sessions are running — including by another process. A cache that never revalidated would
-   * keep applying a decision the user has already reversed.
+   * @param file Historical path of the trust document; its directory now holds one marker per
+   * trusted project. Accepting the old path keeps callers and `ProductPaths` unchanged.
    */
-  async #load(): Promise<void> {
-    let mtimeMs: number | undefined;
-    try {
-      mtimeMs = (await stat(this.file)).mtimeMs;
-    } catch {
-      mtimeMs = undefined;
-    }
-    if (this.#loaded && mtimeMs === this.#loadedMtimeMs) return;
-    try {
-      const parsed = JSON.parse(await readFile(this.file, "utf8")) as TrustFileShape;
-      this.#trusted = Array.isArray(parsed.trusted) ? new Set(parsed.trusted) : new Set();
-    } catch {
-      this.#trusted = new Set();
-    }
-    this.#loadedMtimeMs = mtimeMs;
-    this.#loaded = true;
+  constructor(readonly file: string) {
+    this.#directory = `${file.replace(/\.json$/, "")}.d`;
   }
 
+  #markerPath(projectId: string): string {
+    return path.join(this.#directory, markerName(projectId));
+  }
+
+  /**
+   * Whether this project may direct the agent.
+   *
+   * Read straight from disk every time. Trust is a security boundary that the user changes while
+   * sessions run, including from another process, so a cached answer could keep applying a decision
+   * they have already reversed.
+   */
   async isTrusted(projectId: string): Promise<boolean> {
-    await this.#load();
-    return this.#trusted.has(projectId);
-  }
-
-  /** Drop the cache so the next read re-reads the file unconditionally. */
-  invalidate(): void {
-    this.#loaded = false;
-    this.#loadedMtimeMs = undefined;
+    try {
+      const parsed = JSON.parse(await readFile(this.#markerPath(projectId), "utf8")) as TrustRecord;
+      return parsed?.projectId === projectId;
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Grant or revoke trust for one project.
    *
-   * Serialized with an exclusively created lock file. Unlike memory documents, this cannot be an
-   * append: the file is a whole-set snapshot, so two runtimes changing different projects would each
-   * write their own stale view and the later write would restore whatever the earlier one revoked.
-   * The critical section is a single small read and write with no model call in it, so a plain
-   * spin-with-timeout is enough; a stale lock is taken over on age alone because the worst case is a
-   * lost trust edit the user can simply repeat, not corrupted memory.
+   * Creating or removing that project's own marker is a single filesystem operation, so there is no
+   * read-modify-write to lose and no lock to acquire.
    */
   async setTrusted(projectId: string, trusted: boolean): Promise<void> {
-    await mkdir(path.dirname(this.file), { recursive: true });
-    const lockFile = `${this.file}.lock`;
-    const deadline = Date.now() + 5_000;
-
-    for (;;) {
-      const handle = await open(lockFile, "wx", 0o600).catch(() => undefined);
-      if (handle) {
-        await handle.close();
-        break;
-      }
-      let age = Number.POSITIVE_INFINITY;
-      try {
-        age = Date.now() - (await stat(lockFile)).mtimeMs;
-      } catch {
-        continue;
-      }
-      if (age > 5_000) {
-        await rm(lockFile, { force: true }).catch(() => {});
-        continue;
-      }
-      if (Date.now() >= deadline) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    const marker = this.#markerPath(projectId);
+    if (!trusted) {
+      await rm(marker, { force: true });
+      return;
     }
-
-    try {
-      this.invalidate();
-      await this.#load();
-      if (trusted) this.#trusted.add(projectId);
-      else this.#trusted.delete(projectId);
-      const shape: TrustFileShape = { version: 1, trusted: [...this.#trusted].sort() };
-      await writeFile(this.file, `${JSON.stringify(shape, null, 2)}\n`, "utf8");
-      try {
-        this.#loadedMtimeMs = (await stat(this.file)).mtimeMs;
-      } catch {
-        this.#loadedMtimeMs = undefined;
-      }
-    } finally {
-      await rm(lockFile, { force: true }).catch(() => {});
-    }
+    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
+    const record: TrustRecord = { version: 1, projectId, trustedAt: new Date().toISOString() };
+    await writeFile(marker, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
   }
+
+  /** Every project currently trusted, for inspection and export. */
+  async list(): Promise<string[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.#directory);
+    } catch {
+      return [];
+    }
+    const projects: string[] = [];
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+      try {
+        const parsed = JSON.parse(await readFile(path.join(this.#directory, entry), "utf8")) as TrustRecord;
+        if (typeof parsed?.projectId === "string") projects.push(parsed.projectId);
+      } catch {
+        continue;
+      }
+    }
+    return projects.sort();
+  }
+
+  /** Retained for callers that previously dropped a cached snapshot; reads are now uncached. */
+  invalidate(): void {}
 }
