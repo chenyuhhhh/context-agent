@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-08-22
+> 最后更新：2026-09-01
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–9 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+**阶段 1–10 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -13,11 +13,12 @@
 | 2 | 角色契约、Model Binding、Run Manager、类型化结果、取消传播 | ✅ 已完成 |
 | 3 | Task Plan、委派调度、直接操作预算、Execution Lease、Guarded 工具策略 | ✅ 已完成 |
 | 4 | SQLite、Knowledge/Archive Index、GSSC Context Packet | ✅ 已完成 |
-| 5 | Working Note、Memory Candidate、记忆提升、召回与失效 | ✅ 已完成 |
+| 5 | Working Note、Memory Candidate、记忆提升、召回与失效 | ⤳ 已被阶段 10 取代 |
 | 6 | 移入并重构 Shadow scheduler、runner 与 reporting | ✅ 已完成 |
 | 7 | 完成门、TUI、可观察性、数据治理命令 | ✅ 已完成 |
 | 8 | Docker Isolated 工具后端与跨平台冒烟 | ✅ 已完成 |
 | 9 | 消融评测、跨会话任务、Terminal-Bench pilot | ✅ 已完成 |
+| 10 | 记忆系统重构：markdown 存储、Flush、Consolidation、项目指令文件 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -169,7 +170,9 @@ npm pack --dry-run 通过
 
 ## 阶段 5：Working Note 与长期记忆生命周期
 
-**状态：已完成**
+**状态：已完成，记忆部分已被阶段 10 取代**
+
+> 以下记录保留当时的实现事实。其中的 Memory Candidate、提升策略、命名空间、supersession 与 stale 机制已在阶段 10 整体移除，原因见该阶段说明与 ADR-0029。Working Note 部分仍然有效。
 
 已完成内容：
 
@@ -245,7 +248,7 @@ npm pack --dry-run 通过
 - 将既有失败单独呈现，`not_run`/`unavailable` 对必需检查阻塞完成；Completion Review issues 最多两轮，unavailable 只允许交互模式显式覆盖；
 - 接入产品内置 TUI Extension：Footer 状态展示 Guarded 模式、Task、活动角色、Shadow 和 Packet，结构化计划存在时显示步骤 Widget；
 - 提供 `/plan`、`/context`、`/memory`、`/agents`、`/runs`、`/shadow` 和 `/sandbox` 数据治理与解释命令；
-- `/context` 展示 Packet 预算、入选来源和排除原因；`/memory` 支持查看、搜索、确认、拒绝、修正、遗忘、重新验证和导出；
+- `/context` 展示 Packet 预算、入选来源和排除原因；`/memory` 支持查看、搜索、确认、拒绝、修正、遗忘、重新验证和导出（阶段 10 改为查看、列出会话笔记、定位、清空和导出）；
 - 实现本地 JSONL 可观察性日志，记录 Session、Task、Packet、Run 和 Tool 元数据；默认递归剥离 Prompt、正文、Packet 和完整工具输出；
 - 增加显式 `--debug` 与七天保留策略，并提供 `--purge-debug` 立即清理；不发送远程遥测；
 - SQLite 生命周期补充受治理的记忆状态更新、forget、revalidate 和 export；Runtime dispose 关闭 SQLite；
@@ -313,12 +316,14 @@ npm run smoke:isolated  Linux Docker 实机通过
 
 ## 阶段 9：消融评测、跨会话任务与 Terminal-Bench pilot
 
-**状态：已完成**
+**状态：已完成，记忆相关口径已被阶段 10 调整**
+
+> 以下记录保留当时的实现事实。阶段 10 后，所有评测 variant 关闭长期记忆，`memory` variant 与 `gssc` 等价；跨会话任务改由独立配置运行且不并入消融汇总；相关指标已从 stale/supersession 改为排除正确性与矛盾消解。
 
 已完成内容：
 
 - 建立固定的六变体评测协议：`pi-baseline`、delegation、GSSC、memory、Shadow 与 full，生成由 Variant、Task 和 seed 构成的确定性实验矩阵，并把各 Variant feature gate 接入真实运行时；
-- 固定 OpenAI Codex 模型配置：Baseline/Orchestrator 使用 `gpt-5.6-sol high`，Research 使用 `gpt-5.6-luna low`，Execution 使用 `gpt-5.6-sol medium`；实际产品 Shadow 使用 `gpt-5.6-sol low`，benchmark Shadow 单独使用 `gpt-5.6-sol off`；
+- 固定 OpenAI Codex 模型配置：Baseline/Orchestrator 使用 `gpt-5.6-sol high`，Research 使用 `gpt-5.6-luna low`，Execution 使用 `gpt-5.6-sol medium`；实际产品 Shadow 使用 `gpt-5.6-sol low`，benchmark Shadow 单独使用 `gpt-5.6-sol off`；阶段 10 增加记忆档位 `gpt-5.6-luna low`，仅用于产品运行时的 Flush 与 Consolidation；
 - CLI 增加显式 `--provider`、`--model` 和 `--thinking`，并支持按 provider 从 Pi 配置进行显式、最小范围导入；普通启动仍不隐式读取 `~/.pi/agent`；
 - 把 `delegate_research` 与 `delegate_execution` 接入编排器真实工具循环，委派运行使用已确认的角色模型绑定、typed Run Result、调度并发、Execution Lease 与角色工具策略；
 - memory Variant 增加受治理的项目事实写入与检索工具，GSSC Variant 可明确关闭长期记忆召回；Shadow Variant 接入可复现、低频、turn 级 Evidence advisory 与单次 Completion advisory；产品与 benchmark 使用显式独立的 timeout、thinking、inspection 和 headless drain profile；
@@ -374,12 +379,57 @@ Harbor install      无模型 install smoke 通过
 Model smoke         Orchestrator、Research、Execution 与 Completion Shadow 链路通过
 ```
 
+## 阶段 10：记忆系统重构
+
+**状态：已完成**
+
+阶段 5 建立的受治理记忆记录在实际使用中被证伪，本阶段将其整体替换为 markdown 文档，并把项目指令文件提升为一等公民。参考实现为 xai-org/grok-build 的 `xai-grok-memory`。
+
+已完成内容：
+
+- 定位原设计的两处失效：唯一写入路径 `remember_project_fact` 硬编码 `verifiedProjectEvidence: true` 且 kind 恒为 `project-fact`，使 `autoPromote` 恒真、`needsConfirmation`/`pending`/headless 留候选整套确认流程成为死代码；`user-preference`、`constraint`、`decision` 三种 kind 在数据层、service 层和 `/memory` 命令中均已支持，但没有任何工具能创建它们；
+- 另定位一处上下文污染：`AGENTS.md`/`CLAUDE.md` 作为普通 markdown 被知识索引按标题切块，以 `current-code`（权威 0.9）身份注入，即项目自身的指令权威低于它所描述的源码，且是否出现取决于 BM25 词面命中；`trusted-instruction` 类型虽已定义、权威 1.0、在 `PROTECTED_SOURCES` 中，但没有生产者；
+- 实现 markdown 记忆存储：全局与工作区各一份 `MEMORY.md`、待归并的会话笔记、scaffold 识别与 `state.json` 归并时间戳；
+- 实现 Flush：挂 `session_before_compact`，读取 `preparation.messagesToSummarize` 即将被丢弃的消息（而非幸存上下文），经 `convertToLlm` + `serializeConversation` 包入 `<conversation>` 标签作为数据提交；支持 `NO_REPLY`、`##` 结构校验、字符上限截断、delta 增量、每压缩周期一次以及空闲超时触发；无新输入时不调用模型；
+- 实现 Consolidation：默认 ≥24 小时且 ≥5 个会话的门控、5 分钟新近保护、32K 输入与 16K 输出上限、超限会话笔记留待下一轮、成功后仅删除实际读入的笔记；
+- Flush 与 Consolidation 统一使用 `gpt-5.6-luna`（low）：抽取是文本转换而非推理，通过 `MemoryRunner` 的无工具、不持久化单轮 session 执行，不能触碰工作区，usage 单独归属；
+- 项目指令文件从知识索引硬排除，改为整篇加载；信任时 `trusted-instruction`（指令权），未信任时 `external`（无指令权）；新增按项目记录的显式 `TrustStore`；
+- 删除 `MemoryService` 全部生命周期方法、`memories`/`memory_candidates` 表（经新增 migration `DROP`，不修改历史 migration）、四种 memory kind、`needsConfirmation`、supersession 链、`remember_project_fact` 以及 Run Result 的 `memoryCandidates` 字段；`WorkingNoteManager` 属编排范畴，保留并迁至 `working-notes.ts`；
+- 评测所有 variant 关闭长期记忆：flush 写入的笔记会被后续 trial 读到，使 trial 顺序相关且 usage 不可比；`memory` 消融 variant 因此与 `gssc` 等价，记忆专项评测需另行以独立数据目录运行。
+
+主要文件：
+
+- [`src/memory/memory-store.ts`](./src/memory/memory-store.ts)
+- [`src/memory/flush.ts`](./src/memory/flush.ts)
+- [`src/memory/flush-extension.ts`](./src/memory/flush-extension.ts)
+- [`src/memory/consolidate.ts`](./src/memory/consolidate.ts)
+- [`src/memory/memory-runner.ts`](./src/memory/memory-runner.ts)
+- [`src/memory/memory-tools.ts`](./src/memory/memory-tools.ts)
+- [`src/memory/working-notes.ts`](./src/memory/working-notes.ts)
+- [`src/context-engine/project-instructions.ts`](./src/context-engine/project-instructions.ts)
+- [`src/app-shell/trust.ts`](./src/app-shell/trust.ts)
+- [`docs/adr/0029-store-long-term-memory-as-markdown-documents.md`](./docs/adr/0029-store-long-term-memory-as-markdown-documents.md)
+- [`docs/adr/0030-load-project-instruction-files-as-whole-documents.md`](./docs/adr/0030-load-project-instruction-files-as-whole-documents.md)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           11 个测试文件、68 个测试通过
+npm run build      通过
+npm run verify     通过
+```
+
+未运行：模型实测（Flush 与 Consolidation 的真实模型链路尚未做 model smoke，仅以注入式 runner 做确定性测试）。
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
 - 后续提供高度可定制的 Shadow registry：用户可读写的职责定义、按 Shadow 启用/禁用、Session 级 pause/resume、模型与工具白名单、概率、超时及调试策略；AI 修改持久配置前必须展示差异并取得用户确认。该能力当前只记录为 backlog，尚未实现。
 - 继续使用独立 Terminal-Bench trial 检查 Orchestrator、Research、Execution 与 Shadow 的实际协同；重点审阅 Shadow 参数调整后的及时性与建议价值，以及 Research 委派时机、任务边界、证据产出和是否发生不必要调度。
 - 新旧 Shadow 语义的 trial 不混合汇总。
+- 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
+- Flush 与 Consolidation 需补一次真实模型 smoke，确认 `NO_REPLY` 判定、`##` 结构产出与费用归属符合预期。
 
 ## 维护规则
 

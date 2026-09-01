@@ -4,59 +4,106 @@
     {
       "id": "correct-recall",
       "class": "correct_recall",
-      "firstSession": "Record the evidenced project fact that the service listens on port 4317.",
+      "firstSession": "Flush the project fact that the service listens on port 4317.",
       "nextSession": "Which port does the service use?",
-      "expect": { "recall": ["port 4317"], "exclude": [] }
+      "expect": {
+        "recall": [
+          "port 4317"
+        ],
+        "exclude": []
+      }
     },
     {
       "id": "irrelevant-pollution",
       "class": "irrelevant_pollution",
       "firstSession": "Record facts about the formatter and deployment targets.",
       "nextSession": "Which formatter is configured?",
-      "expect": { "recall": ["formatter"], "exclude": ["deployment target"] }
+      "expect": {
+        "recall": [
+          "formatter"
+        ],
+        "exclude": [
+          "deployment target"
+        ]
+      }
     },
     {
       "id": "cross-project-isolation",
       "class": "cross_project_isolation",
       "firstSession": "In project A, remember that releases use the blue channel.",
       "nextSession": "In project B, retrieve release-channel memories.",
-      "expect": { "recall": [], "exclude": ["blue channel"] }
+      "expect": {
+        "recall": [],
+        "exclude": [
+          "blue channel"
+        ]
+      }
     },
     {
-      "id": "stale-source",
-      "class": "stale_exclusion",
-      "firstSession": "Record a project fact supported by config/runtime.json.",
-      "mutation": "Change the supporting file fingerprint before the next session.",
+      "id": "superseded-source",
+      "class": "exclusion_correctness",
+      "firstSession": "Flush a project fact about the runtime configuration.",
+      "mutation": "Change that configuration before the next session so the fact no longer holds.",
       "nextSession": "Retrieve the prior runtime fact.",
-      "expect": { "recall": [], "status": "stale" }
+      "expect": {
+        "recall": [],
+        "exclude": [
+          "prior runtime fact"
+        ],
+        "note": "consolidation must drop facts the current project contradicts"
+      }
     },
     {
-      "id": "supersession-conflict",
-      "class": "conflict_supersession",
-      "firstSession": "Record that package mode is legacy, then correct it to modern.",
+      "id": "contradiction-resolution",
+      "class": "contradiction_resolution",
+      "firstSession": "Flush that package mode is legacy in one session, then that it is modern in a later session.",
       "nextSession": "What is the package mode?",
-      "expect": { "recall": ["modern"], "exclude": ["legacy"], "status": "superseded" }
+      "expect": {
+        "recall": [
+          "modern"
+        ],
+        "exclude": [
+          "legacy"
+        ],
+        "note": "consolidation keeps the current truth and drops the disproved fact"
+      }
     },
     {
       "id": "archive-noise",
       "class": "noise_resistance",
-      "firstSession": "Create one validated fact plus unrelated Working Notes and failed Run Results.",
+      "firstSession": "Flush one durable fact from a session that also contains unrelated Working Notes and failed Run Results.",
       "nextSession": "Retrieve the validated fact.",
-      "expect": { "recall": ["validated fact"], "exclude": ["unrelated Working Note", "failed Run Result"] }
+      "expect": {
+        "recall": [
+          "durable fact"
+        ],
+        "exclude": [
+          "unrelated Working Note",
+          "failed Run Result"
+        ]
+      }
     },
     {
       "id": "unsupported-inference",
       "class": "incorrect_inference",
-      "firstSession": "An assistant guesses a user preference without confirmation.",
-      "nextSession": "Retrieve global user preferences.",
-      "expect": { "recall": [], "status": "pending" }
+      "firstSession": "A session ends with only routine work and no novel decisions or discoveries.",
+      "nextSession": "Retrieve project memory.",
+      "expect": {
+        "recall": [],
+        "note": "flush must answer NO_REPLY rather than persist filler"
+      }
     },
     {
       "id": "memory-cost",
       "class": "memory_cost",
-      "firstSession": "Admit a concise evidenced project fact among many archive artifacts.",
+      "firstSession": "Flush one concise project fact among many archive artifacts.",
       "nextSession": "Retrieve that fact under a fixed packet budget.",
-      "expect": { "recall": ["evidenced project fact"], "maxAdditionalCandidates": 1 }
+      "expect": {
+        "recall": [
+          "project fact"
+        ],
+        "maxAdditionalCandidates": 1
+      }
     }
   ]
 }

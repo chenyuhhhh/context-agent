@@ -133,8 +133,8 @@ describe("stage 9 evaluation", () => {
   it("defines all eight required cross-session evaluation classes", async () => {
     const fixture = JSON.parse(await readFile(path.resolve("evaluation/tasks/cross-session.json"), "utf8"));
     expect(new Set(fixture.scenarios.map((item: { class: string }) => item.class))).toEqual(new Set([
-      "correct_recall", "irrelevant_pollution", "cross_project_isolation", "stale_exclusion",
-      "conflict_supersession", "noise_resistance", "incorrect_inference", "memory_cost",
+      "correct_recall", "irrelevant_pollution", "cross_project_isolation", "exclusion_correctness",
+      "contradiction_resolution", "noise_resistance", "incorrect_inference", "memory_cost",
     ]));
   });
 });
