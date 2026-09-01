@@ -30,6 +30,22 @@ export interface FlushExtensionOptions {
   track?: <T>(promise: Promise<T>) => Promise<T>;
   /** Pi's compaction reserve, used to predict the compaction threshold. */
   reserveTokens?: number;
+  /** Aborted when the runtime stops waiting, so memory work does not outlive the session. */
+  signal?: AbortSignal;
+}
+
+/** Combine the caller's signal with the runtime-wide shutdown signal. */
+function mergeSignals(first?: AbortSignal, second?: AbortSignal): AbortSignal | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  if (first.aborted || second.aborted) controller.abort();
+  else {
+    first.addEventListener("abort", abort, { once: true });
+    second.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
 }
 
 const EMPTY_USAGE: UsageSummary = {
@@ -98,6 +114,7 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
       const claimedRevision = revision;
       const claimedCount = messages ? 0 : turnMessages.length;
 
+      if (options.signal?.aborted) return;
       const transcript = serializeConversation(convertToLlm(source as never));
       if (!transcript.trim()) return;
       const redactedInput = redactSecrets(transcript);
@@ -109,7 +126,8 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
           previousFlushLoaded = true;
         }
         const systemPrompt = buildFlushSystemPrompt(previousFlush);
-        const { text, usage } = await options.runner.complete(systemPrompt, userMessage, signal, timeoutMs);
+        const effective = mergeSignals(signal, options.signal);
+        const { text, usage } = await options.runner.complete(systemPrompt, userMessage, effective, timeoutMs);
         // Redact again: the model may reconstruct a secret the input scrub did not recognize.
         const redactedOutput = redactSecrets(text);
         const outcome = processFlushResponse(redactedOutput.content, config);

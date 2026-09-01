@@ -2,518 +2,478 @@
 
 - 审查分支：`refactor/memory-system`
 - 对比分支：`main`
-- 初次审查提交：`051ebe0`
-- 当前复审提交：`04b5755`
-- 修复提交：
-  - `5bc132e`：处理首轮审查中的 P0/P1
-  - `04b5755`：修正项目指令优先级、增加 `/trust`、恢复跨进程 Flush 状态
-- 当前结论：Markdown Memory 方向成立，多数首轮问题已经修复；但 Consolidation 脱敏、真正的跨进程写入互斥和超长 Session Note 数据丢失仍阻塞合并发布。
+- 首轮审查提交：`051ebe0`
+- 第二轮复审提交：`04b5755`
+- 当前复审提交：`3d572e1`
+- 本轮主要提交：
+  - `c1532de`：修复第二轮审查问题
+  - `d6ad992`：统一 Memory 不确定性术语
+  - `ef21f4e`：增加 Product Runtime Memory 集成测试
+  - `3d572e1`：记录 shutdown drain 与集成测试
+- 当前结论：Markdown Memory 方向和“不恢复 project source fingerprint/stale”的决定继续成立；上一轮三个 P0 大部分已处理，但当前仍存在 Consolidation 期间 Session Note 更新丢失，以及活 owner 的 Memory Lock 被按年龄夺走两个 P0，不建议直接合并发布。
 
 ## 验证情况
 
-本次复审完成了非付费验证：
+本次复审完成：
 
 ```text
 git diff --check  通过
 npm run verify    通过
 TypeScript typecheck 通过
-11 个测试文件、83 个测试通过
+12 个测试文件、96 个测试通过
 build 通过
 ```
 
-本次复审没有重新执行需要凭据和付费模型调用的 `npm run smoke:memory`。分支历史记录称阶段 11 曾使用 `gpt-5.6-luna`（low）运行扩展后的 16 项 model smoke；该记录不是本次复审重新产生的证据。
+本次复审没有重新执行需要凭据和付费模型调用的 `npm run smoke:memory`。`PROGRESS.md` 记录本轮修改后曾通过 16 项 `gpt-5.6-luna`（low）model smoke；该记录不是本次复审重新产生的证据。
+
+本次还使用当前 build 做了三个定点复现：
+
+1. Consolidation 模型调用期间向已读取的 Session Note 追加内容，最终 Note 被删除，新内容丢失；
+2. 把 Memory Lock 的 `staleAfterMs` 缩短后，仍存活的 owner 被第二个调用者夺锁，两个 work 同时进入临界区；
+3. 声明 32000 字符上限的 Consolidation message 实际可达到 32028 字符。
 
 ---
 
 # 架构决定澄清
 
-## 不恢复旧的 project source fingerprint / deterministic stale 机制
+## 不恢复 project source fingerprint / deterministic stale
 
-本轮有意没有采纳首轮“恢复 source fingerprint 和 stale 标记”的建议。该决定与 ADR-0029 一致，不再作为遗漏或合并阻塞项。
+本轮仍接受 ADR-0029 的决定：不恢复旧的 project source fingerprint 和确定性 stale 生命周期。这不再作为遗漏或合并阻塞项。
 
-旧机制把自然语言记忆绑定到某个项目文件的内容指纹，并在文件变化时确定性标记为 stale。实际使用证明这种映射不适用于大量真正有价值的长期记忆，例如：
+旧机制要求自然语言记忆依附某个项目文件，并在文件变化时失效。它无法合理覆盖：
 
-- 某测试在特定环境下不稳定；
-- 某构建步骤必须先于另一条命令；
-- 某个方案曾经尝试并失败；
-- 某个工具或运行环境存在非源码约束；
-- 决策的理由和问题的根因。
+- 特定环境下的测试或工具陷阱；
+- 构建、部署和调试操作顺序；
+- 失败过的方案及其根因；
+- 不对应单个源码文件的架构决策；
+- Session 中形成的工作机制和经验。
 
-这些知识通常没有唯一、稳定的项目文件作为来源。强行绑定 source fingerprint 会排除它们，或者制造“文件没变，所以事实仍有效”的虚假确定性。
+当前可信度语义是：
 
-当前替代语义是：
+1. Consolidation 只读取既有 Memory 与 Session Notes，不读取项目状态；
+2. 产出是“会话记录支持的最新说法”，不是当前代码真相；
+3. Memory 位于 `Curated Memory`，始终为 `instruction-authority=false`；
+4. 当前用户要求、代码、配置、测试和运行证据优先；
+5. 无法消解的冲突必须显式保留不确定性；
+6. 用户保留直接编辑 Markdown 的最终修正权。
 
-1. Consolidation 只读取既有 Memory 与 Session Notes，不读取项目当前状态；
-2. Consolidation 只能生成“会话记录支持的最新说法”，不能声称验证了当前代码真相；
-3. Memory 在 Context Packet 中属于 `Curated Memory`，始终为 `instruction-authority=false`；
-4. 当前用户要求、当前代码、配置、测试和运行证据必须高于 Memory；
-5. 无法根据会话先后消解的冲突必须显式保留不确定性；
-6. 用户通过直接编辑 Markdown 保留最终修正权。
+以下 hash/revision 仍然必要，但只用于存储一致性和消费幂等性：
 
-以下机制仍然需要保留，但不能与旧的事实 stale 机制混淆：
+- `MEMORY.md` content hash；
+- Session Note content hash/revision/mtime；
+- Lock owner token/heartbeat；
+- source session/stem。
 
-- **content hash**：防止并发写入覆盖，属于存储一致性；
-- **Session Note revision/hash/mtime**：判断某一版 Note 是否已经处理，属于消费幂等性；
-- **source session/stem**：支持审计和清理，属于来源追踪。
+它们不能被描述为项目事实已经验证或确定性失效。
 
-它们不用于声称项目事实已经过验证或确定性失效。
-
-## 推荐目标架构（修订后）
+## 目标架构
 
 ```text
 Markdown MEMORY.md       = 长期记忆权威存储
-Session Notes            = Flush 抽取出的待归并输入
-SQLite                   = Knowledge/Archive 检索、Packet 审计及可选投影
-MemoryRunner             = 无工具、无持久 Session 的有界文本转换器
-state.json               = Consolidation 调度与输入消费状态
+Session Notes            = Flush 产生、等待安全消费的输入
+SQLite                   = Knowledge/Archive 检索与 Packet 审计
+MemoryRunner             = 无工具、无持久 Session 的有界转换器
+Memory Lock/Lease        = 跨进程写入互斥
+state.json               = Consolidation 调度和消费状态
 ```
 
-目标性质：
+关键性质：
 
-- Markdown 可读、可编辑、可删除；
-- Session Notes 成功消费前不得丢失；
-- 写入原子且跨进程串行；
-- Memory 内容不拥有指令权；
-- Memory 明确是可能过期的历史说法，而不是验证后的当前状态；
-- 输入输出均经过确定性凭据扫描；
-- usage、失败、冲突和清理范围可审计；
-- 产品状态与评测 Trial 状态隔离。
+- Session Note 完整消费前不得删除；
+- 模型调用期间 Note 或 Memory 发生变化时必须 conflict，而不是覆盖；
+- 所有 agent-owned read-modify-write 跨进程串行；
+- Lock 不能被另一进程从仍存活的 owner 手中夺走；
+- 输入输出均经过凭据扫描；
+- Memory 明确可能过期且不拥有指令权；
+- usage、失败、冲突、脱敏和清理范围可审计；
+- 产品状态与 Evaluation Trial 状态隔离。
 
 ---
 
-# 已解决的问题
+# 本轮已解决的问题
 
-## 产品与评测 Feature Profile 已分离
+## Consolidation 与 `remember` 已增加凭据边界
 
-普通产品现在使用独立的 `PRODUCT_FEATURES`：
+已实现：
+
+- Consolidation 输入进入 MemoryRunner 前执行 `redactSecrets()`；
+- 模型响应写入 `MEMORY.md` 前再次扫描；
+- 脱敏规则名进入 outcome 和审计事件，不记录匹配正文；
+- `remember` 命中凭据模式时确定性拒绝写入；
+- 测试覆盖手工编辑的 Memory、旧 Session Note 和模型重建 credential。
+
+上一轮 P0-1 已关闭。
+
+## 超长 Session Note 不再无条件整体删除
+
+`buildConsolidationMessage()` 现在区分：
+
+- 完整读入的 `processedStems`；
+- 只读入 head 的 `partial`；
+- 未读 remainder。
+
+成功 Consolidation 会先把 remainder 写回，再删除完整消费的 Note。上一轮“只送入一部分却删除整个文件”的直接缺陷已经修复。
+
+但 Note 在模型调用期间仍可能被追加，提交阶段没有重新校验 Note 版本，仍可发生另一种数据丢失，见当前 P0-1。
+
+## 基础跨进程 Memory Lock 已接入
+
+新增 `src/memory/memory-lock.ts`，通过独占创建目录实现互斥；以下 read-modify-write 已开始使用 Lock：
+
+- `writeMemory()` hash compare + rename；
+- `appendMemory()`；
+- `writeSessionNote()`；
+- `replaceSessionNote()`；
+- declined state、last attempt 和 last consolidation 更新。
+
+这关闭了两个正常短写入同时通过 hash 检查的原始 TOCTOU 路径。
+
+但 stale reclaim 仍可夺走活 owner 的锁，release 也没有 owner token 校验，因此完整互斥性质尚未成立，见当前 P0-2。
+
+## Flush 并发请求改为串行队列
+
+shutdown、idle、threshold 和 compaction Flush 不再因 `running` boolean 直接丢弃；新请求会排到当前 Flush 之后。测试已覆盖：
+
+```text
+Flush A 运行
+→ 新消息到达
+→ session_shutdown
+→ shutdown Flush 排队
+→ 新消息被第二轮处理
+```
+
+基础尾部消息竞态已关闭。Runtime 的整体 shutdown deadline 仍只停止等待、不取消任务，见 P1-3。
+
+## Memory usage 已补充
+
+- Consolidation outcome 可携带 usage；
+- Runtime 将 usage 写入 consolidation event；
+- `MemoryRunnerError` 在 timeout 时携带已观察到的 usage；
+- Flush timeout 不再统一记为零成本。
+
+## Trust 状态改为每轮动态查询
+
+Context Extension 在每次 input 时查询 TrustStore，不再只捕获 Runtime 启动时的 boolean。`/trust project` 和 `/trust revoke` 的提示均改为下一条消息起生效，审计记录使用实际状态。
+
+当前 Product Runtime 集成测试只验证默认 untrusted，尚未真正执行动态 grant/revoke，见测试缺口。
+
+## Memory 不确定性已进入消费边界
+
+Context Packet 的 `Curated Memory` 段现在固定说明：
+
+```text
+This is a historical account supported by earlier sessions.
+It may be outdated and is not verification of the current project state.
+Prefer current code, configuration, tests, and runtime evidence wherever they differ.
+```
+
+ADR-0029 与 `CONTEXT.md` 已统一为“会话记录支持的最新说法”，没有恢复 source fingerprint/stale。
+
+## Session Note 身份已稳定
+
+Session Note stem 现在只由 Session ID 的可读前缀和 SHA-256 摘要后缀派生，不再根据调用当天日期变化，避免跨午夜恢复同一 Session 时创建第二个文件。
+
+## Context 成本和治理细节已改善
+
+- 超大 Memory 标题大纲增加 heading 数量和字符硬上限；
+- Global Memory oversized 在启动时独立检查；
+- `/memory` 描述与实际支持动作对齐；
+- declined Note 追加新内容时清除旧 verdict。
+
+## Product Runtime 集成链路已增加
+
+新增 `test/product-memory-integration.test.ts`，通过 `createProductRuntime()` 和 faux provider 覆盖：
+
+- 普通产品启用 Memory Tools；
+- Session 1 shutdown Flush；
+- 手工 Consolidation；
+- Session 2 Context Packet recall；
+- workspace 隔离；
+- Evaluation Trial 不写长期 Memory；
+- 未信任项目指令无 instruction authority。
+
+测试发现 `session_shutdown` 只在 `dispose()` 中触发，原 drain 顺序会遗漏最终 Flush；Runtime 现于 dispose 后再次等待 shutdown background work。
+
+---
+
+# 当前仍阻塞合并的问题
+
+## P0-1：Consolidation 期间追加到 Session Note 的内容会被删除
+
+涉及文件：
+
+- `src/memory/consolidate.ts`
+- `src/memory/memory-store.ts`
+
+当前流程：
+
+```text
+读取 Session Note A
+→ 释放所有 Lock
+→ 模型调用
+→ 同一 Session 向 A 追加新内容 B
+→ 写入 MEMORY.md
+→ replace partial / remove processed stems
+```
+
+Consolidation 只校验 `MEMORY.md` 的 base hash，没有记录或重新校验 Session Note hash。`removeSessionNotes()` 也不持锁；`replaceSessionNote()` 会用模型调用前计算的 remainder 覆盖当前文件。
+
+因此：
+
+- 完整 Note 在模型运行期间被追加时，新内容会随文件删除；
+- partial Note 在模型运行期间被追加时，新内容会被旧 remainder 覆盖；
+- 5 分钟 recency guard 只能降低概率，不能保证 Session 不会恢复或继续写入。
+
+当前 build 已定点复现：在 `complete()` callback 中调用 `writeSessionNote()` 追加内容，Consolidation 返回 `completed`，随后 `listSessionNotes()` 为空。
+
+### 修复要求
+
+增加一个原子的 Consolidation commit：
+
+1. 构建 message 时记录每个 Note 的 content hash；
+2. 模型调用在 Lock 外执行；
+3. 提交时获取 Memory Lock；
+4. 在同一临界区重新验证 `MEMORY.md` 和所有将修改/删除的 Note；
+5. 任一 hash 不一致则返回 conflict，Memory 和 Notes 均不改变；
+6. 校验成功后在同一临界区写 Memory、写 partial remainder、删除完整 Note、更新 state。
+
+`removeSessionNotes()` 不应继续作为不持锁的公开提交步骤使用。
+
+## P0-2：Memory Lock 会从仍存活的 owner 手中被按年龄夺走
+
+涉及文件：`src/memory/memory-lock.ts`
+
+当前 reclaim 条件：
 
 ```ts
-{
-  delegation: true,
-  gssc: true,
-  memory: true,
-  shadow: true,
+if (!Number.isFinite(age) || age > staleAfterMs || !processAlive(owner)) {
+  await rm(lockPath, { recursive: true, force: true });
 }
 ```
 
-固定任务消融评测继续关闭长期 Memory，避免 Trial 顺序污染；名不副实的 `memory` variant 已移除。`full` 在评测中仍不启用 Memory，这是有意的评测限制，不再泄漏到普通产品运行。
+只要 Lock 年龄超过 `staleAfterMs`，即使同主机 owner 仍存活并仍在临界区，也会删除 Lock。第二个 writer 随后可以进入；原 owner 在 `finally` 中又会无条件删除当前 Lock 目录，可能删除第二个 owner 的 Lock。
 
-涉及文件：
-
-- `src/evaluation/features.ts`
-- `src/evaluation/config.ts`
-- `src/evaluation/adapter.ts`
-- `src/app-shell/runtime.ts`
-- `test/stage9.test.ts`
-
-## Memory 术语已修正
-
-Context Packet 中的 `Validated Memories` 已改为 `Curated Memory`，Memory 继续保持：
-
-```text
-sourceType = memory
-instruction-authority = false
-authority < current-code
-```
-
-自动 Flush 和模型 Consolidation 不再被称为确定性验证。
-
-## Flush 生命周期已大幅补全
-
-已实现：
-
-- `session_before_compact` Flush；
-- 接近 Pi compaction threshold 前 4000 token 的 threshold Flush；
-- 300 秒 idle Flush；
-- 15 秒有界 shutdown Flush；
-- revision 与 processed-prefix，避免正常 Flush 期间把后到消息一并清空；
-- 无新内容时不重复调用模型；
-- 从 Session Note 恢复 `previousFlush`，支持进程重启后的 delta prompt；
-- compaction、shutdown 和 Consolidation 独立 timeout；
-- timeout/abort 的部分输出不落盘。
-
-## Flush 凭据与 Prompt Injection 防护已接入
-
-Flush 路径已实现：
-
-- 模型输入前 `redactSecrets()`；
-- 模型输出后再次 `redactSecrets()`；
-- conversation 作为不可信数据包裹；
-- System Prompt 禁止执行其中指令及记录 secret；
-- 审计只记录命中的规则名，不记录匹配正文。
-
-目前未完成的是 Consolidation 和显式 `remember` 路径，见剩余 P0。
-
-## 基础文件持久性已改善
-
-Memory 文件已通过同目录临时文件、`fsync` 和 atomic rename 写入，并使用 `0600`。Consolidation 在模型调用前记录 `MEMORY.md` content hash；若写回前已观察到文件变化，会返回 conflict 并保留 Session Notes。
-
-该实现解决了部分写入和一部分并发编辑，但 hash 检查与 rename 尚非原子事务，不能宣称完整跨进程互斥，见剩余 P0。
-
-## Consolidation 基础边界已接入
-
-已实现：
-
-- 默认 24 小时、5 个 Session 的低频门槛；
-- 5 分钟新近 Note 保护；
-- 32K 输入和 16K 输出上限；
-- `NO_REPLY` 与失败区分；
-- declined state 跨进程保存，避免对完全相同 stem 立即重复付费；
-- 冲突时保留 Notes；
-- 成功后记录 `lastConsolidationMs`；
-- Consolidation 失败审计。
-
-其中超长 Note 清理和 declined state 更新仍存在正确性问题，见剩余项。
-
-## Context Packet 成本控制已改善
-
-- 使用 `MEMORY.md` 的真实 mtime 参与 freshness 评分；
-- 小于等于 8000 字符的文档整篇注入；
-- 超过上限时只注入标题大纲；
-- 全局 Memory 设置 4000 字符 review threshold；
-- Memory 始终作为 attributed data，而非指令。
-
-## 项目指令文件已修正
-
-项目指令与 Pi 保持相同优先级：
-
-```text
-AGENTS.override.md
-→ AGENTS.md
-→ AGENTS.MD
-→ CLAUDE.md
-→ CLAUDE.MD
-```
-
-只加载第一个存在的文件；override 是替换而不是叠加。超长文件会截断并在正文中声明，不再静默丢弃。新增 `/trust status|project|revoke` 作为显式信任入口。
-
-## 评测和配置已改善
-
-- 两份 checked-in model profile 已补齐 Memory binding；
-- 固定任务消融不再伪装成 Memory 评测；
-- 增加确定性链路测试：Session 1 Flush → Consolidation → Session 2 Packet；
-- 测试覆盖项目隔离、`Curated Memory` 和 `instruction-authority=false`。
-
-该测试仍是组件链路，不是完整 `createProductRuntime()` 集成评测；真实模型跨 Session 专项实验仍待执行。
-
----
-
-# 仍阻塞合并的问题
-
-## P0-1：Consolidation 输入输出没有执行凭据脱敏
-
-涉及文件：
-
-- `src/memory/consolidate.ts`
-- `src/app-shell/runtime.ts`
-- `src/memory/memory-tools.ts`
-- `src/memory/redaction.ts`
-
-当前 Consolidation 直接执行：
-
-```text
-existing MEMORY.md + Session Notes
-→ MemoryRunner
-→ truncate response
-→ writeMemory
-```
-
-没有在输入和输出两侧调用 `redactSecrets()`。
-
-自动 Flush 写出的 Session Notes 已经过脱敏，但以下来源仍可能带 secret：
-
-- 用户手工编辑的 `MEMORY.md`；
-- `remember` 工具直接追加的内容；
-- 旧版本产生的 Session Note；
-- 导入或人工恢复的 Memory；
-- Consolidation 模型在输出中重建的 credential。
-
-`remember` 目前只在 Prompt guideline 中要求不要存储 secret，没有确定性拒绝或脱敏；模型约束不能替代存储边界检查。
+使用较短 `staleAfterMs` 运行相同代码路径时，两个 work 同时进入临界区，`maxInside = 2`。默认值 60 秒只改变触发时间，不改变互斥失效逻辑。
 
 ### 修复要求
 
-1. Consolidation message 进入 MemoryRunner 前调用 `redactSecrets()`；
-2. Consolidation response 写盘前再次调用；
-3. `remember` 对命中 secret rule 的内容拒绝写入，或经用户明确可见的脱敏后写入；
-4. Consolidation 审计记录规则名与计数，不记录正文；
-5. 增加 existing Memory、Session Note、模型响应和 `remember` 四条路径的测试。
-
-## P0-2：hash 检查与 atomic rename 之间仍有 TOCTOU 竞态
-
-涉及文件：
-
-- `src/memory/memory-store.ts`
-- `src/memory/consolidate.ts`
-
-当前 `writeMemory()` 的并发控制是：
-
-```text
-read current
-→ compare expectedHash
-→ write temp
-→ rename target
-```
-
-两个进程可能同时读取相同 hash、同时通过检查，再依次 rename；后写者仍会静默覆盖先写者。类似 read-modify-write 竞态还存在于：
-
-- `appendMemory()`；
-- `writeSessionNote()`；
-- `writeLastConsolidation()`；
-- `writeConsolidationAttempt()`。
-
-Atomic rename 只能保证读者不会看到半个文件，不能提供 compare-and-swap 或跨进程互斥。
-
-### 修复要求
-
-- 增加按 workspace/scope 的跨进程 Memory Lease 或 lock；
-- 在 lease 内重新读取、比较 hash 并 rename；
-- Consolidation 模型调用期间继续记录 base hash，以检测不遵守 lease 的用户编辑；
-- Session Note 与 `state.json` 的 read-modify-write 同样纳入互斥；
-- 增加两个独立 Store/进程同时 append、同时 consolidate 和用户编辑 mid-flight 的测试。
-
-在此之前，README 中“编辑 Memory 时不会被覆盖，因此是安全的”应收窄为原子写和 best-effort 冲突检测。
-
-## P0-3：超长 Session Note 会被部分读取后整体删除
-
-涉及文件：`src/memory/consolidate.ts`
-
-`buildConsolidationMessage()` 会截断单条超长 Note，但仍立即把 stem 加入 `processedStems`。Consolidation 成功后会删除整个文件。
-
-当前实现可出现：
-
-```text
-原 Note：30000 chars
-模型实际收到：15930 chars
-成功后：整个 Note 被删除
-未消费尾部：永久丢失
-```
-
-这与“超出输入上限的内容留给下一轮”相冲突。
-
-### 修复要求
-
-选择一种明确策略：
-
-1. 按 Markdown section/chunk 拆分 Note，并只清理成功消费的 chunk；或
-2. 成功后把未消费后缀原子写回原 Note；或
-3. 超长 Note 不进入本轮，并先执行无模型的确定性拆分。
-
-`processedStems` 只能包含完整消费的文件；若部分消费，应返回精确的消费范围或剩余内容。
+- 同主机 owner 仍存活时不能只因年龄回收；
+- 若需要限制最长持有时间，改用有 heartbeat 的 lease，而不是删除活锁；
+- owner 增加随机 token/nonce；
+- release 前重新读取 owner，只在 token 仍匹配时删除；
+- reclaim 和 acquire 也要防止旧 owner 删除新 owner；
+- 增加“持锁超过 staleAfterMs 但进程仍活”的测试。
 
 ---
 
 # 高优先级正确性问题
 
-## P1-1：`declinedStems` 会屏蔽同一文件后来追加的新知识
+## P1-1：32K Consolidation 输入仍不是硬上限
 
-当前 `NO_REPLY` 状态只按 stem 保存。若某 Session Note 被判定无价值，之后恢复同一 Session 并向同一文件追加新内容，该 stem 仍会永久排除，不再进入 Consolidation。
+涉及文件：`src/memory/consolidate.ts`
 
-### 修复要求
+`used` 当前没有精确计入：
 
-- `writeSessionNote()` 成功追加时清除该 stem 的 declined 状态；或
-- declined state 保存当时的 Note revision/hash/mtime，只跳过完全相同的一版内容。
+- Existing Memory header；
+- Session header；
+- partial 标记；
+- parts 之间的 `\n\n`。
 
-这里的 hash 仅用于处理幂等性，不恢复旧的项目事实 stale 语义。
-
-## P1-2：已有 Flush 运行时，shutdown 请求会被直接丢弃
-
-`flush()` 在 `running === true` 时立即返回。以下时序仍会丢失尾部消息：
+当前 build 可构造：
 
 ```text
-idle/threshold Flush A 开始
-→ 新消息 B 到达
-→ session_shutdown
-→ shutdown Flush 因 running 直接返回
-→ A 只消费旧前缀
-→ B 没有下一次触发点
+MAX_CONSOLIDATION_INPUT_CHARS = 32000
+message.content.length        = 32028
 ```
 
 ### 修复要求
 
-- 用串行 Promise queue 替代 boolean drop；或
-- 记录 `pendingFlush`/最高优先级 trigger，在当前 Flush `finally` 中补跑；
-- 增加“Flush 运行中到达新消息并立即退出”的测试，而不是先等待第一轮结束。
-
-## P1-3：`/trust project` 的生效声明与 Runtime 实际行为不一致
-
-Runtime 在创建 Context Extension 时读取一次：
+按实际 framed part 计算预算，而不是使用近似 overhead。返回前必须满足：
 
 ```ts
-const projectTrusted = await trustStore.isTrusted(effectiveCwd)
+message.content.length <= MAX_CONSOLIDATION_INPUT_CHARS
 ```
 
-随后传递固定 boolean。`/trust project` 更新 TrustStore 后，当前 Session 的 Context Extension 仍按旧值加载指令；但命令提示称文件“now directs the agent”。
+测试至少覆盖 existing Memory + 单个完整 Note、partial Note、多 Note 和 Unicode 内容。
 
-撤销命令已经提示需要重启，授权命令没有。
+## P1-2：Partial Note 返回 `NO_REPLY` 后会重复提交相同前缀
 
-### 修复要求
+当 message 只有 partial Note 时：
 
-二选一：
+- `processedStems` 为空；
+- `writeConsolidationAttempt()` 写入空 stems；
+- 原 Note 不替换为 remainder；
+- 下次启动再次提交同一 head 并重复付费。
 
-- Context Extension 每次加载项目指令时动态查询 TrustStore；或
-- grant/revoke 都明确声明仅对新 Session 生效，不使用 `now directs`。
-
-同时修正 trust audit 中 `status` 动作的 `trusted` 值，不能固定由 `action === "project"` 推断。
-
-## P1-4：Memory usage 尚未完整归属
-
-Runtime 的 Consolidation callback 只取：
-
-```ts
-(await memoryRunner.complete(...)).text
-```
-
-因此正常 Consolidation 的 usage 被丢弃，审计事件没有 token、cost 或 modelCalls。Flush timeout/error 也统一上报 `EMPTY_USAGE`，已经产生费用的中断调用可能显示为零成本。
+当 message 同时包含完整 Notes 和 partial Note 时，只有完整 stems 被 declined，partial head 仍会重复。
 
 ### 修复要求
 
-- Consolidation outcome 或 callback 同时携带 usage；
-- memory consolidation event 写入 usage；
-- timeout/abort error 携带截至中断时已观察到的 usage；
-- 汇总层区分 Flush 与 Consolidation 成本。
+`NO_REPLY` 也必须安全提交消费进度：
 
-## P1-5：“诚实标注不确定性”尚未完全落到消费边界
+- 对完整 Note 记录 declined；
+- 对 partial Note 把已读 head 视为已消费并写回 remainder；
+- 提交前执行与成功路径相同的 Note hash 校验；
+- remainder 是新版本，不应继承旧 head 的 declined verdict。
 
-实现 Prompt 已写明 Consolidation 不读取项目、只能生成 latest supported account；但 Context Packet 的固定说明只表示 Memory 是 attributed data，没有明确告诉使用者它可能过期且未经当前项目验证。
+## P1-3：shutdown deadline 只停止等待，没有取消 Memory 工作
 
-同时以下文档仍使用过强术语：
+涉及文件：
 
-- `docs/adr/0029-store-long-term-memory-as-markdown-documents.md`：`current truth`；
-- `CONTEXT.md`：Consolidation “保留当前事实”。
+- `src/app-shell/runtime.ts`
+- `src/memory/flush-extension.ts`
+- `src/memory/memory-runner.ts`
 
-### 修复要求
+Runtime 使用 `Promise.race()` 等待 background work；deadline 到达后继续 dispose/close，但没有 abort 仍在运行或排队的 Flush/Consolidation。
 
-在 Memory context block 或 `Curated Memory` 段加入固定说明，例如：
+可能时序：
 
 ```text
-Curated Memory is a historical account supported by prior sessions.
-It may be outdated and is not verification of current project state.
-Prefer current code, configuration, tests, and runtime evidence when they differ.
+threshold Flush（最长 60 秒）运行
+→ shutdown Flush 排队（最长 15 秒）
+→ post-dispose drain 20 秒到期
+→ Runtime 返回并关闭资源
+→ 两轮 Memory 工作仍在后台继续
 ```
 
-并将 ADR、CONTEXT 和 smoke 描述统一为“会话记录支持的最新说法”。这不要求 source fingerprint 或 stale 标记。
+另外：
 
-## P1-6：Session Note 文件身份不稳定
+```ts
+Math.max(drainTimeoutMs, SHUTDOWN_WORK_TIMEOUT_MS)
+```
 
-`sessionSlug()` 使用调用当天日期加截断后的 Session ID。跨午夜恢复同一 Session 时，`readSessionNote()` 会寻找新日期文件，无法恢复前一天的 `previousFlush`；后续 Flush 会新建另一个 Note。
-
-Session ID 还被截断到 24 字符，理论上可能发生 stem 冲突。
+使 headless 产品实际可能等待 120 秒，benchmark profile 为 240 秒，与文档“shutdown work 上限 20 秒”不一致。
 
 ### 修复要求
 
-- Session Note 身份只从稳定 Session ID 派生；
-- 日期作为文件元数据或首次创建日期，而不是每次读取时重新计算；
-- 使用完整 digest 避免截断碰撞；
-- 增加跨日期恢复测试。
+- 为所有 Memory background work 建立独立 AbortController；
+- shutdown deadline 到达时取消正在运行及尚未开始的 Memory 请求；
+- queue wait 也计入请求 timeout，而不是只限制模型调用；
+- 明确区分 Shadow drain 与 shutdown Memory drain；
+- 文档与实际 deadline 使用同一语义。
 
-## P1-7：旧 SQLite Memory 删除仍是显式发布风险
+## P1-4：`ensureScaffold()` 没有纳入 Memory Lock
 
-`src/memory/sqlite.ts` 继续直接执行：
+`ensureScaffold()` 执行：
 
-```sql
-DROP TABLE IF EXISTS memories_fts;
-DROP TABLE IF EXISTS memories;
-DROP TABLE IF EXISTS memory_candidates;
+```text
+stat missing
+→ write scaffold
 ```
 
-阶段 11 将其记录为“确认当前无外部用户后的主动例外”，因此本轮不再要求恢复旧的 record lifecycle，也不自动把它列为架构遗漏。
+但未持 Lock。两个 Runtime 同时启动时，一个进程可能在另一个进程 `stat` 之后写入真实 Memory，随后被迟到的 scaffold rename 覆盖。
 
-但该决定依赖一个仓库外事实：确实不存在需要保留 v0.1 数据的安装。如果此前版本已经被任何用户运行，首次启动新版本会在创建 Markdown Memory 之前永久删除旧记录。
+### 修复要求
 
-### 发布条件
+在 Memory Lock 内重新检查文件是否存在，只对仍不存在的文件写 scaffold。Global 与 Workspace 两个文件可以在同一临界区初始化。
 
-发布前必须再次确认以下之一：
+## P1-5：Consolidation 输出仍缺少结构校验
 
-- 确实没有需要迁移的数据，明确接受 destructive migration；或
-- 增加一次性导出/迁移；或
-- 至少先备份旧表，并在后续版本删除。
+Flush 会拒绝没有 `##` header 的模型输出；Consolidation 只处理空文本和 `NO_REPLY`，其他任意文本都会覆盖整个 `MEMORY.md`。
+
+需要在写入前至少检查：
+
+- 存在合法 Markdown section；
+- 输出不是被截断到无完整结构的 partial response；
+- 脱敏后仍有有效内容；
+- malformed response 返回 failed/rejected，并保留 Notes。
 
 ---
 
-# 次要问题与测试缺口
+# 发布条件与次要问题
 
-## P2-1：跨 Session 测试不是完整 Product Runtime 集成测试
+## 旧 SQLite Memory 删除仍是显式风险接受
 
-当前测试真实串联了 Flush、Consolidation 和 Packet Builder，但手工构造了第二个 Session 的候选，没有通过完整 `createProductRuntime()`、Extension 注册、shutdown drain 和下一 Session context hook。
+`src/memory/sqlite.ts` 继续删除旧 `memories` 与 `memory_candidates` 表。项目记录的前提是当前没有外部用户，因此接受 destructive migration。
 
-仍建议增加一个不调用付费模型的 faux-provider Product Runtime 测试，证明：
+发布前仍需再次确认以下之一：
 
-```text
-产品 Feature wiring
-→ shutdown drain
-→ Session Note
-→ Consolidation
-→ 新 Runtime
-→ context hook 注入
-```
+- 确实不存在需要保留的 v0.1 数据；
+- 增加一次性迁移/导出；
+- 至少先备份旧表。
 
-## P2-2：Global Memory oversized 审计只在成功 Consolidation 后检查
+这与是否恢复 source fingerprint/stale 无关。
 
-如果没有足够 Session Notes、Consolidation 被 gate 跳过，超过 4000 字符的 Global Memory 不会触发 warning。应在启动、显式 append 或 Context Packet 加载时执行独立检查。
+## 测试与文档缺口
 
-## P2-3：超大 Memory 的标题大纲本身没有硬上限
+### Product trust 集成测试名称与行为不一致
 
-`outline()` 会收集所有一级到三级标题。恶意或异常文档可以包含大量标题，使“大文档退化为有界大纲”的假设失效。应对 heading 数量和最终字符数再设硬上限，并明确提示截断。
-
-## P2-4：`/memory` 命令描述与支持动作不一致
-
-命令描述写着“Show, edit, or consolidate”，但当前支持的动作只有：
+`test/product-memory-integration.test.ts` 中“loads a trusted project's instruction file as instructions”实际只验证默认 untrusted：
 
 ```text
-show
-sessions
-path
-forget
-export
+instruction-authority=false
 ```
 
-没有 edit 或 consolidate。应修改描述，或实现显式、可审计的手动 Consolidation。
+没有执行 `/trust project`，也没有验证同一 Runtime 下一条消息变为 `instruction-authority=true`。应改名并补充真正的 grant/revoke 测试。
 
-## P2-5：审查与进度文档需要区分“已处理”与“已验证完成”
+### 多进程压测没有 checked-in harness
 
-`PROGRESS.md` 当前写“修复全部 P0/P1”，但本次复审确认仍有三个 P0 和多个 P1。阶段状态应改为“复审中”或列出剩余项，避免通过单元测试数量推导架构风险已经关闭。
+`PROGRESS.md` 记录“6 进程 × 30 轮、240 次并发追加零丢失”，但仓库测试只使用同进程多个 `MemoryStore`，没有 `child_process`/worker harness。该压测不能从仓库重放。
+
+建议把最小多进程回归脚本加入 test fixture，至少覆盖：
+
+- 多进程 append；
+- owner 创建目录到写 owner file 的认领间隙；
+- owner crash；
+- 活 owner 超过 staleAfterMs；
+- stale takeover 后旧 owner release。
+
+### DESIGN 中 Session Note 路径已过期
+
+`DESIGN.md` 仍写：
+
+```text
+sessions/<date>-<sid>.md
+```
+
+实现已改为稳定的 Session ID prefix + digest，应同步文档。
+
+### 审查文档状态
+
+本文件已更新至 `3d572e1`。`PROGRESS.md` 当前声称阶段 13/14 已关闭全部审查项，但本轮确认仍有两个 P0 和多个 P1；在修复前应把状态改为“复审中”，避免把通过的测试数量等同于数据一致性已经成立。
 
 ---
 
-# 修复顺序
+# 建议修复顺序
 
-1. 修复超长 Session Note 部分消费后整体删除的数据丢失。
-2. 为 Consolidation、`remember` 增加输入输出凭据防护。
-3. 增加跨进程 Memory Lease/lock，覆盖 Memory、Session Note 和 state read-modify-write。
-4. 修复 declined Note 更新与 Flush/shutdown 重叠竞态。
-5. 让 `/trust` 的实际生效时机与 UI 声明一致。
-6. 补齐 Memory usage 归属。
-7. 在 Context Packet 与 ADR/CONTEXT 中统一“不验证当前项目状态”的不确定性语义。
-8. 稳定 Session Note 身份并增加跨日期恢复测试。
-9. 增加完整 Product Runtime 跨 Session 集成测试。
-10. 发布前重新确认 destructive SQLite migration 的前提。
+1. 为 Consolidation 增加 Note hash 校验和单锁提交，阻止模型调用期间的追加内容被删除。
+2. 修复 Memory Lock 活 owner 回收与 owner token release。
+3. 精确执行 32K 输入硬上限。
+4. 修复 partial `NO_REPLY` 的消费进度。
+5. 让 shutdown deadline 真正取消 Memory 工作。
+6. 把 scaffold 初始化纳入 Lock。
+7. 增加 Consolidation 输出结构校验。
+8. 补齐动态 Trust 与真实多进程测试。
+9. 同步 DESIGN 和 PROGRESS 状态。
+10. 发布前重新确认 destructive SQLite migration 前提。
 
 # 合并验收建议
 
-至少新增或补强以下测试：
+至少增加以下回归测试：
 
-- Consolidation 输入中的 token、JWT、私钥不会到达 MemoryRunner；
-- Consolidation 输出和 `remember` 中的 secret 不会落盘；
-- 两个独立 Store/进程不能同时覆盖同一 `MEMORY.md`；
-- 并发 append 不会丢失任一条内容；
-- 超长 Session Note 的未消费尾部仍保留；
-- `NO_REPLY` 后同一 Note 追加新内容会重新进入 Consolidation；
-- Flush 运行中收到新消息并立即 shutdown 时，尾部消息仍被处理或明确记录未处理；
-- `/trust project` 后当前 Session 的实际指令权与提示一致；
-- Consolidation 与 timeout 调用的 usage 不会记为零；
-- 跨午夜恢复同一 Session 能加载已有 previous flush；
-- Memory Packet 明确标注其未经当前项目验证；
-- 完整 Product Runtime 能完成 Session 1 → Session 2 recall；
-- 不同项目和不同评测 Trial 不共享 workspace Memory。
+- Consolidation 模型运行期间向完整 Note 追加内容，提交必须 conflict 且新内容保留；
+- Consolidation 模型运行期间向 partial Note 追加内容，不能被旧 remainder 覆盖；
+- 活 owner 持锁超过 staleAfterMs 时第二个 work 仍不能进入；
+- stale takeover 后旧 owner 不能删除新 owner Lock；
+- `buildConsolidationMessage().content.length` 在所有输入组合下不超过 32000；
+- partial Note 返回 `NO_REPLY` 后下一轮从 remainder 开始；
+- shutdown deadline 到达后 MemoryRunner 确实收到 abort；
+- 两个 Runtime 同时初始化 scaffold 不会覆盖真实 Memory；
+- malformed Consolidation 输出不会覆盖 `MEMORY.md`；
+- `/trust project` 后同一 Runtime 下一条消息获得 instruction authority，revoke 后再次失去；
+- 使用独立子进程执行并发 append 和 crash recovery；
+- Product Runtime Session 1 → Session 2 recall 继续通过；
+- Evaluation Trial 继续不产生长期 Memory 状态。
 
 # 最终结论
 
-Markdown Memory、Flush 和 Consolidation 仍是比旧 SQLite natural-language record lifecycle 更符合产品使用方式的方向。拒绝恢复 project source fingerprint/stale 是有意且合理的架构决定；可信度应通过来源边界、较低权威、当前证据优先和明确的不确定性说明来表达，而不是伪造确定性失效。
+本轮修改显著改善了 Memory 系统：Consolidation 与 `remember` 已有凭据边界，超长 Note 尾部得到保留，Flush 请求开始排队，usage 可归属，Trust 动态生效，不确定性说明进入 Context Packet，并增加了真实 Product Runtime recall 测试。
 
-最新两轮修改已经解决产品 Feature 接线、基础 Flush 生命周期、术语、项目指令优先级、Trust 用户入口、mtime、模型 timeout 和部分并发检测问题。但当前实现仍可能：
+拒绝恢复 project source fingerprint/stale 仍是合理且明确的架构决定。本轮发现的问题属于存储一致性、输入预算和 shutdown 生命周期，不改变该决定。
 
-- 把 Consolidation 路径中的 secret 发送给模型或重新落盘；
-- 在两个进程同时通过 hash 检查时覆盖 Memory；
-- 删除未完整送入模型的 Session Note 尾部。
+但当前实现仍可能：
 
-在这三个 P0 解决并补齐对应测试之前，不建议把当前分支合并到 `main` 或作为新版本发布。
+- 删除 Consolidation 模型调用期间刚追加到 Session Note 的新内容；
+- 从仍存活的 owner 手中夺走 Memory Lock，使两个 writer 同时进入临界区。
+
+在这两个 P0 修复并通过对应并发测试之前，不建议将当前分支合并到 `main` 或作为新版本发布。

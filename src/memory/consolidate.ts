@@ -1,5 +1,5 @@
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
-import { MemoryConflictError, type MemoryStore, type SessionNote } from "./memory-store.js";
+import type { MemoryStore, SessionNote } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
 import type { UsageSummary } from "../agent-runtime/results.js";
 
@@ -96,6 +96,8 @@ export interface ConsolidationMessage {
   content: string;
   /** Notes read in full; only these may be deleted after a successful pass. */
   processedStems: string[];
+  /** Hash of every note this message read, checked again before the result is committed. */
+  noteHashes: Record<string, string>;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -142,42 +144,52 @@ export function buildConsolidationMessage(
 ): ConsolidationMessage | undefined {
   const parts: string[] = [];
   const processedStems: string[] = [];
+  const noteHashes: Record<string, string> = {};
+  const separator = "\n\n";
   let used = 0;
+
+  /** Characters this part will add once joined, including its own separator. */
+  const cost = (part: string): number => part.length + (parts.length > 0 ? separator.length : 0);
 
   // The existing document is never allowed to consume the whole budget, or no note could be merged.
   const existing = truncate(existingMemory?.trim() ?? "", Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 2));
   if (existing) {
-    parts.push(`--- Existing memory document ---\n${existing}`);
-    used += existing.length;
+    const part = `--- Existing memory document ---\n${existing}`;
+    parts.push(part);
+    used += part.length;
   }
 
   let partial: ConsolidationMessage["partial"];
   for (const note of notes) {
     const body = note.content.trim();
     if (!body) continue;
-    const overhead = note.stem.length + 24;
-    const remaining = MAX_CONSOLIDATION_INPUT_CHARS - used - overhead;
-    if (remaining <= 0) break;
 
-    if (body.length <= remaining) {
-      parts.push(`--- Session ${note.stem} ---\n${body}`);
+    // Budget against the exact framed part rather than an estimate, so the assembled message is
+    // bounded by construction instead of approximately.
+    const whole = `--- Session ${note.stem} ---\n${body}`;
+    if (used + cost(whole) <= MAX_CONSOLIDATION_INPUT_CHARS) {
+      parts.push(whole);
       processedStems.push(note.stem);
-      used += body.length + overhead;
+      noteHashes[note.stem] = note.hash;
+      used += cost(whole);
       continue;
     }
 
     // The note does not fit. Split it on a paragraph boundary so the model reads whole thoughts,
     // and keep the unread tail for the next pass instead of dropping it.
-    const split = splitAt(body, remaining);
+    const frame = `--- Session ${note.stem} (partial) ---\n`;
+    const room = MAX_CONSOLIDATION_INPUT_CHARS - used - frame.length - (parts.length > 0 ? separator.length : 0);
+    const split = splitAt(body, room);
     if (!split) break;
-    parts.push(`--- Session ${note.stem} (partial) ---\n${split.head}`);
+    parts.push(`${frame}${split.head}`);
     partial = { stem: note.stem, remainder: split.tail };
-    used += split.head.length + overhead;
+    noteHashes[note.stem] = note.hash;
     break;
   }
 
   if (processedStems.length === 0 && !partial) return undefined;
-  return { content: parts.join("\n\n"), processedStems, ...(partial ? { partial } : {}) };
+  const content = parts.join(separator);
+  return { content, processedStems, noteHashes, ...(partial ? { partial } : {}) };
 }
 
 /** Usage is reported for every outcome that reached the model, including failures. */
@@ -242,8 +254,19 @@ export async function consolidateMemory(options: {
   }
 
   const now = options.now ?? Date.now();
+
   if (!response || /^no[_\s-]?reply\.?$/i.test(response)) {
-    await options.store.writeConsolidationAttempt(now, message.processedStems);
+    // Even a declined pass must record progress: the partial head was read and paid for, so the
+    // remainder becomes the note and only fully-read notes are marked declined. Otherwise the same
+    // prefix is resubmitted on every startup.
+    const declined = await options.store.commitConsolidation({
+      now,
+      expectedNoteHashes: message.noteHashes,
+      ...(message.partial ? { remainders: { [message.partial.stem]: message.partial.remainder } } : {}),
+      declineStems: message.processedStems,
+      recordConsolidation: false,
+    });
+    if (declined === "conflict") return { status: "conflict", reason: "session notes changed during the model call", ...(usage ? { usage } : {}) };
     return { status: "nothing-to-consolidate", declinedStems: message.processedStems, ...(usage ? { usage } : {}) };
   }
 
@@ -253,18 +276,25 @@ export async function consolidateMemory(options: {
   const redacted = [...new Set([...redactedInput.matched, ...redactedOutput.matched])];
   void existingRaw;
 
-  try {
-    await options.store.writeMemory("workspace", content, baseHash);
-  } catch (error) {
-    // Someone edited the document while the model was running; their content wins and the notes
-    // stay on disk for the next pass.
-    if (error instanceof MemoryConflictError) return { status: "conflict", reason: error.message, ...(usage ? { usage } : {}) };
-    return { status: "failed", reason: error instanceof Error ? error.message : String(error), ...(usage ? { usage } : {}) };
+  // A response that is not a structured document would replace curated memory with prose or a
+  // truncated fragment. Reject it and keep the notes for another attempt.
+  if (!/^##\s+/m.test(content)) {
+    return { status: "failed", reason: "consolidation response had no markdown sections", ...(usage ? { usage } : {}) };
   }
-  // Write the unread tail back before deleting anything, so a crash cannot lose it.
-  if (message.partial) await options.store.replaceSessionNote(message.partial.stem, message.partial.remainder);
-  await options.store.removeSessionNotes(message.processedStems);
-  await options.store.writeLastConsolidation(now);
+
+  const committed = await options.store.commitConsolidation({
+    now,
+    memory: { content, expectedHash: baseHash },
+    expectedNoteHashes: message.noteHashes,
+    ...(message.partial ? { remainders: { [message.partial.stem]: message.partial.remainder } } : {}),
+    removeStems: message.processedStems,
+    recordConsolidation: true,
+  });
+  if (committed === "conflict") {
+    // Curated memory or a session note changed while the model was running. The other writer wins
+    // and everything stays on disk for the next pass.
+    return { status: "conflict", reason: "memory or session notes changed during the model call", ...(usage ? { usage } : {}) };
+  }
 
   // Global memory is only ever appended to, by explicit user request, so nothing trims it. Surface
   // growth rather than silently rewriting preferences the user chose to record.

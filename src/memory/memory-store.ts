@@ -62,6 +62,22 @@ function sessionStemFor(sessionId: string): string {
   return `${readable}-${digest}`;
 }
 
+/** One atomic consolidation outcome: what to write, what to keep, and what to drop. */
+export interface ConsolidationCommit {
+  now: number;
+  /** New curated document, guarded by the hash observed before the model call. */
+  memory?: { content: string; expectedHash: string };
+  /** Notes that must be unchanged since they were read, by stem. */
+  expectedNoteHashes: Record<string, string>;
+  /** Unread tails to write back, by stem. */
+  remainders?: Record<string, string>;
+  /** Fully consumed notes to delete. */
+  removeStems?: string[];
+  /** Notes the model judged not worth keeping. */
+  declineStems?: string[];
+  recordConsolidation: boolean;
+}
+
 export interface MemoryState {
   lastConsolidationMs?: number;
   lastAttemptMs?: number;
@@ -91,6 +107,8 @@ export interface SessionNote {
   stem: string;
   content: string;
   mtimeMs: number;
+  /** Hash of the content as read, so a later commit can tell whether the note changed since. */
+  hash: string;
 }
 
 /**
@@ -117,14 +135,18 @@ export class MemoryStore {
 
   async ensureScaffold(): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    for (const [scope, body] of [["global", GLOBAL_SCAFFOLD], ["workspace", WORKSPACE_SCAFFOLD]] as const) {
-      const file = this.memoryFile(scope);
-      try {
-        await stat(file);
-      } catch {
-        await writeFileAtomic(file, body);
+    // Two runtimes can start together, so the existence check and the write must be one critical
+    // section: otherwise a late scaffold can land on top of memory another process just wrote.
+    await this.withLock(async () => {
+      for (const [scope, body] of [["global", GLOBAL_SCAFFOLD], ["workspace", WORKSPACE_SCAFFOLD]] as const) {
+        const file = this.memoryFile(scope);
+        try {
+          await stat(file);
+        } catch {
+          await writeFileAtomic(file, body);
+        }
       }
-    }
+    });
   }
 
   async readMemory(scope: MemoryScope): Promise<string> {
@@ -232,12 +254,59 @@ export class MemoryStore {
     }
   }
 
-  /** Overwrite a note with the portion consolidation has not yet consumed. */
-  async replaceSessionNote(stem: string, content: string): Promise<void> {
-    await mkdir(this.sessionsDir, { recursive: true });
-    await this.withLock(async () => {
-      await writeFileAtomic(path.join(this.sessionsDir, `${stem}.md`), `${content.trim()}\n`);
-      await this.#clearDeclinedLocked([stem]);
+  /** Raw note content and hash, without the listing pass. */
+  async readNoteState(stem: string): Promise<{ content: string; hash: string } | undefined> {
+    try {
+      const content = await readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8");
+      return { content, hash: contentHash(content) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Apply a consolidation result as one atomic step.
+   *
+   * The model call happens outside the lock, and a live session can append to its note in that
+   * window. Committing therefore re-verifies every file the commit would overwrite or delete, and
+   * abandons the whole commit on any mismatch: a note whose tail arrived late must not be deleted
+   * along with the part the model actually read.
+   */
+  async commitConsolidation(commit: ConsolidationCommit): Promise<"committed" | "conflict"> {
+    return this.withLock(async () => {
+      if (commit.memory && contentHash(await this.readMemory("workspace")) !== commit.memory.expectedHash) {
+        return "conflict";
+      }
+      for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
+        const current = await this.readNoteState(stem);
+        if (!current || current.hash !== expected) return "conflict";
+      }
+
+      if (commit.memory) {
+        const file = this.memoryFile("workspace");
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
+      }
+      // Write the unread tail back before removing anything, so a crash cannot lose it.
+      for (const [stem, remainder] of Object.entries(commit.remainders ?? {})) {
+        await writeFileAtomic(path.join(this.sessionsDir, `${stem}.md`), `${remainder.trim()}\n`);
+      }
+      for (const stem of commit.removeStems ?? []) {
+        await rm(path.join(this.sessionsDir, `${stem}.md`), { force: true });
+      }
+
+      const state = await this.readState();
+      const declined = { ...(state.declinedStems ?? {}) };
+      // A rewritten remainder is new content, so any earlier verdict no longer describes it.
+      for (const stem of Object.keys(commit.remainders ?? {})) delete declined[stem];
+      for (const stem of commit.declineStems ?? []) declined[stem] = commit.now;
+      for (const stem of commit.removeStems ?? []) delete declined[stem];
+      const next: MemoryState = { ...state, declinedStems: declined };
+      if (commit.recordConsolidation) next.lastConsolidationMs = commit.now;
+      else next.lastAttemptMs = commit.now;
+      await mkdir(this.workspaceDir, { recursive: true });
+      await writeFileAtomic(this.statePath, `${JSON.stringify(next, null, 2)}\n`);
+      return "committed";
     });
   }
 
@@ -278,7 +347,7 @@ export class MemoryStore {
       try {
         const [info, content] = await Promise.all([stat(file), readFile(file, "utf8")]);
         if (!info.isFile()) continue;
-        notes.push({ stem: entry.slice(0, -3), content, mtimeMs: info.mtimeMs });
+        notes.push({ stem: entry.slice(0, -3), content, mtimeMs: info.mtimeMs, hash: contentHash(content) });
       } catch {
         continue;
       }

@@ -98,6 +98,8 @@ export async function createProductRuntime(
   const shadowProfile = options.evaluation ? BENCHMARK_SHADOW_PROFILE : PRODUCT_SHADOW_PROFILE;
   const activeSandboxes = new Set<DockerIsolatedBackend>();
   const backgroundRuns = new Set<Promise<unknown>>();
+  /** Aborted once the runtime stops waiting, so memory work cannot outlive the session. */
+  const memoryShutdown = new AbortController();
   const trackBackground = <T>(promise: Promise<T>): Promise<T> => {
     backgroundRuns.add(promise);
     void promise.then(() => backgroundRuns.delete(promise), () => backgroundRuns.delete(promise));
@@ -196,7 +198,7 @@ export async function createProductRuntime(
       ...(runtimeFeatures.memory ? [{ name: "context-agent-memory-flush", hidden: true,
         factory: createFlushExtension({
           store: memoryStore, runner: memoryRunner, sessionId: sessionManager.getSessionId(),
-          track: trackBackground,
+          track: trackBackground, signal: memoryShutdown.signal,
           onFlush: (event) => { void eventLog.append({ category: "memory", type: "memory_flush",
             projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
             data: { status: event.status, chars: event.chars, trigger: event.trigger, usage: event.usage,
@@ -316,7 +318,7 @@ export async function createProductRuntime(
       trackBackground(consolidateMemory({
         store: memoryStore,
         complete: (systemPrompt, userMessage) =>
-          memoryRunner.complete(systemPrompt, userMessage, undefined, CONSOLIDATION_TIMEOUT_MS),
+          memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
         onOversizedGlobal: (chars) => { void auditConsolidation({ status: "global_memory_oversized", chars }); },
       }).then((outcome) => auditConsolidation({
         status: outcome.status,
@@ -397,15 +399,19 @@ export async function createProductRuntime(
       // exists to catch a session ending early would be abandoned the moment it starts.
       await dispose();
       if (backgroundRuns.size > 0) {
-        const shutdownDeadline = Date.now() + Math.max(drainTimeoutMs, SHUTDOWN_WORK_TIMEOUT_MS);
+        // A fixed budget regardless of the Shadow drain: this bounds shutdown, and the docs state
+        // this number. Waiting is not enough on its own, so anything still running is aborted after.
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
             Promise.allSettled([...backgroundRuns]),
-            new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, shutdownDeadline - Date.now())); }),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS); }),
           ]);
         } finally { if (timer) clearTimeout(timer); }
       }
+      // Cancel rather than merely stop waiting: an un-aborted flush would keep running against
+      // resources this function is about to close.
+      memoryShutdown.abort();
     }
     finally {
       await Promise.all([...activeSandboxes].map((sandbox) => sandbox.stop(true)));

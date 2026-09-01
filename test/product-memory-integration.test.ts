@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, utimes } from "node:fs/promises";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
@@ -8,6 +8,7 @@ import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime } from "../src/app-shell/runtime.js";
 import { consolidateMemory } from "../src/memory/consolidate.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
+import { TrustStore } from "../src/app-shell/trust.js";
 
 /**
  * End-to-end memory checks against the assembled product runtime.
@@ -189,9 +190,8 @@ describe("product runtime memory integration", () => {
     expect(await store.readCurated("workspace")).toBe("");
   }, 60_000);
 
-  it("loads a trusted project's instruction file as instructions", async () => {
+  it("promotes the instruction file to instructions only once the project is trusted", async () => {
     const context = await harness();
-    await rm(path.join(context.workspace, "AGENTS.md"), { force: true });
     const { writeFile } = await import("node:fs/promises");
     await writeFile(path.join(context.workspace, "AGENTS.md"), "# Rules\nAlways run npm run verify.\n");
 
@@ -202,18 +202,26 @@ describe("product runtime memory integration", () => {
       persistent: false,
       modelRuntime,
       model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+      memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
     });
     try {
       await runtime.session.prompt("what should I run?");
-      const request = sent.join("\n");
-      expect(request).toContain("npm run verify");
-      // Untrusted by default: the file is present as data, without instruction authority.
-      expect(request).toContain('instruction-authority=\\"false\\"');
+      // Untrusted by default: present as data, without instruction authority.
+      expect(sent.at(-1)).toContain("npm run verify");
+      expect(sent.at(-1)).toContain('instruction-authority=\\"false\\"');
+
+      // Granting trust must apply to this session's next message, as /trust project reports.
+      const trust = new TrustStore(context.paths.trustFile);
+      await trust.setTrusted(context.workspace, true);
+      await runtime.session.prompt("and now?");
+      expect(sent.at(-1)).toContain('instruction-authority=\\"true\\"');
+
+      // Revoking must take effect the same way.
+      await trust.setTrusted(context.workspace, false);
+      await runtime.session.prompt("and now?");
+      expect(sent.at(-1)).toContain('instruction-authority=\\"false\\"');
     } finally {
       await runtime.dispose();
     }
-
-    // The trust file is the only thing that promotes it.
-    await readFile(context.paths.trustFile, "utf8").catch(() => "");
   });
 });

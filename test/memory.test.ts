@@ -1,4 +1,4 @@
-import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,8 @@ import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
-import { DEFAULT_CONSOLIDATION_CONFIG, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
+import { DEFAULT_CONSOLIDATION_CONFIG, MAX_CONSOLIDATION_INPUT_CHARS, buildConsolidationMessage, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
+import { withMemoryLock } from "../src/memory/memory-lock.js";
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
 import { MemoryConflictError } from "../src/memory/memory-store.js";
 import { redactSecrets } from "../src/memory/redaction.js";
@@ -735,5 +736,179 @@ describe("Cross-process safety", () => {
 
     await remember.execute("call", { content: "deploys need a token from the vault", scope: "workspace" }, undefined, undefined, {} as never);
     expect(await store.readCurated("workspace")).toContain("from the vault");
+  });
+});
+
+describe("Consolidation commit safety", () => {
+  async function agedNote(store: MemoryStore, session: string, content: string): Promise<string> {
+    const stem = await store.writeSessionNote(session, content);
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    return stem;
+  }
+
+  const oneNote = { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 };
+
+  it("keeps content appended to a note while the model was running", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await agedNote(store, "s1", "## Notes\n- original fact");
+
+    const outcome = await consolidateMemory({
+      store,
+      config: oneNote,
+      complete: async () => {
+        // The session continues while consolidation is waiting on the model.
+        await store.writeSessionNote("s1", "## Notes\n- appended mid-flight");
+        return "## Merged\n- merged";
+      },
+    });
+
+    expect(outcome.status).toBe("conflict");
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0].content).toContain("appended mid-flight");
+    expect(notes[0].content).toContain("original fact");
+  });
+
+  it("does not overwrite a partial note's new content with a stale remainder", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await agedNote(store, "s1", `## Early\n${"a".repeat(40_000)}\n\n## Late\n- trailing fact`);
+
+    const outcome = await consolidateMemory({
+      store,
+      config: oneNote,
+      complete: async () => {
+        await store.writeSessionNote("s1", "## Notes\n- appended mid-flight");
+        return "## Merged\n- merged";
+      },
+    });
+
+    expect(outcome.status).toBe("conflict");
+    const notes = await store.listSessionNotes();
+    expect(notes[0].content).toContain("appended mid-flight");
+    expect(notes[0].content).toContain("trailing fact");
+  });
+
+  it("records progress when a partial note is declined", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await agedNote(store, "s1", `## Early\n${"a".repeat(40_000)}\n\n## Late\n- trailing fact`);
+
+    const outcome = await consolidateMemory({ store, config: oneNote, complete: async () => "NO_REPLY" });
+    expect(outcome.status).toBe("nothing-to-consolidate");
+
+    // The head was read and paid for, so the note must now hold only what is left.
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0].content).toContain("trailing fact");
+    expect(notes[0].content.length).toBeLessThan(40_000);
+  });
+
+  it("refuses a consolidation response that is not a structured document", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.writeMemory("workspace", "## Existing\n- keep me");
+    await agedNote(store, "s1", "## Notes\n- something");
+
+    const outcome = await consolidateMemory({
+      store, config: oneNote,
+      complete: async () => "I'm sorry, I cannot help with that request.",
+    });
+
+    expect(outcome).toMatchObject({ status: "failed" });
+    expect(await store.readCurated("workspace")).toContain("keep me");
+    expect(await store.listSessionNotes()).toHaveLength(1);
+  });
+
+  it("keeps the assembled message within the input budget", () => {
+    const cases: Array<[string, number]> = [
+      ["y".repeat(20_000), 40_000],
+      ["", 100_000],
+      ["y".repeat(31_000), 5_000],
+      ["émoji 🧠 ".repeat(2_000), 50_000],
+    ];
+    for (const [existing, body] of cases) {
+      const message = buildConsolidationMessage(
+        [{ stem: "s".repeat(24), content: "x".repeat(body), mtimeMs: 0, hash: "h" }],
+        existing,
+      );
+      expect(message?.content.length ?? 0).toBeLessThanOrEqual(MAX_CONSOLIDATION_INPUT_CHARS);
+    }
+
+    // Many notes, none individually oversized.
+    const many = Array.from({ length: 40 }, (_, index) => ({
+      stem: `note-${index}`, content: "z".repeat(2_000), mtimeMs: index, hash: `h${index}`,
+    }));
+    expect(buildConsolidationMessage(many, "w".repeat(5_000))!.content.length)
+      .toBeLessThanOrEqual(MAX_CONSOLIDATION_INPUT_CHARS);
+  });
+});
+
+describe("Memory lock ownership", () => {
+  it("never takes the lock from a live holder, however long it holds", async () => {
+    const root = await temporary();
+    const lock = path.join(root, ".lock");
+    let inside = 0;
+    let maxInside = 0;
+    const enter = async (workMs: number) => withMemoryLock(lock, async () => {
+      inside += 1;
+      maxInside = Math.max(maxInside, inside);
+      await new Promise((resolve) => setTimeout(resolve, workMs));
+      inside -= 1;
+    }, { staleAfterMs: 50, timeoutMs: 5_000, heartbeatMs: 10 });
+
+    // The first holder stays in the critical section far past staleAfterMs.
+    const held = enter(400);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await Promise.all([held, enter(20)]);
+
+    expect(maxInside).toBe(1);
+  });
+
+  it("reclaims a lock whose holder stopped heartbeating", async () => {
+    const root = await temporary();
+    const lock = path.join(root, ".lock");
+    // Simulate an abandoned lock: a directory and owner record from a process that is gone.
+    await mkdir(lock, { recursive: true });
+    const stale = new Date(Date.now() - 60_000).toISOString();
+    await writeFile(path.join(lock, "owner.json"),
+      `${JSON.stringify({ token: "old", pid: 999_999, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
+
+    let ran = false;
+    await withMemoryLock(lock, async () => { ran = true; }, { staleAfterMs: 50, timeoutMs: 2_000 });
+    expect(ran).toBe(true);
+  });
+
+  it("does not let a displaced holder release the new owner's lock", async () => {
+    const root = await temporary();
+    const lock = path.join(root, ".lock");
+    await mkdir(lock, { recursive: true });
+    const stale = new Date(Date.now() - 60_000).toISOString();
+    await writeFile(path.join(lock, "owner.json"),
+      `${JSON.stringify({ token: "displaced", pid: 999_999, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
+
+    await withMemoryLock(lock, async () => {
+      // While this holder works, the previous owner's record is gone: its release must be a no-op.
+      const current = JSON.parse(await readFile(path.join(lock, "owner.json"), "utf8")) as { token: string };
+      expect(current.token).not.toBe("displaced");
+    }, { staleAfterMs: 50, timeoutMs: 2_000 });
+  });
+
+  it("initializes scaffold without clobbering memory another process just wrote", async () => {
+    const root = await temporary();
+    const first = new MemoryStore(root, "/project");
+    const second = new MemoryStore(root, "/project");
+    await Promise.all([first.ensureScaffold(), second.ensureScaffold()]);
+    await first.writeMemory("workspace", "## Real\n- written by the winner");
+
+    // A late scaffold pass must not overwrite real content.
+    await second.ensureScaffold();
+    expect(await first.readCurated("workspace")).toContain("written by the winner");
   });
 });
