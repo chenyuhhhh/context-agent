@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 12）
+> 最后更新：2026-09-01（阶段 13）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–12 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+**阶段 1–13 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -21,6 +21,7 @@
 | 10 | 记忆系统重构：markdown 存储、Flush、Consolidation、项目指令文件 | ✅ 已完成 |
 | 11 | 记忆系统审查修复：产品接线、并发与原子写、凭据脱敏、触发点补全 | ✅ 已完成 |
 | 12 | 审查 P2 修复：指令文件优先级、Trust 命令、Flush 状态恢复 | ✅ 已完成 |
+| 13 | 复审修复：数据丢失、Consolidation 脱敏、跨进程互斥 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -433,7 +434,7 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 11 项检查，2 次 flush + 
 
 **状态：已完成**
 
-依据 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 修复全部 P0 与 P1 项。
+依据首轮 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 修复该轮列出的 P0 与 P1 项。复审在此基础上又发现三个 P0，见阶段 13。
 
 已完成内容：
 
@@ -511,6 +512,51 @@ npm run verify     通过
 
 新增测试覆盖：override 文件取代而非叠加被覆盖的文件、超长指令文件截断后仍保留开头内容、重启后增量 Flush 能带上已记录内容。
 
+## 阶段 13：复审修复
+
+**状态：已完成**
+
+依据复审后的 [`docs/memory-system-review.md`](./docs/memory-system-review.md)（复审提交 `04b5755`）修复其余全部 P0、P1 与 P2 项。三个 P0 均为可能丢失或泄露数据的实际缺陷。
+
+已完成内容：
+
+- **P0-3 超长会话笔记数据丢失**：阶段 11 为修 P1-8 引入的截断逻辑会把只读取了一部分的笔记标记为已处理，Consolidation 成功后整个文件被删除，未送入模型的尾部永久丢失。改为按段落边界切分，只有完整读入的笔记进入 `processedStems`，未消费的尾部在删除任何文件之前原子写回；
+- **P0-1 Consolidation 与 `remember` 缺少脱敏**：Flush 写出的会话笔记虽已脱敏，但既有 `MEMORY.md` 可能被手工编辑、由 `remember` 追加、来自旧版本或备份恢复，模型也可能在输出中重建凭据。Consolidation 输入输出两侧均加脱敏；`remember` 改为对命中凭据模式的内容确定性拒绝，不再只依赖 prompt guideline；
+- **P0-2 跨进程互斥**：原子 rename 只保证读者不会看到半个文件，不提供 compare-and-swap，两个进程可能同时通过 hash 校验再依次 rename。新增基于独占创建目录的跨进程锁，覆盖记忆文档、会话笔记与 `state.json` 的全部 read-modify-write。**首版锁存在比不加锁更糟的缺陷**：等待者把"目录已建但 owner 文件尚未写入"误判为废弃锁并删除，等于把锁交给第二个写入者；压测显示 40 次并发追加丢失 2 次。修正为区分"认领间隙"与真实废弃（按目录自身年龄判定）后，6 进程 × 30 轮共 240 次并发追加零丢失；
+- **P1-2 shutdown Flush 被丢弃**：`running` 布尔量会让退出时的 Flush 直接返回，丢掉会话尾部消息。改为串行队列，后到的请求排队而非丢弃；
+- **P1-3 Trust 生效时机**：Runtime 原先只在创建 Extension 时读取一次信任状态，`/trust project` 的提示与实际行为不符。改为每轮动态查询，并修正审计事件中固定由 action 推断的 `trusted` 值；
+- **P1-1 declined 状态过度屏蔽**：同一会话后续追加新内容时清除该 stem 的 declined 标记，避免永久排除；
+- **P1-4 usage 归属**：Consolidation 的 usage 随 outcome 上报；超时调用通过 `MemoryRunnerError` 携带已发生的 usage，不再记为零成本；
+- **P1-5 不确定性声明**：Context Packet 的 `Curated Memory` 段落内嵌固定说明，明确其为历史说法、可能过期、与当前代码冲突时以当前证据为准；
+- **P1-6 会话笔记身份**：`sessionSlug` 原本包含当天日期，跨午夜恢复会话会找不到自己的笔记并新建一份。改为只由 Session ID 派生并附完整摘要后缀；
+- **P2-2/P2-3/P2-4**：全局记忆超限检查改为启动时独立执行（原先仅在 Consolidation 成功后才检查）；大文档标题大纲增加数量与字符硬上限；`/memory` 命令描述与实际支持的动作对齐。
+
+P1-7（旧 SQLite 删除）维持既有决定：当前无外部用户，接受 destructive migration；发布前需再次确认该前提。
+
+另有两个测试此前"因错误的原因通过"，本轮一并修正：Flush 竞态测试自身与被测代码存在竞态；并发测试规模过小，无法暴露锁缺陷。
+
+主要文件：
+
+- [`src/memory/memory-lock.ts`](./src/memory/memory-lock.ts)
+- [`src/memory/memory-store.ts`](./src/memory/memory-store.ts)
+- [`src/memory/consolidate.ts`](./src/memory/consolidate.ts)
+- [`src/memory/flush-extension.ts`](./src/memory/flush-extension.ts)
+- [`src/memory/memory-runner.ts`](./src/memory/memory-runner.ts)
+- [`src/context-engine/context-packet.ts`](./src/context-engine/context-packet.ts)
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              11 个测试文件、91 个测试通过（阶段 12 为 83）
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 16 项检查）
+并发压测              6 进程 × 30 轮 × 8 写入者，零丢失
+```
+
+未完成：P2-1 要求的完整 `createProductRuntime()` 跨会话集成测试仍未建立，当前跨会话测试串联了真实的 Flush、Consolidation 与 Packet Builder，但第二个会话的候选是手工构造的。
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
@@ -519,6 +565,7 @@ npm run verify     通过
 - 新旧 Shadow 语义的 trial 不混合汇总。
 - 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
 - 记忆的跨会话专项评测（独立数据目录、first session / mutation / next session 三阶段）尚未以真实模型运行，目前只有确定性链路测试。
+- 需补一个使用 fake provider 的完整 Product Runtime 跨会话集成测试，覆盖产品 feature wiring、shutdown drain 与下一会话 context hook 注入。
 
 ## 维护规则
 
