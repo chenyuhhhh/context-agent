@@ -27,6 +27,14 @@ export interface MemoryCompletion {
   usage: UsageSummary;
 }
 
+/** A call that was cut short still consumed tokens, so its usage travels with the error. */
+export class MemoryRunnerError extends Error {
+  constructor(message: string, readonly usage: UsageSummary) {
+    super(message);
+    this.name = "MemoryRunnerError";
+  }
+}
+
 function memoryResourceLoader(systemPrompt: string): ResourceLoader {
   return {
     getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
@@ -118,7 +126,7 @@ export class MemoryRunner {
       }
       // An aborted turn can leave partial output that still parses as sectioned markdown; treating
       // it as a complete answer would persist a truncated fact.
-      if (timedOut) throw new Error(`Memory model call timed out after ${timeoutMs}ms`);
+      if (timedOut) throw new MemoryRunnerError(`Memory model call timed out after ${timeoutMs}ms`, usage);
       if (signal?.aborted) return { text: "", usage };
       return { text: text.trim(), usage };
     } finally {

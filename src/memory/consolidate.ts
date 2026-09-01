@@ -1,5 +1,7 @@
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
 import { MemoryConflictError, type MemoryStore, type SessionNote } from "./memory-store.js";
+import { redactSecrets } from "./redaction.js";
+import type { UsageSummary } from "../agent-runtime/results.js";
 
 /**
  * Memory consolidation: a low-frequency pass that folds accumulated session notes into the curated
@@ -92,8 +94,15 @@ export function evaluateGates(options: {
 
 export interface ConsolidationMessage {
   content: string;
-  /** Only these stems are removed after a successful pass; capped-out notes survive for a later run. */
+  /** Notes read in full; only these may be deleted after a successful pass. */
   processedStems: string[];
+  /**
+   * A note the model saw only part of, with the text that was not sent.
+   *
+   * The remainder is written back so a later pass can consume it: deleting a note the model only
+   * partly read would lose the tail permanently.
+   */
+  partial?: { stem: string; remainder: string };
 }
 
 /**
@@ -105,6 +114,26 @@ export interface ConsolidationMessage {
 function truncate(content: string, limit: number): string {
   const characters = [...content];
   return characters.length > limit ? characters.slice(0, limit).join("") : content;
+}
+
+/** Minimum useful slice; below this the note is left entirely for the next pass. */
+const MIN_PARTIAL_CHARS = 500;
+
+/**
+ * Split a note at the last paragraph or line break before `limit`.
+ *
+ * Cutting mid-sentence produces a fragment the model may misread as a complete statement, so the
+ * split prefers a structural boundary and gives up rather than slicing arbitrarily small pieces.
+ */
+function splitAt(content: string, limit: number): { head: string; tail: string } | undefined {
+  if (limit < MIN_PARTIAL_CHARS) return undefined;
+  const window = content.slice(0, limit);
+  const boundary = Math.max(window.lastIndexOf("\n\n"), window.lastIndexOf("\n"));
+  const cut = boundary >= MIN_PARTIAL_CHARS ? boundary : limit;
+  const head = content.slice(0, cut).trim();
+  const tail = content.slice(cut).trim();
+  if (!head || !tail) return undefined;
+  return { head, tail };
 }
 
 export function buildConsolidationMessage(
@@ -122,28 +151,42 @@ export function buildConsolidationMessage(
     used += existing.length;
   }
 
+  let partial: ConsolidationMessage["partial"];
   for (const note of notes) {
-    const remaining = MAX_CONSOLIDATION_INPUT_CHARS - used;
+    const body = note.content.trim();
+    if (!body) continue;
+    const overhead = note.stem.length + 24;
+    const remaining = MAX_CONSOLIDATION_INPUT_CHARS - used - overhead;
     if (remaining <= 0) break;
-    // A single oversized note is truncated rather than skipped, so it cannot block the queue forever.
-    const body = truncate(note.content.trim(), Math.max(0, remaining - note.stem.length - 24));
-    if (!body) break;
-    parts.push(`--- Session ${note.stem} ---\n${body}`);
-    processedStems.push(note.stem);
-    used += body.length + note.stem.length + 24;
+
+    if (body.length <= remaining) {
+      parts.push(`--- Session ${note.stem} ---\n${body}`);
+      processedStems.push(note.stem);
+      used += body.length + overhead;
+      continue;
+    }
+
+    // The note does not fit. Split it on a paragraph boundary so the model reads whole thoughts,
+    // and keep the unread tail for the next pass instead of dropping it.
+    const split = splitAt(body, remaining);
+    if (!split) break;
+    parts.push(`--- Session ${note.stem} (partial) ---\n${split.head}`);
+    partial = { stem: note.stem, remainder: split.tail };
+    used += split.head.length + overhead;
+    break;
   }
 
-  if (processedStems.length === 0) return undefined;
-  const content = truncate(parts.join("\n\n"), MAX_CONSOLIDATION_INPUT_CHARS);
-  return { content, processedStems };
+  if (processedStems.length === 0 && !partial) return undefined;
+  return { content: parts.join("\n\n"), processedStems, ...(partial ? { partial } : {}) };
 }
 
+/** Usage is reported for every outcome that reached the model, including failures. */
 export type ConsolidationOutcome =
   | { status: "skipped"; reason: string }
-  | { status: "nothing-to-consolidate"; declinedStems: string[] }
-  | { status: "conflict"; reason: string }
-  | { status: "failed"; reason: string }
-  | { status: "completed"; charsWritten: number; cleanedStems: string[] };
+  | { status: "nothing-to-consolidate"; declinedStems: string[]; usage?: UsageSummary }
+  | { status: "conflict"; reason: string; usage?: UsageSummary }
+  | { status: "failed"; reason: string; usage?: UsageSummary }
+  | { status: "completed"; charsWritten: number; cleanedStems: string[]; redacted?: string[]; usage?: UsageSummary };
 
 /**
  * Run one consolidation pass.
@@ -156,7 +199,8 @@ export async function consolidateMemory(options: {
   config?: ConsolidationConfig;
   lastRunMs?: number;
   now?: number;
-  complete: (systemPrompt: string, userMessage: string) => Promise<string>;
+  /** Returns the model's text, and its usage when the caller can supply it. */
+  complete: (systemPrompt: string, userMessage: string) => Promise<string | { text: string; usage: UsageSummary }>;
   /** Warn when a scope grows past this without ever being consolidated. */
   onOversizedGlobal?: (chars: number) => void;
 }): Promise<ConsolidationOutcome> {
@@ -177,20 +221,36 @@ export async function consolidateMemory(options: {
   const message = buildConsolidationMessage(gate.notes, existing);
   if (!message) return { status: "skipped", reason: "no readable sessions" };
 
+  // Session notes are already scrubbed when flush writes them, but curated memory can be hand
+  // edited, appended to by `remember`, restored from a backup, or written by an older version.
+  const redactedInput = redactSecrets(message.content);
+
   let response: string;
+  let usage: UsageSummary | undefined;
   try {
-    response = (await options.complete(CONSOLIDATION_SYSTEM_PROMPT, message.content)).trim();
+    const completion = await options.complete(CONSOLIDATION_SYSTEM_PROMPT, redactedInput.content);
+    if (typeof completion === "string") {
+      response = completion.trim();
+    } else {
+      response = completion.text.trim();
+      usage = completion.usage;
+    }
   } catch (error) {
-    return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
+    const failureUsage = (error as { usage?: UsageSummary }).usage;
+    return { status: "failed", reason: error instanceof Error ? error.message : String(error),
+      ...(failureUsage ? { usage: failureUsage } : {}) };
   }
 
   const now = options.now ?? Date.now();
   if (!response || /^no[_\s-]?reply\.?$/i.test(response)) {
     await options.store.writeConsolidationAttempt(now, message.processedStems);
-    return { status: "nothing-to-consolidate", declinedStems: message.processedStems };
+    return { status: "nothing-to-consolidate", declinedStems: message.processedStems, ...(usage ? { usage } : {}) };
   }
 
-  const content = truncate(response, MAX_CONSOLIDATION_OUTPUT_CHARS);
+  // Scrub again: the model can reconstruct a credential the input scrub did not recognize.
+  const redactedOutput = redactSecrets(response);
+  const content = truncate(redactedOutput.content, MAX_CONSOLIDATION_OUTPUT_CHARS);
+  const redacted = [...new Set([...redactedInput.matched, ...redactedOutput.matched])];
   void existingRaw;
 
   try {
@@ -198,9 +258,11 @@ export async function consolidateMemory(options: {
   } catch (error) {
     // Someone edited the document while the model was running; their content wins and the notes
     // stay on disk for the next pass.
-    if (error instanceof MemoryConflictError) return { status: "conflict", reason: error.message };
-    return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
+    if (error instanceof MemoryConflictError) return { status: "conflict", reason: error.message, ...(usage ? { usage } : {}) };
+    return { status: "failed", reason: error instanceof Error ? error.message : String(error), ...(usage ? { usage } : {}) };
   }
+  // Write the unread tail back before deleting anything, so a crash cannot lose it.
+  if (message.partial) await options.store.replaceSessionNote(message.partial.stem, message.partial.remainder);
   await options.store.removeSessionNotes(message.processedStems);
   await options.store.writeLastConsolidation(now);
 
@@ -209,5 +271,6 @@ export async function consolidateMemory(options: {
   const globalMemory = await options.store.readCurated("global");
   if (globalMemory.length > MAX_GLOBAL_CHARS) options.onOversizedGlobal?.(globalMemory.length);
 
-  return { status: "completed", charsWritten: content.length, cleanedStems: message.processedStems };
+  return { status: "completed", charsWritten: content.length, cleanedStems: message.processedStems,
+    ...(redacted.length > 0 ? { redacted } : {}), ...(usage ? { usage } : {}) };
 }

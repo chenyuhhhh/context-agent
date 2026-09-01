@@ -1,6 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { MemoryScope, MemoryStore } from "./memory-store.js";
+import { redactSecrets } from "./redaction.js";
 
 export interface MemoryToolContext {
   store: MemoryStore;
@@ -37,6 +38,12 @@ export function createMemoryTools(context: MemoryToolContext) {
       const content = params.content.trim();
       if (content.length > MAX_REMEMBER_CHARS) {
         throw new Error(`Memory entry exceeds ${MAX_REMEMBER_CHARS} characters`);
+      }
+      // A prompt guideline is not a storage boundary: refuse deterministically rather than trusting
+      // the model to have followed instructions about secrets.
+      const scan = redactSecrets(content);
+      if (scan.matched.length > 0) {
+        throw new Error(`Refusing to store credentials in memory (matched: ${scan.matched.join(", ")}). Describe what is needed without the secret value.`);
       }
       const scope = params.scope as MemoryScope;
       await context.store.appendMemory(scope, content);

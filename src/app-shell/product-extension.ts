@@ -128,6 +128,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               : "no instruction file found";
 
             let output: string;
+            let nowTrusted = trusted;
             if (action === "status") {
               output = [
                 `Project: ${options.projectId}`,
@@ -140,14 +141,16 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             } else if (action === "project") {
               if (!instruction) throw new Error("There is no instruction file in this project to trust.");
               await trust.setTrusted(true);
+              nowTrusted = true;
               // Say what changed, in terms of the specific file that gains authority.
-              output = `Trusted ${options.projectId}.\n${instruction.filename} now directs the agent. Run /trust revoke to undo.`;
+              output = `Trusted ${options.projectId}.\n${instruction.filename} directs the agent from your next message onward. Run /trust revoke to undo.`;
             } else if (action === "revoke") {
               await trust.setTrusted(false);
-              output = `Revoked trust for ${options.projectId}.\nInstruction files are attributed data again. Restart or start a new session for this to apply everywhere.`;
+              nowTrusted = false;
+              output = `Revoked trust for ${options.projectId}.\n${instruction ? `${instruction.filename} is ` : "Instruction files are "}attributed data again from your next message onward.`;
             } else throw new Error("Usage: /trust [status|project|revoke]");
 
-            await record({ category: "policy", type: `trust_${action}`, data: { trusted: action === "project" } });
+            await record({ category: "policy", type: `trust_${action}`, data: { trusted: nowTrusted } });
             ctx.ui.notify(output, action === "project" ? "warning" : "info");
           } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
         },
@@ -155,7 +158,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
     }
 
     pi.registerCommand("memory", {
-      description: "Show, edit, or consolidate markdown-backed memory",
+      description: "Show, locate, clear, or export markdown-backed memory",
       handler: async (raw, ctx) => {
         const [action = "show", ...rest] = raw.trim().split(/\s+/).filter(Boolean);
         try {

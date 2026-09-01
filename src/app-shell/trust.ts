@@ -34,6 +34,11 @@ export class TrustStore {
     return this.#trusted.has(projectId);
   }
 
+  /** Drop the cache so the next read reflects a change made by another process. */
+  invalidate(): void {
+    this.#loaded = false;
+  }
+
   async setTrusted(projectId: string, trusted: boolean): Promise<void> {
     await this.#load();
     if (trusted) this.#trusted.add(projectId);

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { withMemoryLock } from "./memory-lock.js";
 
 /** Raised when a memory file changed between the read a caller based its work on and the write. */
 export class MemoryConflictError extends Error {
@@ -48,9 +49,17 @@ function workspaceKey(projectId: string): string {
   return `${base}-${digest}`;
 }
 
-function sessionSlug(sessionId: string): string {
-  const date = new Date().toISOString().slice(0, 10);
-  return `${date}-${sessionId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 24)}`;
+/**
+ * Stable file identity for a session's note.
+ *
+ * The stem is derived only from the session id: a date component would change at midnight, so a
+ * session resumed across it would fail to find its own note and start a second one. A digest suffix
+ * keeps ids distinct after the readable prefix is truncated.
+ */
+function sessionStemFor(sessionId: string): string {
+  const readable = sessionId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 24);
+  const digest = createHash("sha256").update(sessionId).digest("hex").slice(0, 12);
+  return `${readable}-${digest}`;
 }
 
 export interface MemoryState {
@@ -161,11 +170,15 @@ export class MemoryStore {
   async writeMemory(scope: MemoryScope, content: string, expectedHash?: string): Promise<void> {
     const file = this.memoryFile(scope);
     await mkdir(path.dirname(file), { recursive: true });
-    if (expectedHash !== undefined) {
-      const current = await this.readMemory(scope);
-      if (contentHash(current) !== expectedHash) throw new MemoryConflictError(file);
-    }
-    await writeFileAtomic(file, `${content.trim()}\n`);
+    // The compare and the write must be one critical section, or two processes can both observe the
+    // same hash and then overwrite each other.
+    await this.withLock(async () => {
+      if (expectedHash !== undefined) {
+        const current = await this.readMemory(scope);
+        if (contentHash(current) !== expectedHash) throw new MemoryConflictError(file);
+      }
+      await writeFileAtomic(file, `${content.trim()}\n`);
+    });
   }
 
   /** Hash of a scope's document as it currently stands, for optimistic concurrency. */
@@ -174,31 +187,32 @@ export class MemoryStore {
   }
 
   async appendMemory(scope: MemoryScope, content: string): Promise<void> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    const file = this.memoryFile(scope);
+    await mkdir(path.dirname(file), { recursive: true });
+    await this.withLock(async () => {
       const raw = await this.readMemory(scope);
       const existing = isScaffold(raw) ? "" : raw.trim();
       const merged = existing ? `${existing}\n\n${content.trim()}` : content.trim();
-      try {
-        await this.writeMemory(scope, merged, contentHash(raw));
-        return;
-      } catch (error) {
-        if (!(error instanceof MemoryConflictError) || attempt === 2) throw error;
-      }
-    }
+      await writeFileAtomic(file, `${merged}\n`);
+    });
   }
 
   async writeSessionNote(sessionId: string, content: string): Promise<string> {
     await mkdir(this.sessionsDir, { recursive: true });
-    const stem = sessionSlug(sessionId);
+    const stem = this.sessionStem(sessionId);
     const file = path.join(this.sessionsDir, `${stem}.md`);
-    let existing = "";
-    try {
-      existing = await readFile(file, "utf8");
-    } catch {
-      existing = "";
-    }
-    const merged = existing.trim() ? `${existing.trim()}\n\n${content.trim()}` : content.trim();
-    await writeFileAtomic(file, `${merged}\n`);
+    await this.withLock(async () => {
+      let existing = "";
+      try {
+        existing = await readFile(file, "utf8");
+      } catch {
+        existing = "";
+      }
+      const merged = existing.trim() ? `${existing.trim()}\n\n${content.trim()}` : content.trim();
+      await writeFileAtomic(file, `${merged}\n`);
+      // New content means a previous "not worth keeping" verdict no longer covers this note.
+      await this.#clearDeclinedLocked([stem]);
+    });
     return stem;
   }
 
@@ -211,11 +225,43 @@ export class MemoryStore {
    */
   async readSessionNote(sessionId: string): Promise<string | undefined> {
     try {
-      const content = await readFile(path.join(this.sessionsDir, `${sessionSlug(sessionId)}.md`), "utf8");
+      const content = await readFile(path.join(this.sessionsDir, `${this.sessionStem(sessionId)}.md`), "utf8");
       return content.trim() || undefined;
     } catch {
       return undefined;
     }
+  }
+
+  /** Overwrite a note with the portion consolidation has not yet consumed. */
+  async replaceSessionNote(stem: string, content: string): Promise<void> {
+    await mkdir(this.sessionsDir, { recursive: true });
+    await this.withLock(async () => {
+      await writeFileAtomic(path.join(this.sessionsDir, `${stem}.md`), `${content.trim()}\n`);
+      await this.#clearDeclinedLocked([stem]);
+    });
+  }
+
+  /**
+   * Forget that a note was declined.
+   *
+   * A note the model judged not worth keeping can later gain content worth keeping; without this the
+   * stem would be excluded from consolidation forever.
+   */
+  async clearDeclined(stems: readonly string[]): Promise<void> {
+    await this.withLock(() => this.#clearDeclinedLocked(stems));
+  }
+
+  async #clearDeclinedLocked(stems: readonly string[]): Promise<void> {
+    const state = await this.readState();
+    if (!state.declinedStems) return;
+    const declined = { ...state.declinedStems };
+    let changed = false;
+    for (const stem of stems) {
+      if (declined[stem] !== undefined) { delete declined[stem]; changed = true; }
+    }
+    if (!changed) return;
+    await mkdir(this.workspaceDir, { recursive: true });
+    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, declinedStems: declined }, null, 2)}\n`);
   }
 
   async listSessionNotes(): Promise<SessionNote[]> {
@@ -240,7 +286,17 @@ export class MemoryStore {
     return notes.sort((left, right) => left.mtimeMs - right.mtimeMs);
   }
 
+  sessionStem(sessionId: string): string { return sessionStemFor(sessionId); }
+
   get statePath(): string { return path.join(this.workspaceDir, "state.json"); }
+
+  /** One lock per store root serializes every memory mutation, across scopes and processes. */
+  get lockPath(): string { return path.join(this.#root, ".lock"); }
+
+  /** Run a read-modify-write sequence with exclusive access to this store's files. */
+  async withLock<T>(work: () => Promise<T>): Promise<T> {
+    return withMemoryLock(this.lockPath, work);
+  }
 
   /** Timestamp of the last consolidation, used to keep the pass low-frequency across restarts. */
   async readLastConsolidation(): Promise<number | undefined> {
@@ -254,8 +310,10 @@ export class MemoryStore {
 
   async writeLastConsolidation(timestamp: number): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    const state = { ...(await this.readState()), lastConsolidationMs: timestamp };
-    await writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+    await this.withLock(async () => {
+      const state = { ...(await this.readState()), lastConsolidationMs: timestamp };
+      await writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+    });
   }
 
   async readState(): Promise<MemoryState> {
@@ -275,10 +333,12 @@ export class MemoryStore {
    */
   async writeConsolidationAttempt(timestamp: number, stems: readonly string[]): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    const state = await this.readState();
-    const declined = { ...(state.declinedStems ?? {}) };
-    for (const stem of stems) declined[stem] = timestamp;
-    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
+    await this.withLock(async () => {
+      const state = await this.readState();
+      const declined = { ...(state.declinedStems ?? {}) };
+      for (const stem of stems) declined[stem] = timestamp;
+      await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
+    });
   }
 
   async removeSessionNotes(stems: readonly string[]): Promise<void> {

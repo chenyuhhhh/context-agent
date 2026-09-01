@@ -22,8 +22,13 @@ export interface ProductContextExtensionOptions {
   includeMemory?: boolean;
   /** Workspace root used to load project instruction files. Defaults to `projectId`. */
   root?: string;
-  /** Trusted projects grant AGENTS.md/CLAUDE.md instruction authority. */
-  trusted?: boolean;
+  /**
+   * Whether the project's instruction file may direct the agent.
+   *
+   * Queried per turn rather than captured once, so granting or revoking trust applies to the running
+   * session instead of only the next one.
+   */
+  trusted?: boolean | (() => boolean | Promise<boolean>);
   state?: ProductContextRuntimeState;
   onPacket?: (packet: ContextPacket) => void;
 }
@@ -54,12 +59,20 @@ async function loadCuratedMemory(store: MemoryStore, projectId: string): Promise
   return candidates;
 }
 
+/** A document with pathologically many headings must not defeat the size bound it triggered. */
+const MAX_OUTLINE_HEADINGS = 60;
+const MAX_OUTLINE_CHARS = 4_000;
+
 function outline(content: string, file: string): string {
-  const headings = content.split("\n").filter((line) => /^#{1,3}\s+/.test(line));
-  return [
+  const all = content.split("\n").filter((line) => /^#{1,3}\s+/.test(line));
+  const headings = all.slice(0, MAX_OUTLINE_HEADINGS).map((line) => line.slice(0, 120));
+  const lines = [
     `This memory document is too large to include in full. Its sections are listed below; read ${file} for the details.`,
     ...headings,
-  ].join("\n");
+  ];
+  if (all.length > headings.length) lines.push(`(${all.length - headings.length} further sections not listed.)`);
+  const rendered = lines.join("\n");
+  return rendered.length > MAX_OUTLINE_CHARS ? `${rendered.slice(0, MAX_OUTLINE_CHARS)}\n(outline truncated)` : rendered;
 }
 
 /** Product-owned Pi context hook. Packets are added to the request only and never appended to Session JSONL. */
@@ -75,8 +88,9 @@ export function createProductContextExtension(options: ProductContextExtensionOp
 
     pi.on("input", async (event) => {
       query = event.text;
+      const trusted = typeof options.trusted === "function" ? await options.trusted() : options.trusted === true;
       instructions = await loadProjectInstructions({
-        root: options.root ?? options.projectId, projectId: options.projectId, trusted: options.trusted === true,
+        root: options.root ?? options.projectId, projectId: options.projectId, trusted,
       });
       memories = options.includeMemory === false || !options.memoryStore
         ? []

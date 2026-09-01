@@ -3,7 +3,7 @@ import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-a
 import type { UsageSummary } from "../agent-runtime/results.js";
 import { buildFlushSystemPrompt, DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush, type FlushConfig } from "./flush.js";
 import type { MemoryStore } from "./memory-store.js";
-import type { MemoryRunner } from "./memory-runner.js";
+import { MemoryRunnerError, type MemoryRunner } from "./memory-runner.js";
 import { redactSecrets } from "./redaction.js";
 
 export type FlushTrigger = "compaction" | "threshold" | "idle" | "shutdown";
@@ -55,7 +55,8 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
     let previousFlush: string | undefined;
     let previousFlushLoaded = false;
     let idleTimer: NodeJS.Timeout | undefined;
-    let running = false;
+    /** Serializes flushes; a request arriving mid-flush queues behind it rather than being dropped. */
+    let chain: Promise<void> = Promise.resolve();
     /** Accumulated for the idle and shutdown paths; compaction reads the discarded messages instead. */
     let turnMessages: unknown[] = [];
     /** Incremented on every new message, so a flush can tell whether it consumed the current state. */
@@ -65,13 +66,29 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
 
     const report = (event: FlushEvent): void => options.onFlush?.(event);
 
-    const flush = async (
+    /**
+     * Queue a flush behind any in-flight one.
+     *
+     * Dropping a concurrent request loses the tail of the conversation: a shutdown arriving during an
+     * idle flush would otherwise never extract the messages that came after it.
+     */
+    const flush = (
       messages: readonly unknown[] | undefined,
       trigger: FlushTrigger,
       signal?: AbortSignal,
       timeoutMs?: number,
     ): Promise<void> => {
-      if (!config.enabled || running) return;
+      chain = chain.then(() => runFlush(messages, trigger, signal, timeoutMs), () => undefined);
+      return chain;
+    };
+
+    const runFlush = async (
+      messages: readonly unknown[] | undefined,
+      trigger: FlushTrigger,
+      signal?: AbortSignal,
+      timeoutMs?: number,
+    ): Promise<void> => {
+      if (!config.enabled) return;
       // Nothing new since the last successful flush; re-running would pay for the same answer.
       if (revision === flushedRevision) return;
       const source = messages ?? turnMessages;
@@ -86,7 +103,6 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
       const redactedInput = redactSecrets(transcript);
       const userMessage = `<conversation>\n${redactedInput.content}\n</conversation>`;
 
-      running = true;
       try {
         if (!previousFlushLoaded) {
           previousFlush = await options.store.readSessionNote(options.sessionId);
@@ -119,11 +135,10 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
         report({
           status: `failed:${error instanceof Error ? error.message : String(error)}`,
           chars: 0,
-          usage: { ...EMPTY_USAGE },
+          // A timed-out call already cost tokens; reporting zero would understate memory spend.
+          usage: error instanceof MemoryRunnerError ? error.usage : { ...EMPTY_USAGE },
           trigger,
         });
-      } finally {
-        running = false;
       }
     };
 

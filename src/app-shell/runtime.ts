@@ -18,7 +18,7 @@ import { KnowledgeIndex } from "../memory/knowledge-index.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { MemoryRunner } from "../memory/memory-runner.js";
 import { createFlushExtension } from "../memory/flush-extension.js";
-import { consolidateMemory } from "../memory/consolidate.js";
+import { consolidateMemory, MAX_GLOBAL_CHARS } from "../memory/consolidate.js";
 
 /** Consolidation runs in the background but must not outlive a session waiting to exit. */
 const CONSOLIDATION_TIMEOUT_MS = 120_000;
@@ -142,11 +142,10 @@ export async function createProductRuntime(
     const memoryStore = new MemoryStore(paths.memoryDir, effectiveCwd);
     await memoryStore.ensureScaffold();
     const trustStore = new TrustStore(paths.trustFile);
-    const projectTrusted = await trustStore.isTrusted(effectiveCwd);
     const contextExtension = createProductContextExtension({
       projectId: effectiveCwd,
       root: effectiveCwd,
-      trusted: projectTrusted,
+      trusted: () => trustStore.isTrusted(effectiveCwd),
       store: retrievalStore,
       knowledgeIndex,
       memoryStore,
@@ -284,21 +283,29 @@ export async function createProductRuntime(
     // Consolidation is a background maintenance pass; evaluation runs keep memory out of the loop
     // entirely so trials stay independent and their usage stays attributable.
     if (runtimeFeatures.memory && !options.evaluation) {
+      // Checked on startup, not only after a successful consolidation: global memory is only ever
+      // appended to, so a gated-out consolidation must not hide unbounded growth.
+      trackBackground(memoryStore.readCurated("global").then((content) => content.length > MAX_GLOBAL_CHARS
+        ? eventLog.append({ category: "memory", type: "memory_consolidation", projectId: effectiveCwd,
+            sessionId: sessionManager.getSessionId(), data: { status: "global_memory_oversized", chars: content.length } })
+        : undefined).catch(() => undefined));
+
       const auditConsolidation = (data: Record<string, unknown>): Promise<unknown> => eventLog.append({
         category: "memory", type: "memory_consolidation", projectId: effectiveCwd,
         sessionId: sessionManager.getSessionId(), data,
       });
       trackBackground(consolidateMemory({
         store: memoryStore,
-        complete: async (systemPrompt, userMessage) =>
-          (await memoryRunner.complete(systemPrompt, userMessage, undefined, CONSOLIDATION_TIMEOUT_MS)).text,
+        complete: (systemPrompt, userMessage) =>
+          memoryRunner.complete(systemPrompt, userMessage, undefined, CONSOLIDATION_TIMEOUT_MS),
         onOversizedGlobal: (chars) => { void auditConsolidation({ status: "global_memory_oversized", chars }); },
       }).then((outcome) => auditConsolidation({
         status: outcome.status,
-        ...(outcome.status === "completed" ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length }
+        ...(outcome.status === "completed" ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length,
+            ...(outcome.redacted ? { redacted: outcome.redacted } : {}) }
           : outcome.status === "nothing-to-consolidate" ? { declined: outcome.declinedStems.length }
-          : outcome.status === "skipped" ? { reason: outcome.reason }
           : { reason: outcome.reason }),
+        ...("usage" in outcome && outcome.usage ? { usage: outcome.usage } : {}),
       }))
         // A failure here must still be visible; only the audit write itself may be dropped.
         .catch((error) => auditConsolidation({ status: "failed",

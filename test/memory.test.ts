@@ -13,6 +13,7 @@ import { DEFAULT_CONSOLIDATION_CONFIG, consolidateMemory, evaluateGates } from "
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
 import { MemoryConflictError } from "../src/memory/memory-store.js";
 import { redactSecrets } from "../src/memory/redaction.js";
+import { createMemoryTools } from "../src/memory/memory-tools.js";
 import { EMPTY_USAGE } from "../src/agent-runtime/results.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
@@ -353,33 +354,43 @@ describe("Flush lifecycle", () => {
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
 
+    // Resolves once the first flush has actually reached the model, so the test never races it.
+    let firstCallStarted: () => void;
+    const reachedModel = new Promise<void>((resolve) => { firstCallStarted = resolve; });
     let release: (() => void) | undefined;
     const seen: string[] = [];
     const runner = {
       complete: async (_system: string, user: string) => {
         seen.push(user);
-        if (seen.length === 1) await new Promise<void>((resolve) => { release = resolve; });
+        if (seen.length === 1) {
+          firstCallStarted();
+          await new Promise<void>((resolve) => { release = resolve; });
+        }
         return { text: `## Notes\n- flush ${seen.length}`, usage: EMPTY_USAGE };
       },
     };
 
     const handlers: Handlers = {};
-    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers));
+    const pending: Array<Promise<unknown>> = [];
+    createFlushExtension({
+      store, runner: runner as never, sessionId: "s1",
+      track: (promise) => { pending.push(promise); return promise; },
+    })(fakePi(handlers));
 
     handlers.input?.({ text: "first request" });
     const first = handlers.session_before_compact?.({
       preparation: { messagesToSummarize: [assistant("first work")], turnPrefixMessages: [] }, signal: undefined,
     }) as Promise<unknown>;
 
-    // A new turn lands while the first flush is still awaiting the model.
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // A new turn lands while the first flush is still awaiting the model, then the session exits.
+    await reachedModel;
     handlers.turn_end?.({ message: assistant("second work, must not be lost"), toolResults: [] });
-    release?.();
-    await first;
+    handlers.session_shutdown?.({});
 
-    // The later message is still pending, so the idle path flushes it rather than dropping it.
-    await handlers.session_shutdown?.({});
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The shutdown flush must queue behind the running one rather than being dropped.
+    release?.();
+    await Promise.all([first, ...pending]);
+
     expect(seen).toHaveLength(2);
     expect(seen[1]).toContain("must not be lost");
   });
@@ -545,6 +556,9 @@ describe("Cross-session recall", () => {
     expect(rendered).toContain("## Curated Memory");
     // Memory is attributed data and must never gain instruction authority.
     expect(rendered).toMatch(/id="memory:workspace"[^>]*instruction-authority="false"/);
+    // The packet must say memory is unverified, not leave the reader to infer it.
+    expect(rendered).toContain("not verification of the current project state");
+    expect(rendered).toContain("Prefer current code");
   });
 
   it("does not leak memory into a different project", async () => {
@@ -553,5 +567,173 @@ describe("Cross-session recall", () => {
     const other = new MemoryStore(root, "/project-b");
     await other.ensureScaffold();
     expect(await other.readCurated("workspace")).toBe("");
+  });
+});
+
+describe("Consolidation safety", () => {
+  async function agedNotes(store: MemoryStore, notes: Array<[string, string]>) {
+    const old = Date.now() - 3_600_000;
+    for (const [session, content] of notes) {
+      const stem = await store.writeSessionNote(session, content);
+      await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+    }
+  }
+
+  it("keeps secrets out of the consolidation model call and out of storage", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    // A hand-edited memory document and an older note, both carrying credentials.
+    await store.writeMemory("workspace", "## Deploy\n- token ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH");
+    await agedNotes(store, [["s1", "## Config\n- DATABASE_PASSWORD=hunter2"]]);
+
+    const seen: string[] = [];
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async (_system, user) => {
+        seen.push(user);
+        // The model reconstructs a credential of its own.
+        return "## Deploy\n- the key is sk-abcdefghijklmnopqrstuvwx";
+      },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(seen[0]).not.toContain("ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH");
+    expect(seen[0]).not.toContain("hunter2");
+    const stored = await store.readCurated("workspace");
+    expect(stored).not.toContain("sk-abcdefghijklmnopqrstuvwx");
+    expect(stored).toContain("[redacted]");
+  });
+
+  it("preserves the unread tail of an oversized session note", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    // Larger than MAX_CONSOLIDATION_INPUT_CHARS so the note cannot be sent whole.
+    const head = `## Early\n${"a".repeat(40_000)}`;
+    const tail = `## Late\n- the distinctive trailing fact`;
+    await agedNotes(store, [["s1", `${head}\n\n${tail}`]]);
+
+    let received = "";
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async (_system, user) => { received = user; return "## Merged\n- from the head"; },
+    });
+
+    expect(outcome.status).toBe("completed");
+    // The model never saw the tail, so it must still be on disk.
+    expect(received).not.toContain("distinctive trailing fact");
+    const remaining = await store.listSessionNotes();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].content).toContain("distinctive trailing fact");
+  });
+
+  it("reconsiders a declined note once new content is appended", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await agedNotes(store, [["s1", "## Notes\n- routine"]]);
+
+    const declined = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async () => "NO_REPLY",
+    });
+    expect(declined.status).toBe("nothing-to-consolidate");
+
+    // Same session, new knowledge appended to the same note file.
+    await store.writeSessionNote("s1", "## Notes\n- a genuinely new decision");
+    const stem = store.sessionStem("s1");
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+
+    let sawNew = false;
+    const second = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async (_system, user) => { sawNew = user.includes("genuinely new decision"); return "## Merged\n- kept"; },
+    });
+
+    expect(second.status).toBe("completed");
+    expect(sawNew).toBe(true);
+  });
+
+  it("reports usage for consolidation rather than dropping it", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await agedNotes(store, [["s1", "## Notes\n- something"]]);
+
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async () => ({ text: "## Merged\n- kept", usage: { ...EMPTY_USAGE, modelCalls: 1, cost: 0.002 } }),
+    });
+
+    expect(outcome).toMatchObject({ status: "completed", usage: { modelCalls: 1, cost: 0.002 } });
+  });
+});
+
+describe("Cross-process safety", () => {
+  it("serializes concurrent appends from independent stores", async () => {
+    const root = await temporary();
+    const first = new MemoryStore(root, "/project");
+    await first.ensureScaffold();
+    // Separate instances stand in for separate processes sharing one memory directory.
+    const writers = Array.from({ length: 6 }, () => new MemoryStore(root, "/project"));
+
+    await Promise.all(writers.map((store, index) => store.appendMemory("workspace", `## W${index}\n- entry ${index}`)));
+
+    // No append may be lost to a read-modify-write race.
+    const content = await first.readCurated("workspace");
+    for (let index = 0; index < writers.length; index += 1) {
+      expect(content).toContain(`entry ${index}`);
+    }
+  });
+
+  it("does not hand the lock to a second writer before the first has claimed it", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+
+    let inside = 0;
+    let maxInside = 0;
+    await Promise.all(Array.from({ length: 12 }, () => store.withLock(async () => {
+      inside += 1;
+      maxInside = Math.max(maxInside, inside);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inside -= 1;
+    })));
+
+    expect(maxInside).toBe(1);
+  });
+
+  it("keeps a session note's identity stable across a date change", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.writeSessionNote("session-abc", "## Technical context\n- port 4317");
+
+    // A resumed session must find its own note regardless of the current date.
+    expect(await store.readSessionNote("session-abc")).toContain("port 4317");
+    expect(store.sessionStem("session-abc")).not.toMatch(/^\d{4}-\d{2}-\d{2}/);
+    expect(await store.listSessionNotes()).toHaveLength(1);
+  });
+
+  it("refuses to store a credential through the remember tool", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const tools = createMemoryTools({ store, projectId: "/project", sessionId: "s1" });
+    const remember = tools.find((tool) => tool.name === "remember")!;
+
+    await expect(remember.execute("call", { content: "the deploy key is ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH", scope: "workspace" }, undefined, undefined, {} as never))
+      .rejects.toThrow(/Refusing to store credentials/);
+    expect(await store.readCurated("workspace")).toBe("");
+
+    await remember.execute("call", { content: "deploys need a token from the vault", scope: "workspace" }, undefined, undefined, {} as never);
+    expect(await store.readCurated("workspace")).toContain("from the vault");
   });
 });
