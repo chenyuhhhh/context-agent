@@ -138,7 +138,7 @@ export {
   type SessionEntryWriter,
   type WorkingNoteRecord,
 } from "./memory/working-notes.js";
-export { MemoryStore, MemoryConflictError, contentHash, isScaffold, type MemoryScope, type MemoryState, type SessionNote } from "./memory/memory-store.js";
+export { MemoryStore, MemoryConflictError, contentHash, type MemoryScope, type MemoryState, type SessionNote } from "./memory/memory-store.js";
 export { redactSecrets, type RedactionResult } from "./memory/redaction.js";
 export {
   DEFAULT_FLUSH_CONFIG,

@@ -283,13 +283,11 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 并发与持久性：记忆文件通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。原子 rename 只保证读者不会看到半个文件，不提供 compare-and-swap，因此所有 read-modify-write（记忆文档、会话笔记、`state.json`、scaffold 初始化）都在跨进程互斥锁内执行。
 
-互斥只建立在一个原语上：**创建锁目录**。文件系统会串行化该操作，因此多个竞争者中恰好一个成功，其余得到 EEXIST。这里刻意不用任何"先读状态再据此行动"的判断——每一处这样的序列都是竞态，本文件早期版本的多个缺陷本质上都是同一个 bug 的不同外衣。
+互斥必须建立在一个同时覆盖 acquire、crash recovery 与 release 的所有权原语上。仅用 atomic mkdir/rename 获取 Lock 不足以证明互斥：若 stale recovery 先读取 owner、随后删除 canonical lock path，较迟完成的删除可以落在另一个等待者刚获得的新 Lock 上。任何自动 recovery 都必须由 OS crash-release lock、SQLite transaction 或写入者校验的 fencing token提供；否则应失败关闭并要求显式维护恢复。
 
-配套性质由此推出：锁目录先在别处组装（owner 记录已写入其中）再整体 rename 就位，等待者因此永远看不到"目录存在但无 owner"的中间态，也就不会按目录年龄误判并夺走刚获得锁的持有者；心跳记录移出 owner 文件单独存放，因为 owner 文件必须保持"仅可独占创建"；释放时先 rename 到仅本持有者能生成的私有路径再删除，已被回收的旧持有者因此什么也删不掉。
+当前 staging-directory + rename 可以避免“目录存在但 owner 尚未写入”的中间态，也能串行普通 acquisition；本机活 PID 也不会因 heartbeat 超时被回收。但 dead owner 的多等待者 cleanup 仍包含 read-then-remove TOCTOU，因此在该路径修复前不能声称完整跨进程互斥。记忆目录不设计为跨机器共享；跨主机共享还需要更严格的 fencing 语义。
 
-**本机锁的回收只依据 PID 是否存活**：进程还在就绝不夺锁，与持有时长和上次心跳时间无关——心跳中断的原因往往与"被遗弃"无关（长时间同步计算、事件循环阻塞、系统休眠、写入失败）。跨主机的锁无法探测 PID，只能退回心跳判断，这是更弱的保证；记忆目录不设计为跨机器共享，若确有此需求应引入由写入者自己校验的 fencing token。
-
-信任文件的读-改-写同样在锁内进行并在锁内重读：两个 Runtime 分别撤销 X、授予 Y 时，各自基于过期快照写回会把刚被撤销的 X 恢复。
+信任文件的读-改-写需要在同一可靠锁内重新读取：这能避免两个普通 Runtime 各自写回旧快照，但其安全性仍依赖底层 Lock 在 crash recovery 时保持互斥。
 
 Consolidation 的模型调用在锁外执行，提交则是单个临界区：重新校验 `MEMORY.md` 与所有将被改写或删除的会话笔记的内容 hash，任一不符即整体放弃（返回 conflict），不修改任何文件。这防止模型运行期间追加到笔记的新内容随文件一起被删除。
 

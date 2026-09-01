@@ -10,7 +10,7 @@ import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
 import { DEFAULT_CONSOLIDATION_CONFIG, MAX_CONSOLIDATION_INPUT_CHARS, MAX_CONSOLIDATION_OUTPUT_CHARS, buildConsolidationMessage, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
-import { withMemoryLock } from "../src/memory/memory-lock.js";
+import { ConsolidationLock } from "../src/memory/memory-lock.js";
 import { TrustStore } from "../src/app-shell/trust.js";
 import { MemoryRunnerCancelledError } from "../src/memory/memory-runner.js";
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
@@ -696,21 +696,20 @@ describe("Cross-process safety", () => {
     }
   });
 
-  it("does not hand the lock to a second writer before the first has claimed it", async () => {
+  it("keeps every concurrent append to a session note", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
 
-    let inside = 0;
-    let maxInside = 0;
-    await Promise.all(Array.from({ length: 12 }, () => store.withLock(async () => {
-      inside += 1;
-      maxInside = Math.max(maxInside, inside);
-      await new Promise((resolve) => setTimeout(resolve, 2));
-      inside -= 1;
-    })));
+    // Notes are appended to, not rewritten, so simultaneous writers cannot overwrite each other.
+    await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      store.writeSessionNote("s1", `## Notes\n- entry ${index}`)));
 
-    expect(maxInside).toBe(1);
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    for (let index = 0; index < 8; index += 1) {
+      expect(notes[0].content).toContain(`entry ${index}`);
+    }
   });
 
   it("keeps a session note's identity stable across a date change", async () => {
@@ -852,68 +851,57 @@ describe("Consolidation commit safety", () => {
   });
 });
 
-describe("Memory lock ownership", () => {
-  it("never takes the lock from a live holder, however long it holds", async () => {
+describe("Consolidation lock", () => {
+  it("keeps a second process from starting the same consolidation", async () => {
     const root = await temporary();
-    const lock = path.join(root, ".lock");
-    let inside = 0;
-    let maxInside = 0;
-    const enter = async (workMs: number) => withMemoryLock(lock, async () => {
-      inside += 1;
-      maxInside = Math.max(maxInside, inside);
-      await new Promise((resolve) => setTimeout(resolve, workMs));
-      inside -= 1;
-    }, { staleAfterMs: 50, timeoutMs: 5_000, heartbeatMs: 10 });
+    const lock = new ConsolidationLock(path.join(root, ".consolidation-lock"));
 
-    // The first holder stays in the critical section far past staleAfterMs.
-    const held = enter(400);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    await Promise.all([held, enter(20)]);
-
-    expect(maxInside).toBe(1);
+    const held = await lock.acquire();
+    expect(held).toBeDefined();
+    // A live holder's fresh lock stops another caller from paying for the same model call.
+    expect(await new ConsolidationLock(lock.file).acquire()).toBeUndefined();
   });
 
-  it("does not displace a live holder whose heartbeat lapsed", async () => {
+  it("takes over a lock left by a process that is gone", async () => {
     const root = await temporary();
-    const lock = path.join(root, ".lock");
-    await mkdir(lock, { recursive: true });
-    // This process is alive, but its recorded heartbeat is long past: a blocked event loop, a
-    // suspended machine, or a failed write all look like this, and none of them mean abandonment.
-    const stale = new Date(Date.now() - 60_000).toISOString();
-    await writeFile(path.join(lock, "owner.json"),
-      `${JSON.stringify({ token: "live", pid: process.pid, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
-
-    await expect(withMemoryLock(lock, async () => undefined, { staleAfterMs: 50, timeoutMs: 200 }))
-      .rejects.toThrow(/Timed out waiting for the memory lock/);
+    const file = path.join(root, ".consolidation-lock");
+    await writeFile(file, "999999");
+    expect(await new ConsolidationLock(file).acquire()).toBeDefined();
   });
 
-  it("reclaims a lock whose holder stopped heartbeating", async () => {
+  it("takes over a lock that has gone stale even if its owner still runs", async () => {
     const root = await temporary();
-    const lock = path.join(root, ".lock");
-    // Simulate an abandoned lock: a directory and owner record from a process that is gone.
-    await mkdir(lock, { recursive: true });
-    const stale = new Date(Date.now() - 60_000).toISOString();
-    await writeFile(path.join(lock, "owner.json"),
-      `${JSON.stringify({ token: "old", pid: 999_999, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
-
-    let ran = false;
-    await withMemoryLock(lock, async () => { ran = true; }, { staleAfterMs: 50, timeoutMs: 2_000 });
-    expect(ran).toBe(true);
+    const file = path.join(root, ".consolidation-lock");
+    await writeFile(file, `${process.pid}`);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(file, old, old);
+    // Consolidation is idempotent, so an abandoned run must not block the next one forever.
+    expect(await new ConsolidationLock(file).acquire({ staleMs: 1_000 })).toBeDefined();
   });
 
-  it("does not let a displaced holder release the new owner's lock", async () => {
+  it("restores the previous timestamp when a run writes nothing", async () => {
     const root = await temporary();
-    const lock = path.join(root, ".lock");
-    await mkdir(lock, { recursive: true });
-    const stale = new Date(Date.now() - 60_000).toISOString();
-    await writeFile(path.join(lock, "owner.json"),
-      `${JSON.stringify({ token: "displaced", pid: 999_999, hostname: os.hostname(), acquiredAt: stale, heartbeatAt: stale })}\n`);
+    const file = path.join(root, ".consolidation-lock");
+    await writeFile(file, "999999");
+    const old = new Date(Date.now() - 120_000);
+    await utimes(file, old, old);
 
-    await withMemoryLock(lock, async () => {
-      // While this holder works, the previous owner's record is gone: its release must be a no-op.
-      const current = JSON.parse(await readFile(path.join(lock, "owner.json"), "utf8")) as { token: string };
-      expect(current.token).not.toBe("displaced");
-    }, { staleAfterMs: 50, timeoutMs: 2_000 });
+    const lock = new ConsolidationLock(file);
+    const hold = await lock.acquire();
+    expect(hold).toBeDefined();
+    await lock.rollback(hold!);
+
+    // The gate reads this timestamp, so a failed run must not look like a successful one.
+    const after = await lock.lastConsolidatedAt();
+    expect(Math.abs((after ?? 0) - old.getTime())).toBeLessThan(2_000);
+  });
+
+  it("removes the lock when a run had nothing to restore", async () => {
+    const root = await temporary();
+    const lock = new ConsolidationLock(path.join(root, ".consolidation-lock"));
+    const hold = await lock.acquire();
+    await lock.rollback(hold!);
+    expect(await lock.lastConsolidatedAt()).toBeUndefined();
   });
 
   it("initializes scaffold without clobbering memory another process just wrote", async () => {

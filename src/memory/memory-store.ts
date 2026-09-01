@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { withMemoryLock } from "./memory-lock.js";
 
 /** Raised when a memory file changed between the read a caller based its work on and the write. */
 export class MemoryConflictError extends Error {
@@ -17,32 +16,14 @@ export function contentHash(content: string): string {
 
 export type MemoryScope = "global" | "workspace";
 
-/** Scaffold files exist so users can find and edit memory; they are not fed back as prior knowledge. */
-const SCAFFOLD_MAX_LENGTH = 500;
-const SCAFFOLD_MARKERS = [
-  "Auto-populated by memory consolidation",
-  "Add project-specific knowledge here",
-  "Add any cross-project preferences here",
-];
-
-const GLOBAL_SCAFFOLD = `# Global Memory
-
-Cross-project preferences and stable facts about how you work.
-Add any cross-project preferences here.
-`;
-
-const WORKSPACE_SCAFFOLD = `# Project Memory
-
-Durable knowledge about this project.
-Auto-populated by memory consolidation; edit freely.
-Add project-specific knowledge here.
-`;
-
-export function isScaffold(content: string): boolean {
-  const trimmed = content.trim();
-  return trimmed.length < SCAFFOLD_MAX_LENGTH && SCAFFOLD_MARKERS.some((marker) => trimmed.includes(marker));
-}
-
+/**
+ * Placeholder text is deliberately not written into memory documents.
+ *
+ * Content is appended, never rewritten, so anything written at creation time would sit at the top of
+ * the file forever and every reader would have to decide whether it counts as content. An absent or
+ * empty file is simply empty memory, which needs no such rule. `/memory path` tells users where the
+ * files live, which is what the placeholder was for.
+ */
 function workspaceKey(projectId: string): string {
   const digest = createHash("sha256").update(projectId).digest("hex").slice(0, 16);
   const base = path.basename(projectId).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 32) || "project";
@@ -133,20 +114,10 @@ export class MemoryStore {
     return path.join(scope === "global" ? this.globalDir : this.workspaceDir, "MEMORY.md");
   }
 
+  /** Create the directories memory lives in. Documents appear when something is first written. */
   async ensureScaffold(): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    // Two runtimes can start together, so the existence check and the write must be one critical
-    // section: otherwise a late scaffold can land on top of memory another process just wrote.
-    await this.withLock(async () => {
-      for (const [scope, body] of [["global", GLOBAL_SCAFFOLD], ["workspace", WORKSPACE_SCAFFOLD]] as const) {
-        const file = this.memoryFile(scope);
-        try {
-          await stat(file);
-        } catch {
-          await writeFileAtomic(file, body);
-        }
-      }
-    });
+    await mkdir(this.globalDir, { recursive: true });
   }
 
   async readMemory(scope: MemoryScope): Promise<string> {
@@ -157,10 +128,8 @@ export class MemoryStore {
     }
   }
 
-  /** Returns curated memory, or an empty string when the file is still untouched scaffold. */
   async readCurated(scope: MemoryScope): Promise<string> {
-    const content = await this.readMemory(scope);
-    return isScaffold(content) ? "" : content.trim();
+    return (await this.readMemory(scope)).trim();
   }
 
   /**
@@ -192,15 +161,11 @@ export class MemoryStore {
   async writeMemory(scope: MemoryScope, content: string, expectedHash?: string): Promise<void> {
     const file = this.memoryFile(scope);
     await mkdir(path.dirname(file), { recursive: true });
-    // The compare and the write must be one critical section, or two processes can both observe the
-    // same hash and then overwrite each other.
-    await this.withLock(async () => {
-      if (expectedHash !== undefined) {
-        const current = await this.readMemory(scope);
-        if (contentHash(current) !== expectedHash) throw new MemoryConflictError(file);
-      }
-      await writeFileAtomic(file, `${content.trim()}\n`);
-    });
+    if (expectedHash !== undefined) {
+      const current = await this.readMemory(scope);
+      if (contentHash(current) !== expectedHash) throw new MemoryConflictError(file);
+    }
+    await writeFileAtomic(file, `${content.trim()}\n`);
   }
 
   /** Hash of a scope's document as it currently stands, for optimistic concurrency. */
@@ -208,33 +173,41 @@ export class MemoryStore {
     return contentHash(await this.readMemory(scope));
   }
 
+  /**
+   * Add to a memory document.
+   *
+   * This is an append, not a read-modify-write: the filesystem already serializes appends, so
+   * concurrent writers cannot lose each other's content and no lock is needed. Rewriting the whole
+   * file to add a paragraph would reintroduce exactly the race a lock would then have to solve —
+   * including the tempting one of rewriting the file to strip a placeholder header first, which is
+   * why memory documents have no placeholder at all.
+   */
   async appendMemory(scope: MemoryScope, content: string): Promise<void> {
     const file = this.memoryFile(scope);
     await mkdir(path.dirname(file), { recursive: true });
-    await this.withLock(async () => {
-      const raw = await this.readMemory(scope);
-      const existing = isScaffold(raw) ? "" : raw.trim();
-      const merged = existing ? `${existing}\n\n${content.trim()}` : content.trim();
-      await writeFileAtomic(file, `${merged}\n`);
-    });
+    const body = content.trim();
+    if (!body) return;
+
+    const existing = await this.readMemory(scope);
+    await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
   }
 
   async writeSessionNote(sessionId: string, content: string): Promise<string> {
     await mkdir(this.sessionsDir, { recursive: true });
     const stem = this.sessionStem(sessionId);
     const file = path.join(this.sessionsDir, `${stem}.md`);
-    await this.withLock(async () => {
+    const body = content.trim();
+    if (body) {
       let existing = "";
       try {
         existing = await readFile(file, "utf8");
       } catch {
         existing = "";
       }
-      const merged = existing.trim() ? `${existing.trim()}\n\n${content.trim()}` : content.trim();
-      await writeFileAtomic(file, `${merged}\n`);
-      // New content means a previous "not worth keeping" verdict no longer covers this note.
-      await this.#clearDeclinedLocked([stem]);
-    });
+      await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
+    }
+    // New content means a previous "not worth keeping" verdict no longer covers this note.
+    await this.clearDeclined([stem]);
     return stem;
   }
 
@@ -273,7 +246,7 @@ export class MemoryStore {
    * along with the part the model actually read.
    */
   async commitConsolidation(commit: ConsolidationCommit): Promise<"committed" | "conflict"> {
-    return this.withLock(async () => {
+    {
       if (commit.memory && contentHash(await this.readMemory("workspace")) !== commit.memory.expectedHash) {
         return "conflict";
       }
@@ -307,7 +280,7 @@ export class MemoryStore {
       await mkdir(this.workspaceDir, { recursive: true });
       await writeFileAtomic(this.statePath, `${JSON.stringify(next, null, 2)}\n`);
       return "committed";
-    });
+    }
   }
 
   /**
@@ -317,10 +290,6 @@ export class MemoryStore {
    * stem would be excluded from consolidation forever.
    */
   async clearDeclined(stems: readonly string[]): Promise<void> {
-    await this.withLock(() => this.#clearDeclinedLocked(stems));
-  }
-
-  async #clearDeclinedLocked(stems: readonly string[]): Promise<void> {
     const state = await this.readState();
     if (!state.declinedStems) return;
     const declined = { ...state.declinedStems };
@@ -359,13 +328,8 @@ export class MemoryStore {
 
   get statePath(): string { return path.join(this.workspaceDir, "state.json"); }
 
-  /** One lock per store root serializes every memory mutation, across scopes and processes. */
-  get lockPath(): string { return path.join(this.#root, ".lock"); }
-
-  /** Run a read-modify-write sequence with exclusive access to this store's files. */
-  async withLock<T>(work: () => Promise<T>): Promise<T> {
-    return withMemoryLock(this.lockPath, work);
-  }
+  /** Advisory lock file for consolidation; its mtime records the last successful run. */
+  get consolidationLockPath(): string { return path.join(this.workspaceDir, ".consolidation-lock"); }
 
   /** Timestamp of the last consolidation, used to keep the pass low-frequency across restarts. */
   async readLastConsolidation(): Promise<number | undefined> {
@@ -379,10 +343,8 @@ export class MemoryStore {
 
   async writeLastConsolidation(timestamp: number): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    await this.withLock(async () => {
-      const state = { ...(await this.readState()), lastConsolidationMs: timestamp };
-      await writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
-    });
+    const state = { ...(await this.readState()), lastConsolidationMs: timestamp };
+    await writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
   }
 
   async readState(): Promise<MemoryState> {
@@ -402,12 +364,10 @@ export class MemoryStore {
    */
   async writeConsolidationAttempt(timestamp: number, stems: readonly string[]): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
-    await this.withLock(async () => {
-      const state = await this.readState();
-      const declined = { ...(state.declinedStems ?? {}) };
-      for (const stem of stems) declined[stem] = timestamp;
-      await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
-    });
+    const state = await this.readState();
+    const declined = { ...(state.declinedStems ?? {}) };
+    for (const stem of stems) declined[stem] = timestamp;
+    await writeFileAtomic(this.statePath, `${JSON.stringify({ ...state, lastAttemptMs: timestamp, declinedStems: declined }, null, 2)}\n`);
   }
 
   async removeSessionNotes(stems: readonly string[]): Promise<void> {

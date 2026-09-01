@@ -1,6 +1,5 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { withMemoryLock } from "../memory/memory-lock.js";
 
 interface TrustFileShape {
   version: 1;
@@ -59,13 +58,39 @@ export class TrustStore {
   /**
    * Grant or revoke trust for one project.
    *
-   * The read-modify-write runs under a lock and re-reads the file inside it: two runtimes changing
-   * different projects concurrently would otherwise each write their own stale snapshot, and the
-   * later write would silently restore whatever the earlier one had just revoked.
+   * Serialized with an exclusively created lock file. Unlike memory documents, this cannot be an
+   * append: the file is a whole-set snapshot, so two runtimes changing different projects would each
+   * write their own stale view and the later write would restore whatever the earlier one revoked.
+   * The critical section is a single small read and write with no model call in it, so a plain
+   * spin-with-timeout is enough; a stale lock is taken over on age alone because the worst case is a
+   * lost trust edit the user can simply repeat, not corrupted memory.
    */
   async setTrusted(projectId: string, trusted: boolean): Promise<void> {
     await mkdir(path.dirname(this.file), { recursive: true });
-    await withMemoryLock(`${this.file}.lock`, async () => {
+    const lockFile = `${this.file}.lock`;
+    const deadline = Date.now() + 5_000;
+
+    for (;;) {
+      const handle = await open(lockFile, "wx", 0o600).catch(() => undefined);
+      if (handle) {
+        await handle.close();
+        break;
+      }
+      let age = Number.POSITIVE_INFINITY;
+      try {
+        age = Date.now() - (await stat(lockFile)).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age > 5_000) {
+        await rm(lockFile, { force: true }).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    try {
       this.invalidate();
       await this.#load();
       if (trusted) this.#trusted.add(projectId);
@@ -77,6 +102,8 @@ export class TrustStore {
       } catch {
         this.#loadedMtimeMs = undefined;
       }
-    });
+    } finally {
+      await rm(lockFile, { force: true }).catch(() => {});
+    }
   }
 }

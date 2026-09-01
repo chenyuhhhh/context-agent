@@ -1,4 +1,5 @@
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
+import { ConsolidationLock } from "./memory-lock.js";
 import type { MemoryStore, SessionNote } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
 import type { UsageSummary } from "../agent-runtime/results.js";
@@ -218,6 +219,7 @@ export async function consolidateMemory(options: {
   onOversizedGlobal?: (chars: number) => void;
 }): Promise<ConsolidationOutcome> {
   const config = options.config ?? DEFAULT_CONSOLIDATION_CONFIG;
+  const lock = new ConsolidationLock(options.store.consolidationLockPath);
   const state = await options.store.readState();
   const declined = state.declinedStems ?? {};
   const allNotes = await options.store.listSessionNotes();
@@ -238,6 +240,11 @@ export async function consolidateMemory(options: {
   // edited, appended to by `remember`, restored from a backup, or written by an older version.
   const redactedInput = redactSecrets(message.content);
 
+  // Take the lock only now, with the input assembled: it exists to keep two processes from paying
+  // for the same model call, so holding it across the gate checks would serve no purpose.
+  const hold = await lock.acquire();
+  if (!hold) return { status: "skipped", reason: "another process is consolidating" };
+
   let response: string;
   let usage: UsageSummary | undefined;
   try {
@@ -249,6 +256,7 @@ export async function consolidateMemory(options: {
       usage = completion.usage;
     }
   } catch (error) {
+    await lock.rollback(hold);
     const failureUsage = (error as { usage?: UsageSummary }).usage;
     const reason = error instanceof Error ? error.message : String(error);
     // A cancelled call read nothing and judged nothing. Committing consumption state here would
@@ -271,6 +279,7 @@ export async function consolidateMemory(options: {
       declineStems: message.processedStems,
       recordConsolidation: false,
     });
+    await lock.rollback(hold);
     if (declined === "conflict") return { status: "conflict", reason: "session notes changed during the model call", ...(usage ? { usage } : {}) };
     return { status: "nothing-to-consolidate", declinedStems: message.processedStems, ...(usage ? { usage } : {}) };
   }
@@ -283,6 +292,7 @@ export async function consolidateMemory(options: {
   // curated document left ending mid-thought, while the notes that produced it are deleted. Reject
   // it and keep the notes so the next pass can try again.
   if ([...content].length > MAX_CONSOLIDATION_OUTPUT_CHARS) {
+    await lock.rollback(hold);
     return { status: "failed", reason: `consolidation response exceeded ${MAX_CONSOLIDATION_OUTPUT_CHARS} characters`,
       ...(usage ? { usage } : {}) };
   }
@@ -292,6 +302,7 @@ export async function consolidateMemory(options: {
   // A response that is not a structured document would replace curated memory with prose or a
   // truncated fragment. Reject it and keep the notes for another attempt.
   if (!/^##\s+/m.test(content)) {
+    await lock.rollback(hold);
     return { status: "failed", reason: "consolidation response had no markdown sections", ...(usage ? { usage } : {}) };
   }
 
@@ -306,8 +317,10 @@ export async function consolidateMemory(options: {
   if (committed === "conflict") {
     // Curated memory or a session note changed while the model was running. The other writer wins
     // and everything stays on disk for the next pass.
+    await lock.rollback(hold);
     return { status: "conflict", reason: "memory or session notes changed during the model call", ...(usage ? { usage } : {}) };
   }
+  await lock.recordConsolidation();
 
   // Global memory is only ever appended to, by explicit user request, so nothing trims it. Surface
   // growth rather than silently rewriting preferences the user chose to record.

@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 16 第五轮复审）
+> 最后更新：2026-09-01（阶段 17 第六轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–15 已完成，阶段 16 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory dead-owner 回收竞态与并发 Trust revoke 丢失修复前不合并发布。
+**阶段 1–16 已完成，阶段 17 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory dead-owner 多等待者回收仍会破坏互斥，修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -24,7 +24,8 @@
 | 13 | 复审修复：数据丢失、Consolidation 脱敏、跨进程互斥 | ✅ 已完成 |
 | 14 | Product Runtime 跨会话集成测试 | ✅ 已完成 |
 | 15 | 第三轮复审修复：原子提交、锁互斥性、输入硬上限 | ✅ 已完成 |
-| 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ⚠️ 第五轮复审重开 |
+| 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ✅ 已完成 |
+| 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ⚠️ 第六轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -669,7 +670,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 17：第五轮复审修复
 
-**状态：已完成**
+**状态：第六轮复审重开**
+
+第六轮复审确认普通 Trust lost update、过期 `dist` 复用和超限 Consolidation 输出已处理，但 dead-owner cleanup 的延迟 `rm(lockPath)` 仍可删除另一个等待者刚发布的新 Lock。使用独立 stdout 和 `process.hrtime.bigint()` 的 8 进程 × 25 轮复测有 18 轮临界区重叠，现有 checked-in 测试未覆盖多等待者同时 reclaim。`npm run verify` 本轮还出现一次 5 秒 timeout（112/113 通过）。完整复现见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第六轮复审。
 
 依据第五轮审查修复两个 P0 与两个 P1。四项均先在当前 build 上复现。
 

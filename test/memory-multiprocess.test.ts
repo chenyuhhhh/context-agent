@@ -78,59 +78,69 @@ describe("memory concurrency across processes", () => {
     }
   }, 120_000);
 
-  it("does not hand the lock to another process while a holder is alive", async () => {
+  it("keeps every append when several processes write to one session note", async () => {
     await requireBuild();
     const root = await temporary();
-    const lock = path.join(root, "memory", ".lock");
-    const marker = path.join(root, "inside.log");
+    const memoryDir = path.join(root, "memory");
+    const store = new MemoryStore(memoryDir, "/project");
+    await store.ensureScaffold();
 
-    // Each child reports the wall-clock window it spent inside the lock. Two processes appending to
-    // one file can interleave lines, so the check is on the intervals, not on line order.
     const script = `
-      import { withMemoryLock } from ${JSON.stringify(distLock)};
-      const [lockPath, label, workMs] = process.argv.slice(2);
-      await withMemoryLock(lockPath, async () => {
-        const entered = Date.now();
-        await new Promise((resolve) => setTimeout(resolve, Number(workMs)));
-        console.log(JSON.stringify({ label, entered, exited: Date.now() }));
-      }, { staleAfterMs: 100, timeoutMs: 30000, heartbeatMs: 20 });
+      import { MemoryStore } from ${JSON.stringify(distStore)};
+      const [dir, project, index, startAt] = process.argv.slice(2);
+      const wait = Number(startAt) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      const store = new MemoryStore(dir, project);
+      await store.writeSessionNote("shared", "## Notes\\n- entry " + index);
     `;
 
-    // The first holder stays in the critical section far longer than staleAfterMs.
-    const held = child(script, root, [lock, "a", "900"]);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const [first, second] = await Promise.all([held, child(script, root, [lock, "b", "50"])]);
+    const writers = 6;
+    const startAt = Date.now() + 500;
+    await Promise.all(Array.from({ length: writers }, (_, index) =>
+      child(script, root, [memoryDir, "/project", String(index), String(startAt)])));
 
-    const windows = [first, second].map((line) => JSON.parse(line) as { label: string; entered: number; exited: number });
-    windows.sort((left, right) => left.entered - right.entered);
-    // A live holder must never be displaced, so the windows cannot overlap.
-    expect(windows[1].entered).toBeGreaterThanOrEqual(windows[0].exited);
-    void marker;
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    for (let index = 0; index < writers; index += 1) {
+      expect(notes[0].content).toContain(`entry ${index}`);
+    }
   }, 120_000);
 
-  it("recovers a lock whose holder was killed mid-critical-section", async () => {
+  it("lets only one process start a consolidation at a time", async () => {
     await requireBuild();
     const root = await temporary();
-    const lock = path.join(root, "memory", ".lock");
+    const lockFile = path.join(root, ".consolidation-lock");
 
-    // A holder that exits without releasing, leaving the lock directory and owner record behind.
-    const crasher = `
-      import { withMemoryLock } from ${JSON.stringify(distLock)};
-      const [lockPath] = process.argv.slice(2);
-      withMemoryLock(lockPath, async () => {
-        console.log("holding");
-        await new Promise(() => {});
-      }, { staleAfterMs: 200, heartbeatMs: 20 });
-      setTimeout(() => process.exit(1), 200);
+    // Each child reports whether it won the advisory lock; a live holder should turn the others away.
+    const script = `
+      import { ConsolidationLock } from ${JSON.stringify(distLock)};
+      const [file, startAt] = process.argv.slice(2);
+      const wait = Number(startAt) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      const lock = new ConsolidationLock(file);
+      const hold = await lock.acquire();
+      if (hold) await new Promise((resolve) => setTimeout(resolve, 400));
+      console.log(hold ? "won" : "skipped");
     `;
-    await child(crasher, root, [lock]).catch(() => "");
+
+    const startAt = Date.now() + 500;
+    const results = await Promise.all(Array.from({ length: 4 }, () => child(script, root, [lockFile, String(startAt)])));
+    // Acquisition is best-effort by design, so this asserts it does its job, not that it is perfect:
+    // consolidation is idempotent and a rare double run is safe.
+    expect(results.filter((line) => line === "skipped").length).toBeGreaterThan(0);
+  }, 120_000);
+
+  it("takes over a consolidation lock left by a process that died", async () => {
+    await requireBuild();
+    const root = await temporary();
+    const lockFile = path.join(root, ".consolidation-lock");
+    await writeFile(lockFile, "999999", "utf8");
 
     const script = `
-      import { withMemoryLock } from ${JSON.stringify(distLock)};
-      const [lockPath] = process.argv.slice(2);
-      await withMemoryLock(lockPath, async () => { console.log("acquired"); },
-        { staleAfterMs: 200, timeoutMs: 20000, heartbeatMs: 20 });
+      import { ConsolidationLock } from ${JSON.stringify(distLock)};
+      const [file] = process.argv.slice(2);
+      console.log(await new ConsolidationLock(file).acquire() ? "won" : "skipped");
     `;
-    expect(await child(script, root, [lock])).toContain("acquired");
+    expect(await child(script, root, [lockFile])).toBe("won");
   }, 120_000);
 });

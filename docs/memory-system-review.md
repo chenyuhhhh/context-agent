@@ -6,12 +6,13 @@
 - 第二轮复审提交：`04b5755`
 - 第三轮复审提交：`3d572e1`
 - 第四轮修复提交：`f000340`
-- 当前复审提交：`4f1e4c2`
+- 第五轮修复提交：`b01d619`
+- 当前复审提交：`2ceb99c`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：前两轮的数据丢失、活 PID 回收和取消消费问题已经关闭，但死 owner 回收仍有多等待者竞态，可再次破坏互斥；并发 Trust 更新也可撤销用户刚完成的 revoke。当前仍有两个 P0，不建议直接合并发布。本文末尾的第五轮复审结论取代前文基于 `3d572e1` 的历史结论。
+- 当前结论：Consolidation 超限输出和普通并发 Trust lost update 已修复，但 `b01d619` 的 dead-owner cleanup 仍会让延迟 `rm()` 删除新 owner 的 Lock；相同的 8 进程 × 25 轮 `hrtime` 测量复现 18 轮临界区重叠。当前仍有一个 P0，不建议直接合并发布。本文末尾的第六轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -534,6 +535,63 @@ A、B 同时进入 work，或 A 在 writeOwner rename 时收到 ENOENT
 ## 第五轮合并结论
 
 Markdown Memory 方向和不恢复 project source fingerprint/stale 的决定继续成立；`dc7157d` 与 `f000340` 也确实关闭了上一轮两个直接数据消费 P0。但 dead-owner cleanup 仍可让两个真实进程同时进入临界区，且 Trust revoke 可被并发更新复活。在两个新 P0 修复并增加对应多进程回归测试之前，不建议合并到 `main` 或发布。
+
+# 第六轮复审：`2ceb99c`
+
+## 已确认关闭
+
+- Trust 的普通并发 grant/revoke 已在锁内重新读取，未发生 Lock crash/reclaim 时不再写回旧快照。
+- 超长 Consolidation 输出现在返回 failed，保留原 Memory 与 Session Notes，不再截断提交。
+- 多进程测试不再仅因 `dist` 存在就复用旧 build。
+
+## P0：dead-owner cleanup 仍可删除新 owner 的 Lock
+
+涉及 `src/memory/memory-lock.ts:178-214`。
+
+`b01d619` 将新 owner 放入 staging directory，再以 atomic rename 发布到 canonical `lockPath`。这只保证多个**获取者**中一次 rename 成功，不能约束已经读取 dead owner、正在异步执行 `rm(lockPath)` 的旧 reaper：
+
+```text
+A、B 都读取 canonical Lock 中的 dead owner T
+A 的 rm 完成
+A 将完整 staging directory rename 到 canonical path 并进入 work
+B 较迟完成的 rm 删除 A 的 canonical directory
+B 将自己的 staging directory 发布并进入 work
+A、B 临界区重叠
+```
+
+也就是说，代码注释所称“只有一个原语决定所有权”与实现不符：`src/memory/memory-lock.ts:202-214` 仍先读取 owner/liveness，再无条件 recursive remove canonical ownership primitive。Atomic acquisition 不能防止 acquisition 之后发生 delayed deletion。
+
+本轮使用每个子进程独立 stdout 与同机 `process.hrtime.bigint()` 重新测量，避免共享日志交错误报。预置同一个 dead owner、每轮 8 个子进程、临界区同步占用 100ms：**25 轮中 18 轮发生重叠，零子进程异常**。其中一轮前两个区间为：
+
+```text
+36558924979060–36559025025690
+36558926973440–36559027042972
+```
+
+现有 checked-in `test/memory-multiprocess.test.ts` 仍只覆盖“一个 crasher → 一个 waiter”，没有覆盖多个 waiter 同时回收同一 dead owner，因此 3 项测试通过不能验证该路径。
+
+此问题也削弱 `TrustStore` 的修复：普通竞争可被串行，但若 `trust.json.lock` 来自崩溃进程，多个 Runtime 同时回收时仍可能进入 Trust read-modify-write 临界区并恢复已 revoke 项目。
+
+### 修复要求
+
+不要继续用“读取 owner 后删除 canonical acquisition primitive”实现自动 recovery。至少选择一种具有完整保证的方案：
+
+- 使用进程崩溃时由 OS 自动释放的 advisory lock；
+- 使用同机 SQLite transaction 等已有 crash-release 互斥原语；
+- 暂时禁止自动 stale reclaim，失败关闭并提供显式维护恢复；
+- 或引入由每个最终写入者校验的严格 fencing token。
+
+仅将 acquisition 改为 mkdir/rename、在 `rm` 前重读 token，或继续增加 staging 名称，都不能消除 delayed destructive operation 的 TOCTOU。
+
+## P1：`npm run verify` 当前不稳定
+
+本轮 `npm run verify` 实际失败：`test/memory.test.ts:699` 的 12-way lock contention 在 5 秒后 timeout，最终为 112/113 tests passed。随后单独运行该测试约 366ms 通过，说明是全套测试中的不稳定性，而不是确定性断言失败。
+
+主要诱因是 `test/memory-multiprocess.test.ts` 在 Vitest 已并行运行其他测试时嵌套执行完整 `npm run build`；这既清理/重写 `dist`，也与同轮文件系统密集测试竞争。更稳定的顺序是让顶层 verify 先 build，再 test，并让多进程 fixture 只验证并使用本轮明确构建的产物，而不是在测试进程中嵌套构建。
+
+## 第六轮合并结论
+
+第五轮的 Trust lost update、stale `dist` 和超限 Consolidation 输出问题基本关闭；但最关键的 dead-owner 多等待者互斥问题没有关闭，新的“单一原语”文档结论已被同样的独立子进程计时反证。修复并加入 checked-in 的 8-way dead-owner reclaim 回归测试前，不建议合并或发布。
 
 # 第三轮最终结论（历史）
 
