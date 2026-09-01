@@ -11,12 +11,13 @@
 - 第七轮修复提交：`bbc8af4`
 - 第八轮修复提交：`da7bda6`
 - 第九轮修复提交：`e517eb7`
-- 当前复审提交：`1274baa`
+- 第十轮修复提交：`522e265`
+- 当前复审提交：`c91fc98`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：拆分 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`、absolute Note offsets、legacy migration 和 partial offset 均是有效修复；但当前会把未送入模型的超预算 append tail 全部标记 consumed，best-effort duplicate Consolidation 仍可同时替换 consolidated generation 并消费 Notes，且 `/memory forget workspace` 既不删除 consolidated/pending Notes 又会用旧 offset 隐藏后续新 append。当前仍有三个 P0，不建议直接合并发布。本文末尾的第十轮复审结论取代前文历史结论。
+- 当前结论：append budget range、单 base 单 winner、顺序 forget、freshness 和新 marker prefix binding 均已实现并通过回归；但 generation 文件在 canonical publish 前崩溃会永久封死该 base，append log 的送模 range 没有 expected hash/from 校验，且并发中的旧 Consolidation 会在 forget 返回后复活已清除内容。当前仍有三个 P0，不建议直接合并发布。本文末尾的第十一轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -842,6 +843,72 @@ build             通过
 ## 第十轮合并结论
 
 两文件拆分和 absolute Note offset 是正确方向，但 append consumption、generation publish 与用户 forget 必须各自拥有明确且可恢复的协议。三个 P0 修复前不建议合并或发布。
+
+# 第十一轮复审：`c91fc98`
+
+## 已确认关闭
+
+- 25K/60K append backlog 只推进实际送入模型的 absolute target，未读取 tail 保持可见。
+- 同一 base 的两个正常 duplicate commit 由 generation exclusive create 判定唯一 winner；当前测试 135 项通过。
+- 顺序执行 `/memory forget workspace` 会清除 consolidated、append、sessions、consumed、declined、generation 与 state。
+- Curated freshness 取 append/consolidated 两文件较新 mtime。
+- 新 consumed marker 保存 prefix hash，文件截短或替换后读取会归零。
+
+## P0-1：generation publish 在 crash 后永久封死当前 base
+
+涉及 `src/memory/memory-store.ts:417-435`。
+
+当前直接用 `open(successor, "wx")` 创建 `<expectedHash>.md`，再写内容、fsync，最后才替换 canonical `CONSOLIDATED.md`。如果进程在 exclusive create 之后、canonical replacement 之前退出，successor 可能为空、partial 或完整，但 canonical 仍停在 old base。之后所有基于该 canonical hash 的 commit 都因 successor 已存在而返回 conflict，没有恢复路径，也不会清除 claim。
+
+当前 build 有两种确定性复现：
+
+1. 为 empty base 预建对应的空 generation 文件，连续两次合法 commit 均返回 `conflict`，`readConsolidated()` 永远为空；
+2. 正常发布 A 后，再归并一次但模型仍输出完全相同的 A（合法 self-generation），第二次返回 committed，但由于 canonical hash 未变，之后基于 A 发布 B 永远 conflict。该路径无需 crash。
+
+Generation key 不能只使用 predecessor content hash；同一内容状态可能有多个按时间顺序发生的 consumption commit。Generation 必须先写 unique temp 并 fsync，再以不会暴露 partial 文件的原子操作发布；更重要的是 published generation 必须持久化恢复 commit 所需的完整元数据和单调 revision，启动/重试能够完成 canonical/offset publish。只有 markdown 输出而没有 consumed ranges 不能恢复 interrupted multi-file commit。另一选择是把 head 与 consumption 放入同一事务。
+
+## P0-2：append range 未绑定模型实际读取的内容
+
+Builder 只返回 `appendsTo`；commit 没有 `appendsFrom` 或 expected range/prefix hash，直接对提交时的当前 append file 调用 `markConsumed(target)`。如果用户在模型调用期间删除、截断或整篇编辑 `MEMORY.md`，commit 会把 offset 绑定到新文件的 prefix，隐藏模型从未读取的新内容。
+
+当前 build 定点复现：模型读取旧 append 的前 500 字符后，将 `MEMORY.md` 替换为更长的 `## New manual edit`；commit 返回 `committed`、offset 变成 500，而新标题从 `readCurated()` 消失。
+
+Commit 必须携带 exact `appendsFrom/appendsTo/hash` 并校验；marker 应绑定模型观察到的 expected prefix，而不是在 mark 时从可能已变化的文件重新计算。这样正常 `O_APPEND` 的稳定 prefix 可提交，replacement race 则 conflict 或令 marker 自动失效。
+
+## P0-3：并发 Consolidation 可在 forget 返回后复活旧内容
+
+`forget()` 逐项 `rm`，但没有 epoch/tombstone，也不取消或 fence 已在运行的 Flush/Consolidation。旧 commit 可以在删除完成后重新创建 `CONSOLIDATED.md`、consumed 和 state。
+
+当前 build 定点复现：启动一个 30M generation commit，在 generation 创建后执行 `forget("workspace")`；forget 返回后旧 commit 仍返回 `committed`，workspace 再次出现 30,000,010 字符的旧 curated content。
+
+Forget 是用户可见的数据治理边界，必须和后台 Memory lifecycle 建立线性化顺序：取消并 drain 本 Runtime 的任务，同时用持久 epoch/tombstone 拒绝其他进程在旧 epoch 上 publish。Flush/session append 也必须遵守同一 fence，否则旧会话可在 forget 后重新写回。
+
+## P1-1：generation 记录与文档声明不符
+
+Loser 在 `open(..., "wx")` 失败时没有写入任何文件，因此“落败者输出保留在磁盘”并不成立。当前 generation 只保存 winner markdown，也未被 read/recovery 使用，本质是永久 claim 文件而非可恢复 generation。ADR 首段仍称 duplicate 模型输出等价，与后文和实现目标自相矛盾。
+
+## P1-2：旧 numeric consumed marker 仍无法识别文件世代
+
+兼容路径允许没有 `prefix` 的旧 marker；只要重建文件长度不短于旧 offset，就继续信任数字并隐藏新 prefix。迁移时应为现有 marker 补录可验证 identity，无法验证时安全归零，而不是无限期保留无绑定 offset。
+
+## P1-3：SIGKILL 子进程测试仍调用已删除的 `consumedLengths`
+
+`test/memory-multiprocess.test.ts` 的 mid-commit child script 传入 `consumedLengths`，但当前 `ConsolidationCommit` 只识别 `consumedFrom/consumedTo`。脚本字符串不参与 TypeScript 类型检查，运行时该字段被静默忽略；断言 Note 仍 pending 因此天然成立，未验证 crash 发生在消费协议的有效路径。应改用当前 contract，并增加 generation publish 各 crash point 的恢复测试。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、135 个测试通过
+build             通过
+```
+
+本轮未重新运行付费 `npm run smoke:memory`。另完成三个当前 build 定点复现：orphan generation 永久 conflict、append replacement 被错误消费、forget 与在途 commit 竞争后旧内容复活。
+
+## 第十一轮合并结论
+
+第十轮五项顺序路径修复有效，但 generation crash recovery、append range identity 与 forget lifecycle fence 都属于持久性/数据治理协议，而不是补一条 happy-path test 即可关闭。三个 P0 修复前不建议合并或发布。
 
 # 第三轮最终结论（历史）
 

@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 21 第十轮复审）
+> 最后更新：2026-09-01（阶段 22 第十一轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–20 已完成，阶段 21 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。两文件拆分与 absolute Note offset 可保留，但超预算 append 被过度消费、duplicate generation 双提交和 workspace forget 失效三个 P0 修复前不合并发布。
+**阶段 1–21 已完成，阶段 22 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Append budget、正常 duplicate winner、顺序 forget、freshness 和 prefix marker 可保留，但 orphan generation 封死 base、append replacement 被错误消费、在途 commit 复活 forgotten content 三个 P0 修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -29,7 +29,8 @@
 | 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ✅ 已被阶段 19 取代 |
 | 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ✅ 已被阶段 20 取代 |
 | 20 | 第八轮复审修复：Session Note consumed offset | ✅ 已被阶段 21 取代 |
-| 21 | 第九轮复审修复：append/consolidated 拆分与 absolute offset | ⚠️ 第十轮复审重开 |
+| 21 | 第九轮复审修复：append/consolidated 拆分与 absolute offset | ✅ 已被阶段 22 取代 |
+| 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ⚠️ 第十一轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -832,14 +833,16 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 22：第十轮复审修复
 
-**状态：已完成**
+**状态：第十一轮复审重开**
+
+第十一轮确认本阶段五项顺序路径修复有效，但 exclusive generation 在 canonical publish 前 crash 会永久封死当前 base；append commit 未携带 expected from/hash，手工 replacement 可被按旧 target 错误消费；forget 没有 lifecycle epoch/fence，在途旧 commit 可于命令返回后复活内容。完整证据见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第十一轮复审。
 
 三个 P0 与两个 P1 均已在当前 build 上复现。
 
 已完成内容：
 
 - **P0-1 超预算追加尾部未送模型却被全部标记已消费**：调用方用模型调用前的 `appendedLength()` 整体作为 `foldedAppendsThrough`，而 message builder 只放入其中一部分。25K 追加的尾部因此永久消失（已复现）。改为由 builder 返回本次实际放入 prompt 的绝对起止偏移，提交只推进到该处；追加同时限制在输入预算三分之一以内，避免积压挤掉本轮要消费的笔记；
-- **P0-2 两个重复归并可同时发布不同代**：拆分文件只关闭了"追加 vs 替换"，未关闭"替换 vs 替换"——建议锁允许重复运行，两者同时通过 hash 校验并都返回 committed（5/5 复现），落败者的事实已无 pending Note 可重试。改为每代产物先以「其所取代文档的 hash」为名独占创建到 `generations/`，创建即胜负判定，落败者输出保留在磁盘上；
+- **P0-2 两个重复归并可同时发布不同代**：拆分文件只关闭了"追加 vs 替换"，未关闭"替换 vs 替换"——建议锁允许重复运行，两者同时通过 hash 校验并都返回 committed（5/5 复现），落败者的事实已无 pending Note 可重试。改为每代产物先以「其所取代文档的 hash」为名独占创建到 `generations/`，创建即胜负判定；第十一轮确认该实现只保留 winner，且 crash/self-generation 会封死 base，故本项重新打开；
 - **P0-3 `/memory forget workspace` 并未清除工作区记忆**：原实现只调用 `writeMemory(scope, "")`，`CONSOLIDATED.md`、会话笔记与消费/declined 状态全部保留，且旧的 `__appends__` 偏移会让 forget 之后写入的新内容不可见（已复现）。改为独立的 `forget(scope)` 操作，清除内容能够回流的每一处；
 - **P1-1 新鲜度只读追加日志 mtime**：改为取两个组成文件的较新者，避免刚归并的文档显示为陈旧、或日志缺失时每次回退到 now；
 - **P1-2 消费偏移缺少文件世代绑定**：偏移改为同时记录所测前缀的 hash，文件被截断或重建时归零，避免旧偏移切进不相关内容并将其整个隐藏。

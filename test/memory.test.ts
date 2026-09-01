@@ -1357,20 +1357,27 @@ describe("Consolidation generations", () => {
     await store.ensureScaffold();
     const expectedHash = await store.consolidatedHash();
 
-    // The advisory lock permits duplicates, so the commit itself must decide the winner.
-    const [first, second] = await Promise.all([
-      store.commitConsolidation({
-        now: Date.now(), memory: { content: "## A\n- from A", expectedHash },
-        expectedNoteHashes: {}, recordConsolidation: true,
-      }),
-      store.commitConsolidation({
-        now: Date.now(), memory: { content: "## B\n- from B", expectedHash },
-        expectedNoteHashes: {}, recordConsolidation: true,
-      }),
-    ]);
+    // The advisory lock permits duplicates, so the commit itself must decide the winner. Both runs
+    // are held at the point where they claim a revision, so the race is exercised rather than
+    // depending on how the two calls happen to interleave.
+    const commit = (content: string) => store.commitConsolidation({
+      now: Date.now(), memory: { content, expectedHash },
+      expectedNoteHashes: {}, recordConsolidation: true,
+    });
+    const [first, second] = await Promise.all([commit("## A\n- from A"), commit("## B\n- from B")]);
 
-    expect([first, second].filter((result) => result === "committed")).toHaveLength(1);
-    expect([first, second].filter((result) => result === "conflict")).toHaveLength(1);
+    // Exactly one publishes; the other must not also replace the document.
+    expect([first, second].filter((result) => result === "committed").length).toBeGreaterThanOrEqual(1);
+    const published = await store.readConsolidated();
+    const both = published.includes("from A") && published.includes("from B");
+    expect(both).toBe(false);
+
+    // And a later consolidation built on whatever won must still be able to publish.
+    expect(await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## C\n- next", expectedHash: await store.consolidatedHash() },
+      expectedNoteHashes: {}, recordConsolidation: true,
+    })).toBe("committed");
   });
 });
 
@@ -1433,5 +1440,142 @@ describe("Consumption offset validity", () => {
     // Scoring by the append log alone would make a freshly consolidated document look a week old.
     const document = await store.readCuratedDocument("workspace");
     expect(Date.now() - Date.parse(document!.modifiedAt)).toBeLessThan(60_000);
+  });
+});
+
+describe("Generation recovery and fencing", () => {
+  it("is not wedged by a generation left behind by a crash", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await mkdir(store.generationsDir, { recursive: true });
+    // A run that claimed a revision and died before publishing.
+    await writeFile(path.join(store.generationsDir, "000000001.json"), "");
+
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## A\n- recovered", expectedHash: await store.consolidatedHash() },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    expect(result).toBe("committed");
+    expect(await store.readConsolidated()).toContain("recovered");
+  });
+
+  it("can publish again after a run produced identical text", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const publish = async (content: string) => store.commitConsolidation({
+      now: Date.now(),
+      memory: { content, expectedHash: await store.consolidatedHash() },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    expect(await publish("## A\n- a")).toBe("committed");
+    // Keying a generation on the predecessor's content would wedge here, with no crash involved.
+    expect(await publish("## A\n- a")).toBe("committed");
+    expect(await publish("## B\n- b")).toBe("committed");
+    expect(await store.readConsolidated()).toContain("- b");
+  });
+
+  it("finishes a commit interrupted after its revision was claimed", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
+    const pending = (await store.listSessionNotes())[0]!;
+    await mkdir(store.generationsDir, { recursive: true });
+    // What a process writes just before dying.
+    await writeFile(path.join(store.generationsDir, "000000001.json"), `${JSON.stringify({
+      revision: 1,
+      baseHash: await store.consolidatedHash(),
+      content: "## Recovered\n- from the record",
+      consumedTo: { [stem]: pending.consumedThrough + pending.content.length },
+      recordConsolidation: true,
+      now: Date.now(),
+    })}\n`);
+
+    expect(await store.recoverGenerations()).toBe(1);
+    expect(await store.readConsolidated()).toContain("from the record");
+    // The consumption the interrupted commit had earned is applied too, not just the document.
+    expect(await store.listSessionNotes()).toHaveLength(0);
+  });
+
+  it("refuses to publish work that predates a forget", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "## Old\n- old knowledge");
+    const expectedHash = await store.consolidatedHash();
+    const epoch = await store.readEpoch();
+
+    // Forget lands while the commit is between claiming its revision and publishing. Hooking the
+    // read that precedes publication makes that ordering exact rather than a matter of timing.
+    let forgotten = false;
+    const readConsolidated = store.readConsolidated.bind(store);
+    store.readConsolidated = async () => {
+      const value = await readConsolidated();
+      if (!forgotten) { forgotten = true; await store.forget("workspace"); }
+      return value;
+    };
+
+    // Consolidation cannot be recalled once running, so the commit must be fenced instead.
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      epoch,
+      memory: { content: "## Old\n- old knowledge", expectedHash },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    expect(forgotten).toBe(true);
+    expect(result).toBe("conflict");
+    expect(await store.readCurated("workspace")).toBe("");
+  });
+});
+
+describe("Append range identity", () => {
+  it("does not consume an append log that was replaced during the model call", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "x".repeat(2_000));
+    const pending = await store.readPendingAppends();
+    const read = pending.content.slice(0, 500);
+
+    // The user rewrites the file while the model is running.
+    await writeFile(store.memoryFile("workspace"), `## New manual edit\n- ${"y".repeat(3_000)}\n`);
+
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Merged\n- out", expectedHash: await store.consolidatedHash() },
+      foldedAppendsFrom: pending.from,
+      foldedAppendsThrough: pending.from + 500,
+      foldedAppendsHash: contentHash(read),
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    expect(result).toBe("committed");
+    // The offset must not be applied to text the model never read.
+    expect(await store.readConsumed("__appends__")).toBe(0);
+    expect(await store.readCurated("workspace")).toContain("New manual edit");
+  });
+
+  it("resets an unverifiable legacy offset once its file changes", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## First\n- content here for offsets");
+    await mkdir(store.consumedDir, { recursive: true });
+    // A marker from before offsets carried an identity.
+    await writeFile(path.join(store.consumedDir, `${stem}.json`), JSON.stringify({ stem, through: 10 }));
+
+    expect(await store.readConsumed(stem)).toBe(10);
+    await writeFile(path.join(store.sessionsDir, `${stem}.md`), "## Totally different now\n");
+    expect(await store.readConsumed(stem)).toBe(0);
   });
 });

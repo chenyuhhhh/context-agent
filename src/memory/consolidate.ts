@@ -103,8 +103,10 @@ export interface ConsolidationMessage {
   /** Absolute offsets read from each note: where reading began and ended, by stem. */
   consumedFrom: Record<string, number>;
   consumedTo: Record<string, number>;
-  /** Absolute offset in the append log this message actually read to, when any was included. */
+  /** Absolute range of the append log this message read, and a hash of exactly that text. */
+  appendsFrom?: number;
   appendsTo?: number;
+  appendsHash?: string;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -174,7 +176,9 @@ export function buildConsolidationMessage(
   // caller must never treat the whole log as folded in: whatever did not fit was not read. They are
   // also capped at a share of the budget, so a large append backlog cannot crowd out the notes this
   // pass exists to consume.
+  let appendsFrom: number | undefined;
   let appendsTo: number | undefined;
+  let appendsHash: string | undefined;
   if (appends && appends.content.trim()) {
     const frame = "--- Pending appends ---\n";
     const share = Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 3);
@@ -183,7 +187,9 @@ export function buildConsolidationMessage(
       const included = truncate(appends.content, room);
       parts.push(`${frame}${included}`);
       used += included.length + frame.length + (parts.length > 1 ? separator.length : 0);
+      appendsFrom = appends.from;
       appendsTo = appends.from + included.length;
+      appendsHash = contentHash(included);
     }
   }
 
@@ -225,7 +231,8 @@ export function buildConsolidationMessage(
   if (processedStems.length === 0 && !partial) return undefined;
   const content = parts.join(separator);
   return { content, processedStems, noteHashes, consumedFrom, consumedTo,
-    ...(appendsTo !== undefined ? { appendsTo } : {}), ...(partial ? { partial } : {}) };
+    ...(appendsTo !== undefined ? { appendsFrom, appendsTo, appendsHash } : {}),
+    ...(partial ? { partial } : {}) };
 }
 
 /** Usage is reported for every outcome that reached the model, including failures. */
@@ -268,6 +275,7 @@ export async function consolidateMemory(options: {
   // Consolidation replaces only the document it owns; the append log is separate and only the part
   // actually placed in the message is recorded as folded in.
   const baseHash = await options.store.consolidatedHash();
+  const epoch = await options.store.readEpoch();
   const consolidated = await options.store.readConsolidated();
   const appends = await options.store.readPendingAppends();
   const message = buildConsolidationMessage(gate.notes, consolidated, appends);
@@ -314,6 +322,7 @@ export async function consolidateMemory(options: {
     // additionally exclude whatever is appended after it.
     const declined = await options.store.commitConsolidation({
       now,
+      epoch,
       expectedNoteHashes: message.noteHashes,
       consumedFrom: message.consumedFrom,
       consumedTo: message.consumedTo,
@@ -348,8 +357,12 @@ export async function consolidateMemory(options: {
 
   const committed = await options.store.commitConsolidation({
     now,
+    epoch,
     memory: { content, expectedHash: baseHash },
-    ...(message.appendsTo !== undefined ? { foldedAppendsThrough: message.appendsTo } : {}),
+    ...(message.appendsTo !== undefined
+      ? { foldedAppendsThrough: message.appendsTo, foldedAppendsFrom: message.appendsFrom,
+          foldedAppendsHash: message.appendsHash }
+      : {}),
     expectedNoteHashes: message.noteHashes,
     consumedFrom: message.consumedFrom,
     consumedTo: message.consumedTo,

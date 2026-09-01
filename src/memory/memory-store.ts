@@ -46,10 +46,14 @@ function sessionStemFor(sessionId: string): string {
 /** One atomic consolidation outcome: what to write, what to keep, and what to drop. */
 export interface ConsolidationCommit {
   now: number;
+  /** Epoch observed when this consolidation began; a forget since then invalidates it. */
+  epoch?: number;
   /** New curated document, guarded by the hash observed before the model call. */
   memory?: { content: string; expectedHash: string };
-  /** Absolute offset in the append log that this consolidation already reflects. */
+  /** Absolute range of the append log this consolidation read, and a hash of exactly that text. */
   foldedAppendsThrough?: number;
+  foldedAppendsFrom?: number;
+  foldedAppendsHash?: string;
   /** Hash of each note's pending region as the model read it, by stem. */
   expectedNoteHashes: Record<string, string>;
   /**
@@ -94,6 +98,17 @@ async function writeFileAtomic(file: string, content: string): Promise<void> {
     await handle.close();
   }
   await rename(temporary, file);
+}
+
+/** Everything needed to finish a commit whose process died after publishing its revision. */
+interface GenerationRecord {
+  revision: number;
+  baseHash: string;
+  content: string;
+  consumedTo: Record<string, number>;
+  appendsTo?: number;
+  recordConsolidation: boolean;
+  now: number;
 }
 
 /** Pseudo-stem tracking how much of the workspace append log consolidation has folded in. */
@@ -143,6 +158,56 @@ export class MemoryStore {
    * kept here rather than discarded, so no work disappears without a trace.
    */
   get generationsDir(): string { return path.join(this.workspaceDir, "generations"); }
+
+  #generationFile(revision: number): string {
+    return path.join(this.generationsDir, `${String(revision).padStart(9, "0")}.json`);
+  }
+
+  async #latestRevision(): Promise<number> {
+    try {
+      const entries = await readdir(this.generationsDir);
+      let latest = 0;
+      for (const entry of entries) {
+        if (!entry.endsWith(".json")) continue;
+        const value = Number.parseInt(entry.slice(0, -5), 10);
+        if (Number.isInteger(value) && value > latest) latest = value;
+      }
+      return latest;
+    } catch {
+      return 0;
+    }
+  }
+
+  async #readGeneration(revision: number): Promise<GenerationRecord | undefined> {
+    try {
+      return JSON.parse(await readFile(this.#generationFile(revision), "utf8")) as GenerationRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Finish a commit that was interrupted after its generation was published.
+   *
+   * The record carries everything the rest of the commit needs, so a run that died between claiming
+   * a revision and replacing the canonical document can be completed rather than leaving memory a
+   * revision behind forever.
+   */
+  async recoverGenerations(): Promise<number> {
+    const latest = await this.#latestRevision();
+    if (latest === 0) return 0;
+    const record = await this.#readGeneration(latest);
+    if (!record) return 0;
+    if (contentHash(await this.readConsolidated()) !== record.baseHash) return 0;
+
+    await writeFileAtomic(this.consolidatedFile, `${record.content}\n`);
+    if (record.appendsTo !== undefined) await this.markConsumed(APPENDS_STEM, record.appendsTo);
+    for (const [stem, to] of Object.entries(record.consumedTo)) {
+      if (await this.readConsumed(stem) < to) await this.markConsumed(stem, to);
+    }
+    if (record.recordConsolidation) await this.writeLastConsolidation(record.now);
+    return latest;
+  }
 
   /** Create the directories memory lives in. Documents appear when something is first written. */
   async ensureScaffold(): Promise<void> {
@@ -259,6 +324,10 @@ export class MemoryStore {
    * user-visible forget has to remove every place the content can come back from.
    */
   async forget(scope: MemoryScope): Promise<void> {
+    // Bump the epoch first. A consolidation already running cannot be called back, so instead its
+    // commit checks the epoch it started under and refuses to publish into a newer one — otherwise
+    // work in flight republishes exactly the content the user asked to erase.
+    if (scope === "workspace") await this.#bumpEpoch();
     await rm(this.memoryFile(scope), { force: true }).catch(() => {});
     if (scope === "global") return;
     await rm(this.consolidatedFile, { force: true }).catch(() => {});
@@ -310,7 +379,14 @@ export class MemoryStore {
     // content and hide all of it, so it resets instead.
     const raw = await this.#rawForStem(stem);
     if (raw === undefined || raw.length < through) return 0;
-    if (recordedPrefix !== undefined && contentHash(raw.slice(0, through)) !== recordedPrefix) return 0;
+    // A marker written before offsets carried an identity cannot be verified, and an unverifiable
+    // offset that silently hides content is worse than re-reading it, so it is adopted once against
+    // the current file and thereafter checked like any other.
+    if (recordedPrefix === undefined) {
+      await this.markConsumed(stem, through);
+      return through;
+    }
+    if (contentHash(raw.slice(0, through)) !== recordedPrefix) return 0;
     return through;
   }
 
@@ -382,6 +458,9 @@ export class MemoryStore {
    * along with the part the model actually read.
    */
   async commitConsolidation(commit: ConsolidationCommit): Promise<"committed" | "conflict"> {
+    // Refuse to publish across a forget: this work was derived from content the user has erased.
+    if (commit.epoch !== undefined && commit.epoch !== await this.readEpoch()) return "conflict";
+
     // Nothing here renames, truncates, or deletes a file a writer might be appending to. Consumption
     // is recorded as an offset per note, and curated memory is replaced only if its content is still
     // exactly what the model read. A crash between steps leaves every file where it was, and an
@@ -409,34 +488,54 @@ export class MemoryStore {
       // Splitting the two means consolidation replaces only what it owns, and appends are never in
       // the path it overwrites.
       //
-      // Two consolidations replacing it, though, still need an actual compare-and-swap: the advisory
-      // lock permits duplicates, and check-then-rename lets both commit and the loser's work vanish
-      // with no note left to retry from. Publishing each generation under a name derived from the
-      // content it replaces makes the exclusive create the decision — only one writer can create the
-      // successor to a given generation.
+      // Two consolidations replacing it still need an actual compare-and-swap: the advisory lock
+      // permits duplicates, and check-then-rename lets both commit. The winner is decided by
+      // exclusively creating the next revision number — monotonic rather than keyed on the
+      // predecessor's content, which would wedge the base forever if a run published identical text
+      // or died before replacing the canonical file.
       await mkdir(this.generationsDir, { recursive: true });
-      const successor = path.join(this.generationsDir, `${commit.memory.expectedHash.slice(0, 32)}.md`);
-      const handle = await open(successor, "wx", 0o600).catch(() => undefined);
+      const revision = (await this.#latestRevision()) + 1;
+      const record: GenerationRecord = {
+        revision,
+        baseHash: commit.memory.expectedHash,
+        content: commit.memory.content.trim(),
+        consumedTo: commit.consumedTo ?? {},
+        appendsTo: commit.foldedAppendsThrough,
+        recordConsolidation: commit.recordConsolidation,
+        now: commit.now,
+      };
+      // Exclusive create claims the revision; the record is complete before anyone can read it,
+      // because no other writer can open this path.
+      const target = this.#generationFile(revision);
+      const handle = await open(target, "wx", 0o600).catch(() => undefined);
       if (!handle) return "conflict";
       try {
-        await handle.writeFile(`${commit.memory.content.trim()}\n`, "utf8");
+        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
         await handle.sync();
       } finally {
         await handle.close();
       }
-
       const file = this.consolidatedFile;
       await mkdir(path.dirname(file), { recursive: true });
       const current = await this.readConsolidated();
       if (contentHash(current) !== commit.memory.expectedHash) {
-        // Lost after all; the generation file stays as the record of this attempt.
+        // Another revision published first; this record stays as the durable trace of the attempt.
         return "conflict";
       }
+      // Re-check the epoch here, not only on entry: writing the record can take long enough for a
+      // forget to happen in between, and publishing then would restore what the user just erased.
+      if (commit.epoch !== undefined && commit.epoch !== await this.readEpoch()) return "conflict";
       await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
-      // Everything consolidation folded in came from notes, so the appends it summarized can be
-      // retired; anything appended since simply stays.
+      // Only the exact text the model read may be retired. Without checking it, a log the user
+      // replaced during the model call would have the offset applied to unrelated content, hiding
+      // the replacement.
       if (commit.foldedAppendsThrough !== undefined) {
-        await this.markConsumed(APPENDS_STEM, commit.foldedAppendsThrough);
+        const raw = await this.readMemory("workspace");
+        const from = commit.foldedAppendsFrom ?? 0;
+        const observed = raw.slice(from, commit.foldedAppendsThrough);
+        const matches = commit.foldedAppendsHash === undefined
+          || contentHash(observed) === commit.foldedAppendsHash;
+        if (matches) await this.markConsumed(APPENDS_STEM, commit.foldedAppendsThrough);
       }
     }
 
@@ -548,6 +647,29 @@ export class MemoryStore {
       await writeFile(this.#declinedMarker(stem), `${JSON.stringify({ stem, declinedAt: now })}\n`, { mode: 0o600 })
         .catch(() => {});
     }
+  }
+
+  get epochPath(): string { return path.join(this.workspaceDir, "epoch.json"); }
+
+  /**
+   * Monotonic counter incremented whenever workspace memory is erased.
+   *
+   * A commit records the epoch it began under and is refused if that has moved, which is what makes
+   * "forget" a boundary rather than a race against whatever happens to be running.
+   */
+  async readEpoch(): Promise<number> {
+    try {
+      const parsed = JSON.parse(await readFile(this.epochPath, "utf8")) as { epoch?: number };
+      return typeof parsed?.epoch === "number" ? parsed.epoch : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  async #bumpEpoch(): Promise<void> {
+    const next = (await this.readEpoch()) + 1;
+    await mkdir(this.workspaceDir, { recursive: true });
+    await writeFileAtomic(this.epochPath, `${JSON.stringify({ epoch: next })}\n`);
   }
 
   /** Advisory lock file for consolidation; its mtime records the last successful run. */

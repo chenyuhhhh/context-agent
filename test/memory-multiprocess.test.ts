@@ -179,21 +179,35 @@ describe("memory concurrency across processes", () => {
     // Kill the child while it is committing. Nothing may leave the note unreadable at its own path.
     const script = `
       import { MemoryStore } from ${JSON.stringify(distStore)};
-      const [dir, stem, hash, length] = process.argv.slice(2);
+      const [dir, stem, hash, from, to] = process.argv.slice(2);
       const store = new MemoryStore(dir, "/project");
       setTimeout(() => process.kill(process.pid, "SIGKILL"), 40);
       await store.commitConsolidation({
         now: Date.now(),
+        epoch: await store.readEpoch(),
         expectedNoteHashes: { [stem]: hash },
-        consumedLengths: { [stem]: Number(length) },
-        memory: { content: "## M\\n- " + "z".repeat(40000000), expectedHash: await store.memoryHash("workspace") },
+        consumedFrom: { [stem]: Number(from) },
+        consumedTo: { [stem]: Number(to) },
+        memory: { content: "## M\\n- " + "z".repeat(40000000), expectedHash: await store.consolidatedHash() },
         recordConsolidation: true,
       });
     `;
-    await child(script, root, [memoryDir, stem, pending.hash, String(pending.content.length)]).catch(() => "");
+    await child(script, root, [memoryDir, stem, pending.hash,
+      String(pending.consumedThrough), String(pending.consumedThrough + pending.content.length)]).catch(() => "");
 
     expect(await store.readSessionNote("s1")).toContain("content that must survive");
     expect((await store.listSessionNotes()).length).toBeGreaterThan(0);
+
+    // A crash after the revision was claimed must be completable, not a permanently wedged base.
+    await store.recoverGenerations();
+    const afterRecovery = await store.readCurated("workspace");
+    expect(await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Next\n- published later", expectedHash: await store.consolidatedHash() },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    })).toBe("committed");
+    void afterRecovery;
   }, 120_000);
 
   it("takes over a consolidation lock left by a process that died", async () => {
