@@ -1,5 +1,6 @@
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
 import { ConsolidationLock } from "./memory-lock.js";
+import { contentHash } from "./memory-store.js";
 import type { MemoryStore, SessionNote } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
 import type { UsageSummary } from "../agent-runtime/results.js";
@@ -95,10 +96,12 @@ export function evaluateGates(options: {
 
 export interface ConsolidationMessage {
   content: string;
-  /** Notes read in full; only these may be deleted after a successful pass. */
+  /** Notes whose pending region was read in full. */
   processedStems: string[];
-  /** Hash of every note this message read, checked again before the result is committed. */
+  /** Hash of the region of each note this message read, checked again before committing. */
   noteHashes: Record<string, string>;
+  /** How many characters of each note's pending region were read, by stem. */
+  consumedLengths: Record<string, number>;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -146,6 +149,7 @@ export function buildConsolidationMessage(
   const parts: string[] = [];
   const processedStems: string[] = [];
   const noteHashes: Record<string, string> = {};
+  const consumedLengths: Record<string, number> = {};
   const separator = "\n\n";
   let used = 0;
 
@@ -172,6 +176,7 @@ export function buildConsolidationMessage(
       parts.push(whole);
       processedStems.push(note.stem);
       noteHashes[note.stem] = note.hash;
+      consumedLengths[note.stem] = note.content.length;
       used += cost(whole);
       continue;
     }
@@ -184,13 +189,16 @@ export function buildConsolidationMessage(
     if (!split) break;
     parts.push(`${frame}${split.head}`);
     partial = { stem: note.stem, remainder: split.tail };
-    noteHashes[note.stem] = note.hash;
+    // Only the head was read, so only that much may be marked consumed; the tail stays pending and
+    // no file is rewritten to represent it.
+    noteHashes[note.stem] = contentHash(body.slice(0, split.head.length));
+    consumedLengths[note.stem] = split.head.length;
     break;
   }
 
   if (processedStems.length === 0 && !partial) return undefined;
   const content = parts.join(separator);
-  return { content, processedStems, noteHashes, ...(partial ? { partial } : {}) };
+  return { content, processedStems, noteHashes, consumedLengths, ...(partial ? { partial } : {}) };
 }
 
 /** Usage is reported for every outcome that reached the model, including failures. */
@@ -274,7 +282,7 @@ export async function consolidateMemory(options: {
     const declined = await options.store.commitConsolidation({
       now,
       expectedNoteHashes: message.noteHashes,
-      ...(message.partial ? { remainders: { [message.partial.stem]: message.partial.remainder } } : {}),
+      consumedLengths: message.consumedLengths,
       declineStems: message.processedStems,
       recordConsolidation: false,
     });
@@ -309,8 +317,7 @@ export async function consolidateMemory(options: {
     now,
     memory: { content, expectedHash: baseHash },
     expectedNoteHashes: message.noteHashes,
-    ...(message.partial ? { remainders: { [message.partial.stem]: message.partial.remainder } } : {}),
-    removeStems: message.processedStems,
+    consumedLengths: message.consumedLengths,
     recordConsolidation: true,
   });
   if (committed === "conflict") {

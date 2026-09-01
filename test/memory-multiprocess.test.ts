@@ -167,6 +167,35 @@ describe("memory concurrency across processes", () => {
     expect(results.filter((line) => line === "skipped").length).toBeGreaterThan(0);
   }, 120_000);
 
+  it("does not strand note content when a process dies mid-commit", async () => {
+    await requireBuild();
+    const root = await temporary();
+    const memoryDir = path.join(root, "memory");
+    const store = new MemoryStore(memoryDir, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## Notes\n- content that must survive");
+    const pending = (await store.listSessionNotes())[0]!;
+
+    // Kill the child while it is committing. Nothing may leave the note unreadable at its own path.
+    const script = `
+      import { MemoryStore } from ${JSON.stringify(distStore)};
+      const [dir, stem, hash, length] = process.argv.slice(2);
+      const store = new MemoryStore(dir, "/project");
+      setTimeout(() => process.kill(process.pid, "SIGKILL"), 40);
+      await store.commitConsolidation({
+        now: Date.now(),
+        expectedNoteHashes: { [stem]: hash },
+        consumedLengths: { [stem]: Number(length) },
+        memory: { content: "## M\\n- " + "z".repeat(40000000), expectedHash: await store.memoryHash("workspace") },
+        recordConsolidation: true,
+      });
+    `;
+    await child(script, root, [memoryDir, stem, pending.hash, String(pending.content.length)]).catch(() => "");
+
+    expect(await store.readSessionNote("s1")).toContain("content that must survive");
+    expect((await store.listSessionNotes()).length).toBeGreaterThan(0);
+  }, 120_000);
+
   it("takes over a consolidation lock left by a process that died", async () => {
     await requireBuild();
     const root = await temporary();

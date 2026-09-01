@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 18 第七轮复审）
+> 最后更新：2026-09-01（阶段 19 第八轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–17 已完成，阶段 18 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Append-only 方向保留，但 Consolidation check-then-rewrite/delete 与 Trust timeout 无锁写入两个 P0 修复前不合并发布。
+**阶段 1–18 已完成，阶段 19 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Trust marker 改造可保留，但 Memory rename claim 仍会丢并发 append 且 crash 后遗留不可见 `.claimed` 文件，修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -26,7 +26,8 @@
 | 15 | 第三轮复审修复：原子提交、锁互斥性、输入硬上限 | ✅ 已完成 |
 | 16 | 第四轮复审修复：锁回收判据、取消语义、测试有效性 | ✅ 已完成 |
 | 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ✅ 已被阶段 18 取代 |
-| 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ⚠️ 第七轮复审重开 |
+| 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ✅ 已被阶段 19 取代 |
+| 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ⚠️ 第八轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -743,7 +744,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 19：第七轮复审修复
 
-**状态：已完成**
+**状态：第八轮复审重开**
+
+第八轮复审确认 Trust marker、holder token、declined marker 与 verify 顺序已改善，但 Memory rename claim 不会冻结已打开 fd，canonical path 在 claim 后也可被 appender 重新创建并在最终 rename/remainder write 时覆盖。当前 build 已确定性复现 Memory append、正常 Session Note append 和 pre-open fd append 丢失；真实子进程在 claim 后 SIGKILL 会永久遗留隐藏 `.claimed` Note。完整证据见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第八轮复审。
 
 第七轮审查指出阶段 18 只把**写入端**改成了 append-only，而 Consolidation 仍是破坏性压实器、Trust 仍是整集合快照。两个 P0 均已在当前 build 上确定性复现。
 

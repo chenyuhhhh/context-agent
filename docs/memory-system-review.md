@@ -8,12 +8,13 @@
 - 第四轮修复提交：`f000340`
 - 第五轮修复提交：`b01d619`
 - 第六轮替代实现：`5a44783`
-- 当前复审提交：`5cf3155`
+- 第七轮修复提交：`bbc8af4`
+- 当前复审提交：`267f27d`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：将普通 Memory 写入改为 append-only 是正确的简化方向，但当前实现仍用非原子的“校验 hash → 改写/删除”提交 Consolidation，确定性复现了刚追加的 Memory 和 Session Note 被删除；Trust 自旋超时后还会在未持锁时写入并删除他人的 Lock。当前仍有两个 P0，不建议直接合并发布。本文末尾的第七轮复审结论取代前文历史结论。
+- 当前结论：按项目 Trust marker 已关闭 whole-set lost update，declined marker 和 verify 顺序也已改善；但“rename 认领”既不能阻止已打开 fd 继续写入被认领 inode，也不能阻止 canonical path 被重新创建后在最终 rename 时覆盖，并且进程崩溃会永久遗留隐藏的 `.claimed` 文件。当前仍有两个 Memory 数据丢失 P0，不建议直接合并发布。本文末尾的第八轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -658,6 +659,76 @@ build             通过
 ## 第七轮合并结论
 
 新方向比通用互斥锁更合理，可以继续保留；明显问题不在 append 本身，而在系统仍保留一个 destructive compactor 和 whole-set Trust snapshot，却把它们当成 append-only/idempotent。关闭两个 P0 前不建议合并或发布。
+
+# 第八轮复审：`267f27d`
+
+## 已确认关闭
+
+- Trust 改为每项目独立 marker 后，不同项目 grant/revoke 不再共享 snapshot，也没有 timeout 后无锁写入路径；读取不缓存，跨 Runtime 变更可见。
+- Consolidation 建议锁使用 `pid:uuid`，同进程调用者不再因相同 PID 必然双赢。
+- declined verdict 改为每 Note marker，新的 verdict 不再因不同 stem 的 whole-map snapshot 覆盖而丢失。
+- `verify` 已改为 typecheck → build → test；本轮 `npm run verify` 通过，13 个测试文件、121 个测试通过。
+- 多进程 append 已补约 8K record 完整性测试。
+
+## P0-1：rename claim 没有冻结被认领文件，也没有保护新 canonical path
+
+涉及 `src/memory/memory-store.ts:252-329`。
+
+`rename(source, staged)` 只改变路径绑定，不会撤销在 rename 前已经打开的 append file descriptor。旧 fd 仍可在 `readFile(staged)` 完成 hash 校验后写入 staged inode，随后 commit 删除 staged，新增内容丢失。
+
+即使 appender 在 claim 后才打开文件，canonical path 会被重新创建，当前代码也只读取一次 raced content：
+
+```text
+claim MEMORY.md → read canonical raced content
+→ appender 重新创建/追加 canonical MEMORY.md
+→ writeFileAtomic rename 覆盖 canonical
+```
+
+Session partial remainder 更直接：claim Note 后，正常 `writeSessionNote()` 可重新创建 canonical Note；`writeFileAtomic(remainder)` 随后覆盖它。当前 build 已确定性复现三条路径：
+
+1. 预先打开 Note 的 append fd，claim 后写入 staged inode；commit 返回 committed，追加内容不存在；
+2. claim partial Note 后通过正常 `writeSessionNote()` 追加；60MB remainder 延长提交窗口后，commit 返回 committed，追加内容不存在；
+3. claim `MEMORY.md` 后通过正常 `appendMemory()` 追加；最终 curated rename 覆盖新 canonical 文件，追加内容不存在。
+
+因此“rename 取走此刻全部内容，所以后续 append 会被携带或并入”不成立。现有测试的 `setImmediate()` 没有观测 claim 边界，通常只覆盖 append 发生在 claim 前并返回 conflict 的情况。
+
+## P0-2：进程在 claim 后崩溃会让 Memory/Notes 永久消失
+
+claim 会把公开文件移动成隐藏的随机 `.claimed` 文件，但启动、读取和 Consolidation gate 都没有恢复 journal 或 orphan scan。当前 build 已用真实子进程复现：
+
+```text
+claim Session Note
+→ 写 100MB remainder 期间 SIGKILL
+→ readSessionNote() 返回 undefined
+→ sessions/ 仅剩 .<stem>.<random>.claimed
+```
+
+同样地，进程在 `MEMORY.md` claim 后、发布新文档前崩溃，会让 curated memory 从标准路径消失。Atomic rename 保证单次目录操作完整，不保证由多次 rename/write/remove 组成的事务可恢复。
+
+这两个 P0 说明 destructive compaction 仍不能建立在 mutable canonical append file 上。更稳妥的无锁模型是：每次 append 先完整写入唯一 immutable segment，再 atomic publish；Consolidation 只读取一个 immutable segment 集合并发布新的 immutable generation/消费记录，不 rename 或删除正在被 writer 使用的 inode。另一选择是把 claim/commit/recovery 放入已有 SQLite transaction 或 OS crash-release primitive。
+
+## P1-1：旧 declined state 无法被新内容清除
+
+`readDeclined()` 每次都 union legacy `state.json.declinedStems`，但 `clearDeclined()` 只删除新 marker。旧安装中已 declined 的 stem 即使追加新内容，仍会永久出现在 `readDeclined()` 中并被 Consolidation 排除。当前 build 已复现。需要一次性迁移/删除 legacy map，或让 clear 记录可覆盖 legacy verdict 的 per-stem generation。
+
+## P1-2：claim restore 可以覆盖 claim 后创建的 live file
+
+`restore()` 直接 `rename(staged, canonical)`。POSIX 上若 concurrent append 已重新创建 canonical regular file，rename 会替换它而不是失败；multi-note 后续 conflict、Memory hash conflict 等恢复路径可因此删除新 append。修复 P0 数据模型时应一并消除，不能依赖 `.catch()` 判断目标已存在。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、121 个测试通过
+build             通过
+```
+
+本轮没有重新运行付费 `npm run smoke:memory`。此外使用当前 build 完成了四项定点复现：pre-open fd append 丢失、partial Note canonical append 丢失、Memory canonical append 丢失、SIGKILL 后 `.claimed` orphan。
+
+## 第八轮合并结论
+
+Trust marker 和 per-note declined marker 是正确且可保留的改进；Memory claim-before-consume 则仍把多文件事务、并发 writer 和 crash recovery 建立在路径 rename 的时序假设上。关闭两个数据丢失 P0 前不建议合并或发布。
 
 # 第三轮最终结论（历史）
 

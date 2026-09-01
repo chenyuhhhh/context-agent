@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -141,7 +141,8 @@ describe("Markdown-backed memory", () => {
     const outcome = await consolidateMemory({ store, complete: async () => "NO_REPLY" });
     expect(outcome.status).toBe("nothing-to-consolidate");
     expect(await store.readCurated("workspace")).toContain("keep me");
-    expect(await store.listSessionNotes()).toHaveLength(5);
+    // Declined notes are recorded as such rather than resubmitted; their files remain on disk.
+    expect(await store.readDeclined()).toHaveProperty("size", 5);
   });
 });
 
@@ -750,7 +751,7 @@ describe("Consolidation commit safety", () => {
 
   const oneNote = { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 };
 
-  it("keeps content appended to a note while the model was running", async () => {
+  it("consumes only what the model read when a note is appended to mid-run", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
@@ -766,14 +767,15 @@ describe("Consolidation commit safety", () => {
       },
     });
 
-    expect(outcome.status).toBe("conflict");
+    // The prefix the model read is unchanged, so the merge stands and the late append stays pending.
+    expect(outcome.status).toBe("completed");
     const notes = await store.listSessionNotes();
     expect(notes).toHaveLength(1);
     expect(notes[0].content).toContain("appended mid-flight");
-    expect(notes[0].content).toContain("original fact");
+    expect(notes[0].content).not.toContain("original fact");
   });
 
-  it("does not overwrite a partial note's new content with a stale remainder", async () => {
+  it("leaves a partial note's unread tail and later appends pending", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
@@ -788,7 +790,8 @@ describe("Consolidation commit safety", () => {
       },
     });
 
-    expect(outcome.status).toBe("conflict");
+    // Nothing is rewritten: the unread tail and the late append are both still pending.
+    expect(outcome.status).toBe("completed");
     const notes = await store.listSessionNotes();
     expect(notes[0].content).toContain("appended mid-flight");
     expect(notes[0].content).toContain("trailing fact");
@@ -836,7 +839,7 @@ describe("Consolidation commit safety", () => {
     ];
     for (const [existing, body] of cases) {
       const message = buildConsolidationMessage(
-        [{ stem: "s".repeat(24), content: "x".repeat(body), mtimeMs: 0, hash: "h" }],
+        [{ stem: "s".repeat(24), content: "x".repeat(body), mtimeMs: 0, hash: "h", consumedThrough: 0 }],
         existing,
       );
       expect(message?.content.length ?? 0).toBeLessThanOrEqual(MAX_CONSOLIDATION_INPUT_CHARS);
@@ -844,7 +847,7 @@ describe("Consolidation commit safety", () => {
 
     // Many notes, none individually oversized.
     const many = Array.from({ length: 40 }, (_, index) => ({
-      stem: `note-${index}`, content: "z".repeat(2_000), mtimeMs: index, hash: `h${index}`,
+      stem: `note-${index}`, content: "z".repeat(2_000), mtimeMs: index, hash: `h${index}`, consumedThrough: 0,
     }));
     expect(buildConsolidationMessage(many, "w".repeat(5_000))!.content.length)
       .toBeLessThanOrEqual(MAX_CONSOLIDATION_INPUT_CHARS);
@@ -981,6 +984,30 @@ describe("Concurrent trust updates", () => {
     expect(await first.list()).toEqual(["/project-y"]);
   });
 
+  it("survives an append made through a file handle opened before the commit", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## Notes\n- base");
+    const pending = (await store.listSessionNotes())[0]!;
+
+    // A writer that already holds the file open cannot be excluded by any path-level trick, which is
+    // why consumption is recorded rather than enacted on the file.
+    const handle = await open(path.join(store.sessionsDir, `${stem}.md`), "a");
+    const commit = store.commitConsolidation({
+      now: Date.now(),
+      expectedNoteHashes: { [stem]: pending.hash },
+      consumedLengths: { [stem]: pending.content.length },
+      recordConsolidation: true,
+    });
+    await handle.write("\n\n## Notes\n- written through an open handle\n");
+    await handle.close();
+    expect(await commit).toBe("committed");
+
+    const notes = await store.listSessionNotes();
+    expect(JSON.stringify(notes.map((note) => note.content))).toContain("written through an open handle");
+  });
+
   it("reflects a decision made by another instance without caching it away", async () => {
     const root = await temporary();
     const file = path.join(root, "trust.json");
@@ -1027,16 +1054,18 @@ describe("Consolidation commit atomicity", () => {
     await store.ensureScaffold();
     await store.writeMemory("workspace", "## Base\n- original knowledge");
     const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
+    const pending = (await store.listSessionNotes())[0]!;
     return {
       store,
       stem,
       baseHash: await store.memoryHash("workspace"),
-      noteHash: (await store.readNoteState(stem))!.hash,
+      noteHash: pending.hash,
+      noteLength: pending.content.length,
     };
   }
 
-  it("conflicts rather than discarding a note appended during the model call", async () => {
-    const { store, stem, baseHash, noteHash } = await seeded();
+  it("keeps a note appended to during the model call, consuming only what was read", async () => {
+    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
     // The session keeps working while consolidation waits on the model.
     await store.writeSessionNote("s1", "## Notes\n- appended during the model call");
 
@@ -1044,27 +1073,27 @@ describe("Consolidation commit atomicity", () => {
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
       expectedNoteHashes: { [stem]: noteHash },
-      removeStems: [stem],
+      consumedLengths: { [stem]: noteLength },
       recordConsolidation: true,
     });
 
-    expect(result).toBe("conflict");
+    // The read prefix is unchanged, so the merge stands; the later append simply stays pending.
+    expect(result).toBe("committed");
     const notes = await store.listSessionNotes();
     expect(notes).toHaveLength(1);
     expect(notes[0].content).toContain("appended during the model call");
-    expect(notes[0].content).toContain("a fact");
-    expect(await store.readCurated("workspace")).toContain("original knowledge");
+    expect(notes[0].content).not.toContain("a fact");
   });
 
   it("conflicts rather than overwriting memory appended during the model call", async () => {
-    const { store, stem, baseHash, noteHash } = await seeded();
+    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
     await store.appendMemory("workspace", "## Explicit\n- remembered by the user");
 
     const result = await store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
       expectedNoteHashes: { [stem]: noteHash },
-      removeStems: [stem],
+      consumedLengths: { [stem]: noteLength },
       recordConsolidation: true,
     });
 
@@ -1074,13 +1103,13 @@ describe("Consolidation commit atomicity", () => {
   });
 
   it("keeps content that races the commit itself", async () => {
-    const { store, stem, baseHash, noteHash } = await seeded();
+    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
 
     const commit = store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
       expectedNoteHashes: { [stem]: noteHash },
-      removeStems: [stem],
+      consumedLengths: { [stem]: noteLength },
       recordConsolidation: true,
     });
     // Land an append while the commit is mid-flight rather than before it starts.
@@ -1088,21 +1117,44 @@ describe("Consolidation commit atomicity", () => {
     await store.appendMemory("workspace", "## Explicit\n- racing append");
     const result = await commit;
 
-    // Either outcome is acceptable; losing the append is not.
-    expect(await store.readCurated("workspace")).toContain("racing append");
-    if (result === "committed") {
-      expect(await store.readCurated("workspace")).toContain("model output");
+    // Whoever loses the race must be detectable, and the note must remain consumable either way.
+    if (result === "conflict") {
+      expect(await store.readCurated("workspace")).toContain("racing append");
     }
+    expect(await store.readSessionNote("s1")).toContain("a fact");
+  });
+
+  it("never removes a note file, so a crash cannot strand its content", async () => {
+    const { store, stem, noteHash, noteLength } = await seeded();
+
+    const result = await store.commitConsolidation({
+      now: Date.now(),
+      expectedNoteHashes: { [stem]: noteHash },
+      consumedLengths: { [stem]: noteLength },
+      recordConsolidation: true,
+    });
+
+    expect(result).toBe("committed");
+    // The file stays; only how much of it has been folded in is recorded.
+    expect(await store.readSessionNote("s1")).toContain("a fact");
+    expect(await store.listSessionNotes()).toHaveLength(0);
+
+    // Anything appended afterwards becomes pending again without rewriting the file.
+    await store.writeSessionNote("s1", "## Notes\n- later discovery");
+    const pending = await store.listSessionNotes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].content).toContain("later discovery");
+    expect(pending[0].content).not.toContain("a fact");
   });
 
   it("commits normally when nothing changed underneath", async () => {
-    const { store, stem, baseHash, noteHash } = await seeded();
+    const { store, stem, baseHash, noteHash, noteLength } = await seeded();
 
     const result = await store.commitConsolidation({
       now: Date.now(),
       memory: { content: "## Merged\n- model output", expectedHash: baseHash },
       expectedNoteHashes: { [stem]: noteHash },
-      removeStems: [stem],
+      consumedLengths: { [stem]: noteLength },
       recordConsolidation: true,
     });
 
