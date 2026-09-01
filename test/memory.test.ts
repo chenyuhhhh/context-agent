@@ -9,6 +9,8 @@ import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
 import { DEFAULT_CONSOLIDATION_CONFIG, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
+import { createFlushExtension } from "../src/memory/flush-extension.js";
+import { EMPTY_USAGE } from "../src/agent-runtime/results.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
 const directories: string[] = [];
@@ -133,5 +135,82 @@ describe("Markdown-backed memory", () => {
     expect(outcome.status).toBe("nothing-to-consolidate");
     expect(await store.readCurated("workspace")).toContain("keep me");
     expect(await store.listSessionNotes()).toHaveLength(5);
+  });
+});
+
+describe("Flush extension", () => {
+  interface Handlers { [key: string]: (event: unknown, ctx?: unknown) => unknown }
+
+  function fakePi(handlers: Handlers) {
+    return { on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => { handlers[event] = handler; } };
+  }
+
+  const message = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 0 });
+
+  it("flushes the messages compaction is about to discard", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const seen: string[] = [];
+    const runner = { complete: async (_system: string, user: string) => { seen.push(user); return { text: "## Decisions\n- picked FTS5", usage: EMPTY_USAGE }; } };
+
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers) as never);
+
+    handlers.input?.({ text: "do the thing" });
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [message("discarded work")], turnPrefixMessages: [] },
+      signal: undefined,
+    });
+
+    expect(seen[0]).toContain("discarded work");
+    expect(seen[0]).toContain("<conversation>");
+    const notes = await store.listSessionNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0].content).toContain("picked FTS5");
+  });
+
+  it("does not call the model when nothing happened since the last flush", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    let calls = 0;
+    const runner = { complete: async () => { calls += 1; return { text: "## Notes\n- something", usage: EMPTY_USAGE }; } };
+
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers) as never);
+
+    const compact = () => handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [message("work")], turnPrefixMessages: [] }, signal: undefined,
+    });
+
+    await compact();
+    expect(calls).toBe(0);
+
+    handlers.input?.({ text: "go" });
+    await compact();
+    expect(calls).toBe(1);
+
+    await compact();
+    expect(calls).toBe(1);
+  });
+
+  it("stores nothing when the model declines to persist", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const runner = { complete: async () => ({ text: "NO_REPLY", usage: EMPTY_USAGE }) };
+
+    const handlers: Handlers = {};
+    const events: string[] = [];
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1", onFlush: (e) => events.push(e.status) })(fakePi(handlers) as never);
+
+    handlers.input?.({ text: "go" });
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [message("routine work")], turnPrefixMessages: [] }, signal: undefined,
+    });
+
+    expect(events).toEqual(["nothing-to-store"]);
+    expect(await store.listSessionNotes()).toHaveLength(0);
   });
 });

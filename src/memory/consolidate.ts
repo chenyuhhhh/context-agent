@@ -131,7 +131,8 @@ export async function consolidateMemory(options: {
 }): Promise<ConsolidationOutcome> {
   const config = options.config ?? DEFAULT_CONSOLIDATION_CONFIG;
   const notes = await options.store.listSessionNotes();
-  const gate = evaluateGates({ config, notes, lastRunMs: options.lastRunMs, now: options.now });
+  const lastRunMs = options.lastRunMs ?? await options.store.readLastConsolidation();
+  const gate = evaluateGates({ config, notes, lastRunMs, now: options.now });
   if (!gate.proceed) return { status: "skipped", reason: gate.reason };
 
   const existing = await options.store.readCurated("workspace");
@@ -148,5 +149,6 @@ export async function consolidateMemory(options: {
 
   await options.store.writeMemory("workspace", content);
   await options.store.removeSessionNotes(message.processedStems);
+  await options.store.writeLastConsolidation(options.now ?? Date.now());
   return { status: "completed", charsWritten: content.length, cleanedStems: message.processedStems };
 }

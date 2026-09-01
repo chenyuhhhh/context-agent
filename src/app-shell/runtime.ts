@@ -16,6 +16,9 @@ import { createProductContextExtension } from "../context-engine/pi-context-exte
 import { TrustStore } from "./trust.js";
 import { KnowledgeIndex } from "../memory/knowledge-index.js";
 import { MemoryStore } from "../memory/memory-store.js";
+import { MemoryRunner } from "../memory/memory-runner.js";
+import { createFlushExtension } from "../memory/flush-extension.js";
+import { consolidateMemory } from "../memory/consolidate.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
@@ -158,8 +161,19 @@ export async function createProductRuntime(
         await runManager.cancelAll("session_replaced");
         if (sandbox) { await sandbox.stop(); activeSandboxes.delete(sandbox); }
       } });
+    const memoryModels = options.evaluation?.models ?? (options.evaluation ? OPENAI_CODEX_EVALUATION_MODELS : OPENAI_CODEX_PRODUCT_MODELS);
+    const memoryRunner = new MemoryRunner({
+      modelRuntime, binding: memoryModels.memory, cwd: effectiveCwd, agentDir: paths.configDir,
+    });
     const extensionFactories = [
       ...(runtimeFeatures.gssc === false ? [] : [{ name: "context-agent-gssc", factory: contextExtension, hidden: true }]),
+      ...(runtimeFeatures.memory ? [{ name: "context-agent-memory-flush", hidden: true,
+        factory: createFlushExtension({
+          store: memoryStore, runner: memoryRunner, sessionId: sessionManager.getSessionId(),
+          onFlush: (event) => { void eventLog.append({ category: "memory", type: "memory_flush",
+            projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
+            data: { status: event.status, chars: event.chars, trigger: event.trigger, usage: event.usage } }); },
+        }) }] : []),
       { name: "context-agent-product", factory: productExtension, hidden: true },
       ...(runtimeFeatures.shadow ? [
         { name: "context-agent-evidence-review", factory: createEvidenceReviewExtension({
@@ -257,6 +271,20 @@ export async function createProductRuntime(
       if (sandbox) { await sandbox.stop(true); activeSandboxes.delete(sandbox); }
       throw error;
     }
+    // Consolidation is a background maintenance pass; evaluation runs keep memory out of the loop
+    // entirely so trials stay independent and their usage stays attributable.
+    if (runtimeFeatures.memory && !options.evaluation) {
+      trackBackground(consolidateMemory({
+        store: memoryStore,
+        complete: async (systemPrompt, userMessage) => (await memoryRunner.complete(systemPrompt, userMessage)).text,
+      }).then((outcome) => eventLog.append({ category: "memory", type: "memory_consolidation",
+        projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
+        data: { status: outcome.status, ...(outcome.status === "completed"
+          ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length }
+          : outcome.status === "skipped" ? { reason: outcome.reason } : {}) } }))
+        .catch(() => undefined));
+    }
+
     created.session.subscribe((event) => {
       if (event.type === "agent_start" && !activeTaskId) {
         activeTaskId = `${created.session.sessionId}:${++taskSequence}`;

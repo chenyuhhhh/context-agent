@@ -17,6 +17,8 @@ export interface EvaluationModelConfiguration {
   execution: EvaluationModel;
   evidenceShadow: EvaluationModel;
   completionShadow: EvaluationModel;
+  /** Memory flush and consolidation are extraction work, not reasoning, so they use the cheap tier. */
+  memory: EvaluationModel;
 }
 
 export interface EvaluationTask {
@@ -106,6 +108,7 @@ export const OPENAI_CODEX_EVALUATION_MODELS: EvaluationModelConfiguration = {
   execution: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: "medium" },
   evidenceShadow: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: BENCHMARK_SHADOW_PROFILE.thinkingLevel },
   completionShadow: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: BENCHMARK_SHADOW_PROFILE.thinkingLevel },
+  memory: { provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" },
 };
 
 /** Normal interactive/product defaults mirror pi-shadow-mind's low-thinking Shadow profile. */

@@ -39,7 +39,9 @@ describe("stage 9 evaluation", () => {
     expect(createEvaluationBindings(value.models).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "off" });
     expect(createEvaluationBindings(OPENAI_CODEX_PRODUCT_MODELS).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "low" });
     expect(featuresForVariant("delegation")).toEqual({ delegation: true, gssc: false, memory: false, shadow: false });
-    expect(featuresForVariant("full")).toEqual({ delegation: true, gssc: true, memory: true, shadow: true });
+    // Long-term memory is cross-session state, so no evaluation variant enables it.
+    expect(featuresForVariant("full")).toEqual({ delegation: true, gssc: true, memory: false, shadow: true });
+    expect(featuresForVariant("memory").memory).toBe(false);
     expect(evaluationMatrix(value)).toHaveLength(4);
     const full = createEvaluationCommand(value, "full", tasks[0]!, 7, { piAgentDirectory: "/pi" });
     expect(full.args).toContain("--isolated");

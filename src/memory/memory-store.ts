@@ -144,6 +144,23 @@ export class MemoryStore {
     return notes.sort((left, right) => left.mtimeMs - right.mtimeMs);
   }
 
+  get statePath(): string { return path.join(this.workspaceDir, "state.json"); }
+
+  /** Timestamp of the last consolidation, used to keep the pass low-frequency across restarts. */
+  async readLastConsolidation(): Promise<number | undefined> {
+    try {
+      const parsed = JSON.parse(await readFile(this.statePath, "utf8")) as { lastConsolidationMs?: number };
+      return typeof parsed.lastConsolidationMs === "number" ? parsed.lastConsolidationMs : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async writeLastConsolidation(timestamp: number): Promise<void> {
+    await mkdir(this.workspaceDir, { recursive: true });
+    await writeFile(this.statePath, `${JSON.stringify({ lastConsolidationMs: timestamp })}\n`, "utf8");
+  }
+
   async removeSessionNotes(stems: readonly string[]): Promise<void> {
     for (const stem of stems) {
       await rm(path.join(this.sessionsDir, `${stem}.md`), { force: true });
