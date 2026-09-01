@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import { MemoryStore } from "../memory/memory-store.js";
+import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { TaskPlan } from "../orchestration/task-plan.js";
@@ -25,6 +26,11 @@ export interface ProductExtensionOptions {
   exportsDirectory: string;
   state: ProductUiState;
   shadowProfile?: { name: string; thinkingLevel: string; shadowTimeoutMs: number; headlessDrainTimeoutMs: number; maxInspectionCalls?: number };
+  trust?: {
+    root: string;
+    isTrusted: () => Promise<boolean>;
+    setTrusted: (trusted: boolean) => Promise<void>;
+  };
   onSessionShutdown?: () => Promise<void>;
 }
 
@@ -107,6 +113,46 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         ? `Safety mode: ${options.state.safetyMode}\n${options.state.sandboxStatus ?? "An external benchmark container is the hard isolation boundary."}`
         : "Safety mode: guarded\nHost policy protection is active. This mode is not a sandbox.", isolated ? "info" : "warning");
     } });
+
+    if (options.trust) {
+      const trust = options.trust;
+      pi.registerCommand("trust", {
+        description: "Show or change whether this project's instruction file may direct the agent",
+        handler: async (raw, ctx) => {
+          const [action = "status"] = raw.trim().split(/\s+/).filter(Boolean);
+          try {
+            const trusted = await trust.isTrusted();
+            const instruction = await findProjectInstructionFile(trust.root);
+            const describe = instruction
+              ? `${instruction.filename} (${instruction.chars} characters)`
+              : "no instruction file found";
+
+            let output: string;
+            if (action === "status") {
+              output = [
+                `Project: ${options.projectId}`,
+                `Trusted: ${trusted ? "yes" : "no"}`,
+                `Instruction file: ${describe}`,
+                trusted
+                  ? "This file directs the agent. It cannot override role contracts, result protocols, credential exclusions, or host safety policy."
+                  : "This file is supplied as attributed data only and cannot direct the agent. Run /trust project to grant it instruction authority.",
+              ].join("\n");
+            } else if (action === "project") {
+              if (!instruction) throw new Error("There is no instruction file in this project to trust.");
+              await trust.setTrusted(true);
+              // Say what changed, in terms of the specific file that gains authority.
+              output = `Trusted ${options.projectId}.\n${instruction.filename} now directs the agent. Run /trust revoke to undo.`;
+            } else if (action === "revoke") {
+              await trust.setTrusted(false);
+              output = `Revoked trust for ${options.projectId}.\nInstruction files are attributed data again. Restart or start a new session for this to apply everywhere.`;
+            } else throw new Error("Usage: /trust [status|project|revoke]");
+
+            await record({ category: "policy", type: `trust_${action}`, data: { trusted: action === "project" } });
+            ctx.ui.notify(output, action === "project" ? "warning" : "info");
+          } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+        },
+      });
+    }
 
     pi.registerCommand("memory", {
       description: "Show, edit, or consolidate markdown-backed memory",

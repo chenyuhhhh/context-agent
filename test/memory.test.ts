@@ -384,6 +384,31 @@ describe("Flush lifecycle", () => {
     expect(seen[1]).toContain("must not be lost");
   });
 
+  it("recovers what it already flushed after a restart", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    // A previous process already flushed this session.
+    await store.writeSessionNote("s1", "## Technical context\n- The collector listens on port 4317");
+
+    const prompts: string[] = [];
+    const runner = {
+      complete: async (system: string) => { prompts.push(system); return { text: "## Notes\n- something new", usage: EMPTY_USAGE }; },
+    };
+
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers));
+
+    handlers.input?.({ text: "continue" });
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [assistant("more work")], turnPrefixMessages: [] }, signal: undefined,
+    });
+
+    // The delta prompt must carry the earlier note so the model does not re-extract it.
+    expect(prompts[0]).toContain("incremental update");
+    expect(prompts[0]).toContain("port 4317");
+  });
+
   it("flushes on shutdown when the session never reached compaction", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");

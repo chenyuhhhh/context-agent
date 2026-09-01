@@ -48,7 +48,12 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
   const config = options.config ?? DEFAULT_FLUSH_CONFIG;
   const track = options.track ?? (<T>(promise: Promise<T>): Promise<T> => promise);
   return (pi) => {
+    /**
+     * What this session has already flushed, loaded lazily from the note file so it survives a
+     * process restart or a resumed session rather than living only in memory.
+     */
     let previousFlush: string | undefined;
+    let previousFlushLoaded = false;
     let idleTimer: NodeJS.Timeout | undefined;
     let running = false;
     /** Accumulated for the idle and shutdown paths; compaction reads the discarded messages instead. */
@@ -83,6 +88,10 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
 
       running = true;
       try {
+        if (!previousFlushLoaded) {
+          previousFlush = await options.store.readSessionNote(options.sessionId);
+          previousFlushLoaded = true;
+        }
         const systemPrompt = buildFlushSystemPrompt(previousFlush);
         const { text, usage } = await options.runner.complete(systemPrompt, userMessage, signal, timeoutMs);
         // Redact again: the model may reconstruct a secret the input scrub did not recognize.

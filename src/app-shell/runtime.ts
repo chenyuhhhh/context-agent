@@ -160,6 +160,11 @@ export async function createProductRuntime(
     const productExtension = createProductExtension({ projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
       store: retrievalStore, memoryStore, eventLog, exportsDirectory: `${paths.logsDir}/exports`, state: uiState,
       shadowProfile,
+      trust: {
+        root: effectiveCwd,
+        isTrusted: () => trustStore.isTrusted(effectiveCwd),
+        setTrusted: (trusted) => trustStore.setTrusted(effectiveCwd, trusted),
+      },
       onSessionShutdown: async () => {
         await runManager.cancelAll("session_replaced");
         if (sandbox) { await sandbox.stop(); activeSandboxes.delete(sandbox); }

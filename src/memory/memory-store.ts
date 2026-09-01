@@ -202,6 +202,22 @@ export class MemoryStore {
     return stem;
   }
 
+  /**
+   * The note already written for this session, if any.
+   *
+   * Delta flushes tell the model what has been captured so far. That state lives in the note file,
+   * not in extension memory, so resuming a session or restarting the process does not re-extract
+   * everything the previous flush already recorded.
+   */
+  async readSessionNote(sessionId: string): Promise<string | undefined> {
+    try {
+      const content = await readFile(path.join(this.sessionsDir, `${sessionSlug(sessionId)}.md`), "utf8");
+      return content.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async listSessionNotes(): Promise<SessionNote[]> {
     let entries: string[];
     try {

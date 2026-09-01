@@ -238,7 +238,7 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 ### Knowledge Index
 
 - Markdown 按标题切分；代码默认按 120 行窗口、20 行重叠切分。
-- 硬排除 `AGENTS.md`、`AGENTS.override.md` 和 `CLAUDE.md`：指令文件整篇加载，不进检索索引（见 ADR-0030）。
+- 硬排除 `AGENTS*.md` 与 `CLAUDE*.md`：指令文件整篇加载，不进检索索引（见 ADR-0030）。
 - 记录路径、行号、语言、mtime 和内容指纹。
 - Session 启动、产品工具修改和外部文件监听事件触发增量更新。
 - 遵循 ignore 文件，并硬排除 `.git`、依赖、构建产物、二进制、超过 1 MiB 的文件、`.env*`、私钥、认证目录和用户追加的敏感路径。
@@ -291,7 +291,9 @@ Consolidation 用 5 分钟新近保护跳过可能仍在写入的文件，避免
 
 ### 项目信任
 
-未信任项目的 AGENTS.md、CLAUDE.md 和项目资源只作为带来源数据（`external`，无指令权）。信任后，指令文件整篇以 `trusted-instruction` 进入 Packet 的 Constraints 段并获得指令权，受限项目配置开始生效。信任是显式的、按项目记录的，不从任何启发式推断。项目不能覆盖角色契约、结果协议、凭据排除和宿主安全策略。
+指令文件按 `AGENTS.override.md` → `AGENTS.md` → `AGENTS.MD` → `CLAUDE.md` → `CLAUDE.MD` 顺序取第一个存在的，只加载这一个（与 Pi resource loader 一致）：override 的语义是取代而非叠加。超出 24000 字符的部分截断并在正文内注明，不整篇丢弃。
+
+未信任项目的指令文件只作为带来源数据（`external`，无指令权）。信任后整篇以 `trusted-instruction` 进入 Packet 的 Constraints 段并获得指令权，受限项目配置开始生效。信任是显式的、按项目记录的，不从任何启发式推断；`/trust status` 展示当前状态与将获得指令权的具体文件，`/trust project` 授予，`/trust revoke` 撤销。项目不能覆盖角色契约、结果协议、凭据排除和宿主安全策略。
 
 第一版默认只加载产品内置运行模块。用户 Skill/Prompt 需显式启用，项目资源还需项目信任；任意第三方 Pi Extension 默认禁用，因为其宿主代码可绕过 Docker 工具边界。
 
