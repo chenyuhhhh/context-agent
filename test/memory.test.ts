@@ -9,8 +9,9 @@ import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
-import { DEFAULT_CONSOLIDATION_CONFIG, MAX_CONSOLIDATION_INPUT_CHARS, buildConsolidationMessage, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
+import { DEFAULT_CONSOLIDATION_CONFIG, MAX_CONSOLIDATION_INPUT_CHARS, MAX_CONSOLIDATION_OUTPUT_CHARS, buildConsolidationMessage, consolidateMemory, evaluateGates } from "../src/memory/consolidate.js";
 import { withMemoryLock } from "../src/memory/memory-lock.js";
+import { TrustStore } from "../src/app-shell/trust.js";
 import { MemoryRunnerCancelledError } from "../src/memory/memory-runner.js";
 import { createFlushExtension, type FlushEvent } from "../src/memory/flush-extension.js";
 import { MemoryConflictError } from "../src/memory/memory-store.js";
@@ -971,5 +972,47 @@ describe("Memory cancellation", () => {
 
     expect(statuses[0]).toMatch(/^cancelled:/);
     expect(await store.listSessionNotes()).toHaveLength(0);
+  });
+});
+
+describe("Concurrent trust updates", () => {
+  it("does not restore a revoked project when another grant lands at the same time", async () => {
+    const root = await temporary();
+    const file = path.join(root, "trust.json");
+    await new TrustStore(file).setTrusted("/project-x", true);
+
+    // Two runtimes act at once, each holding a snapshot taken before the other wrote.
+    const first = new TrustStore(file);
+    const second = new TrustStore(file);
+    await Promise.all([first.isTrusted("/project-x"), second.isTrusted("/project-x")]);
+    await Promise.all([first.setTrusted("/project-x", false), second.setTrusted("/project-y", true)]);
+
+    const stored = JSON.parse(await readFile(file, "utf8")) as { trusted: string[] };
+    expect(stored.trusted).not.toContain("/project-x");
+    expect(stored.trusted).toContain("/project-y");
+  });
+});
+
+describe("Consolidation output limits", () => {
+  it("refuses an over-long response rather than committing it truncated", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.writeMemory("workspace", "## Keep\n- existing knowledge");
+    const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async () => `## Section\n${"z".repeat(MAX_CONSOLIDATION_OUTPUT_CHARS + 1_000)}`,
+    });
+
+    // Truncating would drop the tail and leave the document ending mid-thought, with the notes that
+    // produced it already deleted.
+    expect(outcome).toMatchObject({ status: "failed" });
+    expect(await store.readCurated("workspace")).toContain("existing knowledge");
+    expect(await store.listSessionNotes()).toHaveLength(1);
   });
 });

@@ -277,7 +277,15 @@ export async function consolidateMemory(options: {
 
   // Scrub again: the model can reconstruct a credential the input scrub did not recognize.
   const redactedOutput = redactSecrets(response);
-  const content = truncate(redactedOutput.content, MAX_CONSOLIDATION_OUTPUT_CHARS);
+  const content = redactedOutput.content;
+
+  // An over-long response cannot be committed by cutting it short: the tail would be lost and the
+  // curated document left ending mid-thought, while the notes that produced it are deleted. Reject
+  // it and keep the notes so the next pass can try again.
+  if ([...content].length > MAX_CONSOLIDATION_OUTPUT_CHARS) {
+    return { status: "failed", reason: `consolidation response exceeded ${MAX_CONSOLIDATION_OUTPUT_CHARS} characters`,
+      ...(usage ? { usage } : {}) };
+  }
   const redacted = [...new Set([...redactedInput.matched, ...redactedOutput.matched])];
   void existingRaw;
 

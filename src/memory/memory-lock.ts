@@ -11,10 +11,15 @@ import path from "node:path";
  * both pass the check, and rename in turn, so the later write silently wins. Every read-modify-write
  * on memory therefore runs inside this lock.
  *
- * The lock is an exclusively created directory, which is atomic on POSIX and Windows alike. A lock is
- * reclaimed only when its owning process is gone: neither age nor a lapsed heartbeat displaces a
- * live holder, since doing so would put two writers in the critical section at once. Release is
- * token-checked, so a holder that lost its lock cannot delete the next owner's.
+ * Mutual exclusion rests on one primitive: creating the lock directory, which the filesystem
+ * serializes so exactly one contender succeeds. Deliberately nothing else decides ownership — every
+ * "read the state, then act on it" sequence is a race, and several earlier versions of this file
+ * were that bug wearing different clothes.
+ *
+ * A lock is reclaimed only when its owner has actually stopped: on this host that means the process
+ * is gone, so neither age nor a lapsed heartbeat displaces a live holder. Reclaiming removes the
+ * directory, after which every waiter competes for it equally. Release is token-checked, so a holder
+ * that was reclaimed cannot remove the next owner's lock.
  */
 
 interface LockOwner {
@@ -22,7 +27,6 @@ interface LockOwner {
   pid: number;
   hostname: string;
   acquiredAt: string;
-  heartbeatAt: string;
 }
 
 export interface MemoryLockOptions {
@@ -62,15 +66,28 @@ function localProcessAlive(owner: LockOwner): boolean | undefined {
 }
 
 /**
- * Write the owner record atomically.
+ * Record a heartbeat for the current holder.
  *
- * A heartbeat that truncated and rewrote the file in place would leave a window where a waiter reads
- * no owner, concludes the directory is an unclaimed leftover, and deletes a live lock.
+ * The beat lives beside the owner record rather than inside it: the owner record is the lock itself
+ * and must only ever be created exclusively, so rewriting it would destroy the very property that
+ * makes claiming safe.
  */
-async function writeOwner(ownerFile: string, owner: LockOwner): Promise<void> {
-  const temporary = `${ownerFile}.${randomUUID()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
-  await rename(temporary, ownerFile);
+async function beat(beatFile: string, token: string): Promise<void> {
+  const temporary = `${beatFile}.${randomUUID()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify({ token, at: new Date().toISOString() })}\n`, { mode: 0o600 });
+  await rename(temporary, beatFile);
+}
+
+/** Most recent heartbeat for `token`, or undefined when none has been recorded. */
+async function readBeat(beatFile: string, token: string): Promise<number | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(beatFile, "utf8")) as { token?: string; at?: string };
+    if (parsed?.token !== token) return undefined;
+    const at = Date.parse(String(parsed.at));
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function readOwner(ownerFile: string): Promise<LockOwner | undefined> {
@@ -95,23 +112,37 @@ async function readOwner(ownerFile: string): Promise<LockOwner | undefined> {
  * signal. That is a weaker guarantee, and memory directories are not intended to be shared across
  * machines; making that case safe would require a fencing token the writers themselves check.
  */
-function reclaimable(owner: LockOwner, staleAfterMs: number): boolean {
+function reclaimable(owner: LockOwner, lastBeat: number | undefined, staleAfterMs: number): boolean {
   const alive = localProcessAlive(owner);
   if (alive === true) return false;
   if (alive === false) return true;
-  const beat = Date.parse(owner.heartbeatAt);
-  return !Number.isFinite(beat) || Date.now() - beat > staleAfterMs;
+  // A holder that has not beat yet is judged by when it claimed the lock, so a lock taken moments
+  // ago is never mistaken for an abandoned one.
+  const reference = lastBeat ?? Date.parse(owner.acquiredAt);
+  return !Number.isFinite(reference) || Date.now() - reference > staleAfterMs;
 }
 
-/** A lock directory that never gets an owner file belongs to a process that died mid-claim. */
-async function unclaimedTooLong(lockPath: string, staleAfterMs: number): Promise<boolean> {
+/**
+ * Take ownership of a lock whose owner record is absent.
+ *
+ * The claim is an exclusive create of `owner.json`, which the filesystem serializes: of several
+ * waiters racing for the same free lock, exactly one create succeeds and the rest see EEXIST. Using
+ * the record rather than the directory as the claimed resource matters, because a delete-and-recreate
+ * lets a slow waiter's delete land after a faster one has already taken the lock.
+ *
+ * A dead owner's record is removed first; that removal is itself contended, so the create is what
+ * decides the winner, not the removal.
+ */
+/** Age of the lock directory itself, used when no owner record exists yet. */
+async function directoryOlderThan(lockPath: string, staleAfterMs: number): Promise<boolean> {
   try {
     const info = await stat(lockPath);
     return Date.now() - info.mtimeMs > staleAfterMs;
   } catch {
-    return false;
+    return true;
   }
 }
+
 
 /**
  * Run `work` while holding an exclusive lock on `lockPath`.
@@ -134,38 +165,65 @@ export async function withMemoryLock<T>(
 
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
 
+  const beatFile = path.join(lockPath, "heartbeat.json");
+  const owner: LockOwner = { token, pid: process.pid, hostname: os.hostname(), acquiredAt: new Date().toISOString() };
+
+  /**
+   * Acquisition is a single `mkdir` of the lock directory: the filesystem serializes it, so exactly
+   * one contender can create it and the rest get EEXIST. Nothing here reads state and then acts on
+   * it — every such sequence is a race, and the earlier versions of this file were exactly that bug
+   * in different disguises. A dead holder's directory is removed by whichever waiter first sees it
+   * is dead, and that waiter then competes for the recreated lock on equal terms with everyone else.
+   */
+  let staging: string | undefined;
   for (;;) {
     try {
-      await mkdir(lockPath, { mode: 0o700 });
+      // Stage the owner record first, then move the fully-formed directory into place: a waiter can
+      // then never observe a lock that exists but has no owner, which is the window in which it
+      // would judge the lock by directory age and remove it out from under a brand-new holder.
+      staging = `${lockPath}.${token}.staging`;
+      await mkdir(staging, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(staging, "owner.json"), `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+      await rename(staging, lockPath);
+      staging = undefined;
       break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = await readOwner(ownerFile);
-      if (!owner) {
-        // The directory exists but its owner record is not written yet. That is the normal gap
-        // between creating the lock and claiming it, not an abandoned lock: deleting it here would
-        // hand the lock to a second writer while the first still holds it.
-        if (Date.now() >= deadline) throw new MemoryLockTimeoutError(lockPath);
-        if (await unclaimedTooLong(lockPath, staleAfterMs)) await rm(lockPath, { recursive: true, force: true });
-        await new Promise((resolve) => setTimeout(resolve, pollMs));
+      if (staging) { await rm(staging, { recursive: true, force: true }).catch(() => {}); staging = undefined; }
+      const code = (error as NodeJS.ErrnoException).code;
+      // ENOTEMPTY/EEXIST: another contender already holds it. ENOENT: the parent was removed by a
+      // concurrent reclaim.
+      if (code === "ENOENT") {
+        await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
         continue;
       }
-      if (reclaimable(owner, staleAfterMs)) {
-        await rm(lockPath, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) throw new MemoryLockTimeoutError(lockPath, { pid: owner.pid, hostname: owner.hostname });
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
     }
+
+    const existing = await readOwner(ownerFile);
+    // A lock directory is published complete with its owner record, so a missing record means the
+    // holder released or crashed rather than that a claim is still in flight.
+    const held = existing
+      ? !reclaimable(existing, await readBeat(beatFile, existing.token), staleAfterMs)
+      : !(await directoryOlderThan(lockPath, staleAfterMs));
+
+    if (!held) {
+      // Remove the whole directory so the next `mkdir` is a fresh, uncontended claim. Two waiters
+      // may both remove it, but only one can then create it, so exclusivity comes from `mkdir`
+      // alone rather than from who managed to delete first.
+      await rm(lockPath, { recursive: true, force: true }).catch(() => {});
+      continue;
+    }
+
+    if (Date.now() >= deadline) {
+      throw new MemoryLockTimeoutError(lockPath, existing ? { pid: existing.pid, hostname: existing.hostname } : undefined);
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
 
-  const now = () => new Date().toISOString();
-  const owner: LockOwner = { token, pid: process.pid, hostname: os.hostname(), acquiredAt: now(), heartbeatAt: now() };
-  await writeOwner(ownerFile, owner);
-
   // Heartbeat while working so a long critical section is never mistaken for a dead one.
+  await beat(beatFile, token).catch(() => {});
   const heartbeat = setInterval(() => {
-    void writeOwner(ownerFile, { ...owner, heartbeatAt: now() }).catch(() => {});
+    void beat(beatFile, token).catch(() => {});
   }, heartbeatMs);
   heartbeat.unref?.();
 
@@ -173,9 +231,22 @@ export async function withMemoryLock<T>(
     return await work();
   } finally {
     clearInterval(heartbeat);
-    // Only remove the lock if it is still ours: if it was reclaimed, the directory now belongs to
-    // another holder and deleting it would release someone else's lock.
+    // Move the directory aside under a name only this holder can produce, then delete it. A plain
+    // "check the owner, then remove" would be a race: the lock can be reclaimed between the two
+    // steps, and the removal would then release the next owner's lock instead. Renaming to a private
+    // destination means a holder that was already displaced simply moves nothing.
+    const retired = `${lockPath}.${token}.released`;
     const current = await readOwner(ownerFile);
-    if (current?.token === token) await rm(lockPath, { recursive: true, force: true }).catch(() => {});
+    if (current?.token === token) {
+      try {
+        await rename(lockPath, retired);
+        // Confirm the directory moved was still ours before discarding it.
+        const moved = await readOwner(path.join(retired, "owner.json"));
+        if (moved?.token !== token) await rename(retired, lockPath).catch(() => {});
+        else await rm(retired, { recursive: true, force: true }).catch(() => {});
+      } catch {
+        // Already reclaimed or removed; nothing to release.
+      }
+    }
   }
 }

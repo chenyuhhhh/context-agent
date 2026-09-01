@@ -28,23 +28,17 @@ const distStore = path.resolve("dist/memory/memory-store.js");
 const distLock = path.resolve("dist/memory/memory-lock.js");
 
 /**
- * Ensure the built output these child processes import exists.
+ * Build the output these child processes import.
  *
- * `npm run verify` runs tests before build, so a clean checkout has no `dist`. Skipping quietly in
- * that case would report three passing tests that never started a process — so the build is made a
- * precondition and its absence is an error, not a silent pass.
+ * `npm run verify` runs tests before build, so a clean checkout has no `dist` and an existing one is
+ * from the previous run — stale by exactly the change under test. Skipping quietly would report
+ * passing tests that never started a process, and reusing a stale `dist` would verify the old
+ * implementation, so the build is always refreshed once per run.
  */
 let buildReady: Promise<void> | undefined;
 async function requireBuild(): Promise<void> {
   buildReady ??= (async () => {
-    try {
-      await readFile(distStore);
-      await readFile(distLock);
-      return;
-    } catch {
-      // Not built yet.
-    }
-    await run("npm", ["run", "build"], { timeout: 180_000 });
+    await run("npm", ["run", "build"], { timeout: 300_000 });
     await readFile(distStore);
     await readFile(distLock);
   })();

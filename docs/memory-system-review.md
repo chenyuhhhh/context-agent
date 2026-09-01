@@ -4,13 +4,14 @@
 - 对比分支：`main`
 - 首轮审查提交：`051ebe0`
 - 第二轮复审提交：`04b5755`
-- 当前复审提交：`3d572e1`
+- 第三轮复审提交：`3d572e1`
+- 第四轮修复提交：`f000340`
+- 当前复审提交：`4f1e4c2`
 - 本轮主要提交：
-  - `c1532de`：修复第二轮审查问题
-  - `d6ad992`：统一 Memory 不确定性术语
-  - `ef21f4e`：增加 Product Runtime Memory 集成测试
-  - `3d572e1`：记录 shutdown drain 与集成测试
-- 当前结论：Markdown Memory 方向和“不恢复 project source fingerprint/stale”的决定继续成立；上一轮三个 P0 大部分已处理，但当前仍存在 Consolidation 期间 Session Note 更新丢失，以及活 owner 的 Memory Lock 被按年龄夺走两个 P0，不建议直接合并发布。
+  - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
+  - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
+  - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
+- 当前结论：前两轮的数据丢失、活 PID 回收和取消消费问题已经关闭，但死 owner 回收仍有多等待者竞态，可再次破坏互斥；并发 Trust 更新也可撤销用户刚完成的 revoke。当前仍有两个 P0，不建议直接合并发布。本文末尾的第五轮复审结论取代前文基于 `3d572e1` 的历史结论。
 
 ## 验证情况
 
@@ -465,7 +466,76 @@ sessions/<date>-<sid>.md
 - Product Runtime Session 1 → Session 2 recall 继续通过；
 - Evaluation Trial 继续不产生长期 Memory 状态。
 
-# 最终结论
+# 第五轮复审：`4f1e4c2`
+
+## 已确认关闭
+
+- Consolidation 提交会在同一 Memory Lock 内重新校验 `MEMORY.md` 与所有 Session Note hash；模型调用期间追加 Note 会返回 conflict，不再删除新内容。
+- 本机 owner PID 仍存活时不再按 heartbeat age 回收，release 会校验 owner token。
+- abort 不再作为空文本返回；Consolidation cancelled 路径不修改 Memory、Notes 或 declined state，Flush 也不推进消费进度。
+- 32K Consolidation framing、partial `NO_REPLY`、malformed response、scaffold Lock 和 shutdown abort 后的短暂 settle 均已有实现和回归测试。
+- 动态 Trust 集成测试已经精确匹配 `instruction:AGENTS.md`，不再被用户输入自身的 instruction authority 误导。
+- 干净 checkout 缺少 `dist` 时，多进程测试会先构建并真实启动子进程，不再静默 return。
+
+## 当前验证
+
+```text
+git diff --check                                           通过
+npm run verify                                             通过
+TypeScript typecheck / build                               通过
+13 个测试文件、111 个测试                                  通过
+npm run clean && npx vitest run test/memory-multiprocess.test.ts
+                                                            3 个测试真实运行并通过，约 9.6 秒
+```
+
+本轮没有重新执行需要凭据和付费模型调用的 `npm run smoke:memory`。`PROGRESS.md` 中的 smoke 记录来自实现阶段，不是本次复审重新产生的证据。
+
+## P0-1：多个等待者同时回收 dead owner 时仍可破坏互斥
+
+涉及 `src/memory/memory-lock.ts:143-164`。
+
+当前等待者先读取 owner，再执行无条件 recursive `rm(lockPath)`。这不是针对已读取 token 的 compare-and-swap。多个进程同时看到同一个 dead owner 时，较迟完成的 `rm` 可以删除另一个等待者刚创建的新 Lock：
+
+```text
+A、B 同时读取 dead owner T
+A 删除旧目录并重新 mkdir
+B 的延迟 rm 删除 A 的新目录
+B 或 C 重新获得目录
+A、B 同时进入 work，或 A 在 writeOwner rename 时收到 ENOENT
+```
+
+当前 build 的真实子进程定点压测已同时复现两种结果：
+
+- 30 个竞争者中有调用在 `writeOwner()` 的 rename 处因 Lock 目录被另一 reaper 删除而报 `ENOENT`；
+- 40 个竞争者回收同一 dead owner 时，两个 150ms 同步临界区发生重叠（一次试验中前两个区间分别为 `2954–3104` 与 `2966–3116`，并有一个进程失败）。
+
+现有测试只覆盖一个 crasher 后接一个 waiter，没有覆盖多个 waiter 同时回收，因此无法发现该竞态。不能继续把当前目录锁描述为“实际上互斥”。修复应使用具备 crash-release/所有权原语的锁实现，或增加写入者校验的 fencing 语义；仅在 `rm` 前再次读取 token 仍是 TOCTOU。
+
+## P0-2：并发 Trust 更新可以撤销用户刚完成的 revoke
+
+涉及 `src/app-shell/trust.ts:58-69`。
+
+`setTrusted()` 在实例缓存上做 read-modify-write，没有跨进程锁，也不是原子合并。两个 Runtime 共用同一 `trust.json` 时，一个进程 revoke 项目 X，另一个进程 grant 项目 Y，可以由后写者把其旧快照中的 X 再写回。当前 build 连续 10 次定点试验均得到：
+
+```json
+{ "trusted": ["/x", "/y"] }
+```
+
+即 `/x` 的 revoke 丢失。Trust 决定项目文件能否获得 instruction authority，这属于安全边界，不是普通的最终一致性问题。应在跨进程临界区内重新读取、修改并原子 rename；缓存失效策略也不能只依赖可能具有粗粒度的 mtime。
+
+## P1-1：多进程测试可能运行过期的 `dist`
+
+`test/memory-multiprocess.test.ts:38-50` 只检查两个构建产物是否存在。如果工作区保留上一次提交的 `dist`，`npm run verify` 会先运行测试、最后才 build，因此子进程测试的是旧实现，却仍报告当前源码通过。应把 build 放到 test 前，或让 fixture 确定构建产物与当前源码一致；“存在即复用”不足以证明测试有效。
+
+## P1-2：超长 Consolidation 输出仍可能以截断片段提交
+
+`consolidateMemory()` 先 `truncate(..., MAX_CONSOLIDATION_OUTPUT_CHARS)`，再只检查截断内容中是否存在任意 `##`。一个以合法 section 开头、但超过上限的回答会被截断到半句，随后替换完整 `MEMORY.md` 并删除已消费 Notes。上一轮提出的“输出不是 partial response”尚未真正关闭。更安全的处理是对超限响应返回 failed/rejected 并保留 Notes，或使用可验证的完整 framing，而不是静默截断后提交。
+
+## 第五轮合并结论
+
+Markdown Memory 方向和不恢复 project source fingerprint/stale 的决定继续成立；`dc7157d` 与 `f000340` 也确实关闭了上一轮两个直接数据消费 P0。但 dead-owner cleanup 仍可让两个真实进程同时进入临界区，且 Trust revoke 可被并发更新复活。在两个新 P0 修复并增加对应多进程回归测试之前，不建议合并到 `main` 或发布。
+
+# 第三轮最终结论（历史）
 
 本轮修改显著改善了 Memory 系统：Consolidation 与 `remember` 已有凭据边界，超长 Note 尾部得到保留，Flush 请求开始排队，usage 可归属，Trust 动态生效，不确定性说明进入 Context Packet，并增加了真实 Product Runtime recall 测试。
 
