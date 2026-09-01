@@ -1303,3 +1303,135 @@ describe("Consumption offsets", () => {
     expect(await store.readDeclined()).not.toContain(stem);
   });
 });
+
+describe("Append log consumption", () => {
+  it("folds in only the part of the append log the model actually read", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    // Far past the input budget, so the tail cannot reach the model.
+    await store.appendMemory("workspace", `## Bulk\n${"x".repeat(60_000)}\n## Tail\n- must survive`);
+    const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+
+    let sent = "";
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async (_system, user) => { sent = user; return "## Merged\n- output"; },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(sent).not.toContain("must survive");
+    // Treating the whole log as folded in would discard content no model ever saw.
+    expect(await store.readConsumed("__appends__")).toBeLessThan(await store.appendedLength());
+    expect(await store.readCurated("workspace")).toContain("must survive");
+  });
+
+  it("still consolidates notes when the append backlog is large", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", `## Bulk\n${"x".repeat(60_000)}`);
+    const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
+    const old = Date.now() - 3_600_000;
+    await utimes(path.join(store.sessionsDir, `${stem}.md`), new Date(old), new Date(old));
+
+    const outcome = await consolidateMemory({
+      store,
+      config: { enabled: true, minHoursSinceLast: 0, minSessionsSinceLast: 1 },
+      complete: async () => "## Merged\n- output",
+    });
+
+    // A large backlog must not crowd out the notes the pass exists to consume.
+    expect(outcome.status).toBe("completed");
+    expect(await store.readConsumed(stem)).toBeGreaterThan(0);
+  });
+});
+
+describe("Consolidation generations", () => {
+  it("lets only one of two duplicate runs publish", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const expectedHash = await store.consolidatedHash();
+
+    // The advisory lock permits duplicates, so the commit itself must decide the winner.
+    const [first, second] = await Promise.all([
+      store.commitConsolidation({
+        now: Date.now(), memory: { content: "## A\n- from A", expectedHash },
+        expectedNoteHashes: {}, recordConsolidation: true,
+      }),
+      store.commitConsolidation({
+        now: Date.now(), memory: { content: "## B\n- from B", expectedHash },
+        expectedNoteHashes: {}, recordConsolidation: true,
+      }),
+    ]);
+
+    expect([first, second].filter((result) => result === "committed")).toHaveLength(1);
+    expect([first, second].filter((result) => result === "conflict")).toHaveLength(1);
+  });
+});
+
+describe("Forgetting memory", () => {
+  it("removes everything the content could come back from", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "## Folded\n- old knowledge");
+    await store.writeSessionNote("s1", "## Notes\n- pending too");
+    await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Folded\n- old knowledge", expectedHash: await store.consolidatedHash() },
+      foldedAppendsThrough: await store.appendedLength(),
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    await store.forget("workspace");
+
+    // Consolidated knowledge, pending notes, and the offsets that would hide new writes must all go.
+    expect(await store.readCurated("workspace")).toBe("");
+    expect(await store.listSessionNotes()).toHaveLength(0);
+    await store.appendMemory("workspace", "## New\n- written after forgetting");
+    expect(await store.readCurated("workspace")).toContain("written after forgetting");
+  });
+});
+
+describe("Consumption offset validity", () => {
+  it("resets when the file it was measured against is replaced", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const stem = await store.writeSessionNote("s1", "## First\n- consumed content");
+    const pending = (await store.listSessionNotes())[0]!;
+    await store.markConsumed(stem, pending.consumedThrough + pending.content.length);
+    expect(await store.readConsumed(stem)).toBeGreaterThan(0);
+
+    // A user replaces the note; the old offset would otherwise slice into unrelated content.
+    await writeFile(path.join(store.sessionsDir, `${stem}.md`), "## Fresh\n- brand new\n");
+    expect(await store.readConsumed(stem)).toBe(0);
+    expect((await store.listSessionNotes())[0]!.content).toContain("brand new");
+  });
+
+  it("dates curated memory by whichever of its files is newer", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "## Base\n- appended");
+    const old = new Date(Date.now() - 7 * 86_400_000);
+    await utimes(store.memoryFile("workspace"), old, old);
+
+    await store.commitConsolidation({
+      now: Date.now(),
+      memory: { content: "## Merged\n- consolidated just now", expectedHash: await store.consolidatedHash() },
+      expectedNoteHashes: {},
+      recordConsolidation: true,
+    });
+
+    // Scoring by the append log alone would make a freshly consolidated document look a week old.
+    const document = await store.readCuratedDocument("workspace");
+    expect(Date.now() - Date.parse(document!.modifiedAt)).toBeLessThan(60_000);
+  });
+});

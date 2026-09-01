@@ -136,6 +136,14 @@ export class MemoryStore {
   /** Where consolidation writes. Only ever replaced, never appended to. */
   get consolidatedFile(): string { return path.join(this.workspaceDir, "CONSOLIDATED.md"); }
 
+  /**
+   * Published consolidation generations, each named for the document it succeeds.
+   *
+   * Creating one exclusively is what decides a race between duplicate runs, and a loser's output is
+   * kept here rather than discarded, so no work disappears without a trace.
+   */
+  get generationsDir(): string { return path.join(this.workspaceDir, "generations"); }
+
   /** Create the directories memory lives in. Documents appear when something is first written. */
   async ensureScaffold(): Promise<void> {
     await mkdir(this.workspaceDir, { recursive: true });
@@ -168,7 +176,18 @@ export class MemoryStore {
 
   /** Hash of the consolidated document, for a commit to check it has not moved underneath. */
   async consolidatedHash(): Promise<string> {
-    return contentHash((await readFile(this.consolidatedFile, "utf8").catch(() => "")).trim());
+    return contentHash((await this.readConsolidated()).trim());
+  }
+
+  async readConsolidated(): Promise<string> {
+    return (await readFile(this.consolidatedFile, "utf8").catch(() => "")).trim();
+  }
+
+  /** Append-log text not yet folded into the consolidated document, with its absolute start. */
+  async readPendingAppends(): Promise<{ content: string; from: number }> {
+    const raw = await this.readMemory("workspace");
+    const from = await this.readConsumed(APPENDS_STEM);
+    return { content: raw.slice(from), from };
   }
 
   /** Length of the append log, so a commit can record how much of it it folded in. */
@@ -185,12 +204,18 @@ export class MemoryStore {
   async readCuratedDocument(scope: MemoryScope): Promise<{ content: string; modifiedAt: string } | undefined> {
     const content = await this.readCurated(scope);
     if (!content) return undefined;
-    let modifiedAt = new Date().toISOString();
-    try {
-      modifiedAt = new Date((await stat(this.memoryFile(scope))).mtimeMs).toISOString();
-    } catch {
-      // Fall back to now; the document exists, so this only affects freshness scoring.
+    // The document a reader sees is assembled from up to two files, so its age is the newer of
+    // them: scoring by the append log alone would make a freshly consolidated document look stale,
+    // and an absent log would make an old one look new every turn.
+    let newest = 0;
+    for (const file of scope === "global" ? [this.memoryFile(scope)] : [this.memoryFile(scope), this.consolidatedFile]) {
+      try {
+        newest = Math.max(newest, (await stat(file)).mtimeMs);
+      } catch {
+        continue;
+      }
     }
+    const modifiedAt = new Date(newest > 0 ? newest : Date.now()).toISOString();
     return { content, modifiedAt };
   }
 
@@ -226,6 +251,24 @@ export class MemoryStore {
    * including the tempting one of rewriting the file to strip a placeholder header first, which is
    * why memory documents have no placeholder at all.
    */
+  /**
+   * Erase a scope's memory.
+   *
+   * Clearing the append log alone would leave the consolidated document readable, leave session
+   * notes to be folded back in, and leave a consumed offset that hides everything written next. A
+   * user-visible forget has to remove every place the content can come back from.
+   */
+  async forget(scope: MemoryScope): Promise<void> {
+    await rm(this.memoryFile(scope), { force: true }).catch(() => {});
+    if (scope === "global") return;
+    await rm(this.consolidatedFile, { force: true }).catch(() => {});
+    await rm(this.generationsDir, { recursive: true, force: true }).catch(() => {});
+    await rm(this.sessionsDir, { recursive: true, force: true }).catch(() => {});
+    await rm(this.consumedDir, { recursive: true, force: true }).catch(() => {});
+    await rm(this.declinedDir, { recursive: true, force: true }).catch(() => {});
+    await rm(this.statePath, { force: true }).catch(() => {});
+  }
+
   async appendMemory(scope: MemoryScope, content: string): Promise<void> {
     const file = this.memoryFile(scope);
     await mkdir(path.dirname(file), { recursive: true });
@@ -249,17 +292,40 @@ export class MemoryStore {
    * append that lands during a commit is simply beyond the recorded offset and consumed next time.
    */
   async readConsumed(stem: string): Promise<number> {
+    let through = 0;
+    let recordedPrefix: string | undefined;
     try {
-      const parsed = JSON.parse(await readFile(this.#consumedMarker(stem), "utf8")) as { through?: number };
-      return typeof parsed?.through === "number" ? parsed.through : 0;
+      const parsed = JSON.parse(await readFile(this.#consumedMarker(stem), "utf8")) as
+        { through?: number; prefix?: string };
+      if (typeof parsed?.through !== "number") return 0;
+      through = parsed.through;
+      recordedPrefix = typeof parsed.prefix === "string" ? parsed.prefix : undefined;
     } catch {
       return 0;
     }
+    if (through === 0) return 0;
+
+    // An offset only means anything against the file it was measured on. If that file was deleted,
+    // truncated, or recreated under the same session id, the offset would slice into unrelated
+    // content and hide all of it, so it resets instead.
+    const raw = await this.#rawForStem(stem);
+    if (raw === undefined || raw.length < through) return 0;
+    if (recordedPrefix !== undefined && contentHash(raw.slice(0, through)) !== recordedPrefix) return 0;
+    return through;
   }
 
   async markConsumed(stem: string, through: number): Promise<void> {
     await mkdir(this.consumedDir, { recursive: true });
-    await writeFileAtomic(this.#consumedMarker(stem), `${JSON.stringify({ stem, through })}\n`);
+    const raw = await this.#rawForStem(stem);
+    const prefix = raw === undefined ? undefined : contentHash(raw.slice(0, through));
+    await writeFileAtomic(this.#consumedMarker(stem),
+      `${JSON.stringify({ stem, through, ...(prefix ? { prefix } : {}) })}\n`);
+  }
+
+  /** The file an offset for `stem` is measured against. */
+  async #rawForStem(stem: string): Promise<string | undefined> {
+    if (stem === APPENDS_STEM) return this.readMemory("workspace");
+    return readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8").catch(() => undefined);
   }
 
   async writeSessionNote(sessionId: string, content: string): Promise<string> {
@@ -342,10 +408,30 @@ export class MemoryStore {
       // rename is not a compare-and-swap, so an append landing between them is silently discarded.
       // Splitting the two means consolidation replaces only what it owns, and appends are never in
       // the path it overwrites.
+      //
+      // Two consolidations replacing it, though, still need an actual compare-and-swap: the advisory
+      // lock permits duplicates, and check-then-rename lets both commit and the loser's work vanish
+      // with no note left to retry from. Publishing each generation under a name derived from the
+      // content it replaces makes the exclusive create the decision — only one writer can create the
+      // successor to a given generation.
+      await mkdir(this.generationsDir, { recursive: true });
+      const successor = path.join(this.generationsDir, `${commit.memory.expectedHash.slice(0, 32)}.md`);
+      const handle = await open(successor, "wx", 0o600).catch(() => undefined);
+      if (!handle) return "conflict";
+      try {
+        await handle.writeFile(`${commit.memory.content.trim()}\n`, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+
       const file = this.consolidatedFile;
       await mkdir(path.dirname(file), { recursive: true });
-      const current = await readFile(file, "utf8").catch(() => "");
-      if (contentHash(current.trim()) !== commit.memory.expectedHash) return "conflict";
+      const current = await this.readConsolidated();
+      if (contentHash(current) !== commit.memory.expectedHash) {
+        // Lost after all; the generation file stays as the record of this attempt.
+        return "conflict";
+      }
       await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
       // Everything consolidation folded in came from notes, so the appends it summarized can be
       // retired; anything appended since simply stays.

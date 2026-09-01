@@ -180,8 +180,10 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               `sessions:  ${memory.sessionsDir}`].join("\n");
           } else if (action === "forget") {
             const scope = rest[0] === "global" ? "global" : "workspace";
-            await memory.writeMemory(scope, "");
-            output = `Cleared ${scope} memory.`;
+            await memory.forget(scope);
+            output = scope === "global"
+              ? "Cleared global memory."
+              : "Cleared workspace memory, including consolidated knowledge and pending session notes.";
           } else if (action === "export") {
             await mkdir(options.exportsDirectory, { recursive: true, mode: 0o700 });
             const file = path.join(options.exportsDirectory, `memory-${Date.now()}.md`);

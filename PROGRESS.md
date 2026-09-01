@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 20 第九轮复审）
+> 最后更新：2026-09-01（阶段 21 第十轮复审）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–19 已完成，阶段 20 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Session Note offset 方向可保留，但 curated check-then-rename 仍丢 append，重复 Consolidation 还会重复累加相对 offset，修复前不合并发布。
+**阶段 1–20 已完成，阶段 21 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。两文件拆分与 absolute Note offset 可保留，但超预算 append 被过度消费、duplicate generation 双提交和 workspace forget 失效三个 P0 修复前不合并发布。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -28,7 +28,8 @@
 | 17 | 第五轮复审修复：dead-owner 回收、Trust 并发、输出完整性 | ✅ 已被阶段 18 取代 |
 | 18 | 按参考实现重构：append-only Memory 与 best-effort Consolidation Lock | ✅ 已被阶段 19 取代 |
 | 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ✅ 已被阶段 20 取代 |
-| 20 | 第八轮复审修复：Session Note consumed offset | ⚠️ 第九轮复审重开 |
+| 20 | 第八轮复审修复：Session Note consumed offset | ✅ 已被阶段 21 取代 |
+| 21 | 第九轮复审修复：append/consolidated 拆分与 absolute offset | ⚠️ 第十轮复审重开 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -803,7 +804,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 21：第九轮复审修复
 
-**状态：已完成**
+**状态：第十轮复审重开**
+
+第十轮复审确认 append/consolidated 两文件拆分、absolute Note offset、legacy migration 与 partial separator 已修复前轮问题，但 append log 仍以文件总长度而非实际送模范围推进 consumed offset，25K tail 可在未进入模型时永久消失；两个 duplicate Consolidation 仍会同时替换 `CONSOLIDATED.md` 并消费 Notes；`/memory forget workspace` 只清 append log，旧 consolidated/pending state 保留且旧 offset 会隐藏新 append。完整证据见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第十轮复审。
 
 两个 P0 与两个 P1 均已在当前 build 上复现。
 

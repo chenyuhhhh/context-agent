@@ -103,6 +103,8 @@ export interface ConsolidationMessage {
   /** Absolute offsets read from each note: where reading began and ended, by stem. */
   consumedFrom: Record<string, number>;
   consumedTo: Record<string, number>;
+  /** Absolute offset in the append log this message actually read to, when any was included. */
+  appendsTo?: number;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -146,6 +148,8 @@ function splitAt(content: string, limit: number): { head: string; tail: string }
 export function buildConsolidationMessage(
   notes: readonly SessionNote[],
   existingMemory?: string,
+  /** Pending append-log text, and where in the log it starts. */
+  appends?: { content: string; from: number },
 ): ConsolidationMessage | undefined {
   const parts: string[] = [];
   const processedStems: string[] = [];
@@ -164,6 +168,23 @@ export function buildConsolidationMessage(
     const part = `--- Existing memory document ---\n${existing}`;
     parts.push(part);
     used += part.length;
+  }
+
+  // Pending appends are budgeted and reported as an exact absolute range, exactly like notes. The
+  // caller must never treat the whole log as folded in: whatever did not fit was not read. They are
+  // also capped at a share of the budget, so a large append backlog cannot crowd out the notes this
+  // pass exists to consume.
+  let appendsTo: number | undefined;
+  if (appends && appends.content.trim()) {
+    const frame = "--- Pending appends ---\n";
+    const share = Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 3);
+    const room = Math.min(share, MAX_CONSOLIDATION_INPUT_CHARS - used - frame.length - (parts.length > 0 ? separator.length : 0));
+    if (room > 0) {
+      const included = truncate(appends.content, room);
+      parts.push(`${frame}${included}`);
+      used += included.length + frame.length + (parts.length > 1 ? separator.length : 0);
+      appendsTo = appends.from + included.length;
+    }
   }
 
   let partial: ConsolidationMessage["partial"];
@@ -203,7 +224,8 @@ export function buildConsolidationMessage(
 
   if (processedStems.length === 0 && !partial) return undefined;
   const content = parts.join(separator);
-  return { content, processedStems, noteHashes, consumedFrom, consumedTo, ...(partial ? { partial } : {}) };
+  return { content, processedStems, noteHashes, consumedFrom, consumedTo,
+    ...(appendsTo !== undefined ? { appendsTo } : {}), ...(partial ? { partial } : {}) };
 }
 
 /** Usage is reported for every outcome that reached the model, including failures. */
@@ -243,12 +265,12 @@ export async function consolidateMemory(options: {
   if (!gate.proceed) return { status: "skipped", reason: gate.reason };
 
   const existingRaw = await options.store.readMemory("workspace");
-  // Consolidation replaces only the document it owns; the append log is separate and is recorded as
-  // folded-in rather than overwritten.
+  // Consolidation replaces only the document it owns; the append log is separate and only the part
+  // actually placed in the message is recorded as folded in.
   const baseHash = await options.store.consolidatedHash();
-  const appendedLength = await options.store.appendedLength();
-  const existing = await options.store.readCurated("workspace");
-  const message = buildConsolidationMessage(gate.notes, existing);
+  const consolidated = await options.store.readConsolidated();
+  const appends = await options.store.readPendingAppends();
+  const message = buildConsolidationMessage(gate.notes, consolidated, appends);
   if (!message) return { status: "skipped", reason: "no readable sessions" };
 
   // Session notes are already scrubbed when flush writes them, but curated memory can be hand
@@ -327,7 +349,7 @@ export async function consolidateMemory(options: {
   const committed = await options.store.commitConsolidation({
     now,
     memory: { content, expectedHash: baseHash },
-    foldedAppendsThrough: appendedLength,
+    ...(message.appendsTo !== undefined ? { foldedAppendsThrough: message.appendsTo } : {}),
     expectedNoteHashes: message.noteHashes,
     consumedFrom: message.consumedFrom,
     consumedTo: message.consumedTo,

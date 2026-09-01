@@ -10,12 +10,13 @@
 - 第六轮替代实现：`5a44783`
 - 第七轮修复提交：`bbc8af4`
 - 第八轮修复提交：`da7bda6`
-- 当前复审提交：`cddfd03`
+- 第九轮修复提交：`e517eb7`
+- 当前复审提交：`1274baa`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：Session Note 改为 append-only + consumed offset 后不再 rename/delete writer inode，关闭了上一轮 claim/crash P0；但 curated `MEMORY.md` 仍是 hash-check 后 atomic rename，确定性覆盖 check 后 append，且两个允许重复的 Consolidation 会把同一相对 consumed length 累加两次并跳过未处理 Note。当前仍有两个数据丢失 P0，不建议直接合并发布。本文末尾的第九轮复审结论取代前文历史结论。
+- 当前结论：拆分 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`、absolute Note offsets、legacy migration 和 partial offset 均是有效修复；但当前会把未送入模型的超预算 append tail 全部标记 consumed，best-effort duplicate Consolidation 仍可同时替换 consolidated generation 并消费 Notes，且 `/memory forget workspace` 既不删除 consolidated/pending Notes 又会用旧 offset 隐藏后续新 append。当前仍有三个 P0，不建议直接合并发布。本文末尾的第十轮复审结论取代前文历史结论。
 
 ## 验证情况
 
@@ -782,6 +783,65 @@ build             通过
 ## 第九轮合并结论
 
 offset 模型是上一轮 rename claim 的实质改进，可以保留；但 offset 必须是绝对且幂等的，curated document 也必须停止同时承担 append target 与 replace target。两个 P0 修复前不建议合并或发布。
+
+# 第十轮复审：`1274baa`
+
+## 已确认关闭
+
+- 用户/remember append 与 Consolidation replacement 已分到 `MEMORY.md`、`CONSOLIDATED.md` 两个文件，普通 append 不再被 curated rename 直接覆盖。
+- Session Note consumption 使用 absolute from/to；顺序重复提交同一 target 不再重复前进。
+- Legacy declined 在 clear 前迁移，新增内容不再被旧 verdict 复活。
+- 已消费 Note 后的 separator 通过移动起始 offset 跳过，partial hash 与 commit slice 对齐。
+- `npm run verify` 通过：13 个测试文件、129 个测试通过。
+
+## P0-1：超预算 append tail 未进入模型却被全部标记 consumed
+
+涉及 `src/memory/consolidate.ts:159-206,235-255,329-336` 与 `src/memory/memory-store.ts:344-356`。
+
+`readCurated()` 把 consolidated document 与全部 pending append 组合成一个字符串；`buildConsolidationMessage()` 最多只放入其中前 16K 左右，却没有返回 append log 实际送入模型的 absolute range。调用方仍把模型调用前的 `appendedLength()` 整体作为 `foldedAppendsThrough`，commit 随后把整个 append log 标为 consumed。
+
+当前 build 已确定性复现：写入约 25K explicit append，并在尾部放置 `TAIL-MUST-SURVIVE`。Consolidation 输入不包含该 tail，但返回 completed 后 `__appends__` offset 从 0 直接变为 25031，`readCurated()` 中 tail 永久消失。
+
+Append log 必须像 Session Notes 一样独立建模：传入模型的 exact `appendsFrom/appendsTo/hash` 由 message builder 返回，提交只推进到实际读取的 absolute target。不能用文件 snapshot 总长度代表模型消费范围。
+
+## P0-2：两个 duplicate Consolidation 仍可同时提交不同 generation
+
+`CONSOLIDATED.md` 仍是“读取 hash → atomic rename”，不是 CAS。建议锁明确允许两个 caller 都进入；二者可同时读到相同 old hash、分别写入不同合法模型输出、都返回 committed，并把同一 Notes 标为 consumed。当前 build 连续 5 次均复现双 committed，最终文档在 A/B 之间非确定地 last-writer-wins；未被最终 winner 保留的事实已经没有 pending Note 可重试。
+
+拆分 append/replacement 文件只关闭 append-vs-replace 竞争，没有关闭 replace-vs-replace。需要 immutable generation publish + winner/branch 可恢复规则，或最终 commit 的真正 CAS/事务。若继续允许 duplicate run，提交协议本身必须保留 loser 输出及其输入，不能依赖模型结果“等价”。
+
+## P0-3：`/memory forget workspace` 没有清除 workspace memory，并隐藏后续 append
+
+命令仍调用 `writeMemory("workspace", "")`，只清空 append log：
+
+- `CONSOLIDATED.md` 保留，因此用户执行 forget 后仍能读到旧 curated knowledge；
+- Session Notes 与 consumed/declined state 保留，之后可把旧内容再次归并回来；
+- `__appends__` consumed offset 不重置。清空 log 后写入较短的新 append，`readCurated()` 从旧 offset slice，新内容不可见。
+
+当前 build 复现结果：forget 后仍显示 `## Folded - old`；随后写入 `## New - new`，offset 为 13、append log 长度 14，new 内容仍不可见。对用户可见的清除/遗忘属于数据治理边界，应由一个专用 `forget(scope)` 操作原子或可恢复地清理 consolidated、append log、相关 offsets，以及明确范围内的 pending Notes/declined state，而不是复用底层 `writeMemory()`。
+
+## P1-1：curated freshness 只读取 append log mtime
+
+`readCuratedDocument()` 仍以 `MEMORY.md` mtime 评分。只有 `CONSOLIDATED.md` 更新时，freshness 可能继续显示旧时间；若 append log 不存在则每次 fallback 到 now，使旧 consolidated memory 永远看起来新鲜。应使用两个组成文件的有效最大 mtime，或 generation 自身时间。
+
+## P1-2：消费 offset 缺少文件世代绑定
+
+Consumed marker 只记录数字。若用户删除/截断 Session Note，或同一 Session ID 重新创建文件，旧 offset 会从新文件中直接 slice，可能隐藏全部新内容。Marker 至少需要绑定 file generation/prefix hash，并在文件长度缩短或 generation 改变时安全重置为 0。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、129 个测试通过
+build             通过
+```
+
+本轮未重新运行付费 `npm run smoke:memory`。另外完成三项当前 build 定点复现：25K append tail 未送模却被消费、两个不同 Consolidation generation 双 committed、workspace forget 后旧内容仍在且新 append 被 offset 隐藏。
+
+## 第十轮合并结论
+
+两文件拆分和 absolute Note offset 是正确方向，但 append consumption、generation publish 与用户 forget 必须各自拥有明确且可恢复的协议。三个 P0 修复前不建议合并或发布。
 
 # 第三轮最终结论（历史）
 
