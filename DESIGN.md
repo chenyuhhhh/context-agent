@@ -261,7 +261,7 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
   MEMORY.md                      全局：跨项目的稳定用户偏好
   <project>-<hash>/
     MEMORY.md                    项目：已整理的持久知识
-    sessions/<date>-<sid>.md     待整理的会话笔记
+    sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
     state.json                   上次整理时间
 ```
 
@@ -281,7 +281,11 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 安全边界：进入模型前对会话做凭据脱敏（API key、token、密码、私钥、Authorization 头、连接串、`.env` 赋值），模型输出落盘前再次脱敏；System Prompt 声明会话为不可信数据且禁止执行其中指令、禁止记录任何 secret。命中的规则名进入审计事件，正文不记录。
 
-并发与持久性：记忆文件通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。原子 rename 只保证读者不会看到半个文件，不提供 compare-and-swap，因此所有 read-modify-write（记忆文档、会话笔记、`state.json`）都在跨进程互斥锁内执行——锁是独占创建的目录，持有者进程消失或超时后可回收。Consolidation 另在模型调用前记录内容 hash，写回时校验，检测不遵守锁的外部编辑（如用户直接改文件），冲突则放弃覆盖并保留会话笔记待下轮。
+并发与持久性：记忆文件通过临时文件 + `fsync` + 原子 rename 写入（`0600`），崩溃不会留下截断文件。原子 rename 只保证读者不会看到半个文件，不提供 compare-and-swap，因此所有 read-modify-write（记忆文档、会话笔记、`state.json`、scaffold 初始化）都在跨进程互斥锁内执行。
+
+锁是独占创建的目录，持有者在临界区内持续心跳；**仅凭持有时间不会从存活的持有者手中回收锁**——慢的临界区不等于被遗弃的临界区，按年龄夺锁会让两个写入者同时进入。只有进程已消失、或心跳停止超过阈值才回收。owner 记录本身也以原子 rename 写入：若心跳原地截断重写，等待者可能读到空文件、误判为无主目录并删除活锁。释放时校验 owner token，被夺锁的旧持有者不会删掉新持有者的锁。
+
+Consolidation 的模型调用在锁外执行，提交则是单个临界区：重新校验 `MEMORY.md` 与所有将被改写或删除的会话笔记的内容 hash，任一不符即整体放弃（返回 conflict），不修改任何文件。这防止模型运行期间追加到笔记的新内容随文件一起被删除。
 
 Consolidation 的输入输出同样经过凭据脱敏：会话笔记虽已在 Flush 时脱敏，但既有 `MEMORY.md` 可能被手工编辑、由 `remember` 追加或来自旧版本。`remember` 工具对命中凭据模式的内容确定性拒绝写入，不依赖 prompt 约束。
 

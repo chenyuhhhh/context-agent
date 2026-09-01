@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 14）
+> 最后更新：2026-09-01（阶段 15）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–14 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
+**阶段 1–15 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -23,6 +23,7 @@
 | 12 | 审查 P2 修复：指令文件优先级、Trust 命令、Flush 状态恢复 | ✅ 已完成 |
 | 13 | 复审修复：数据丢失、Consolidation 脱敏、跨进程互斥 | ✅ 已完成 |
 | 14 | Product Runtime 跨会话集成测试 | ✅ 已完成 |
+| 15 | 第三轮复审修复：原子提交、锁互斥性、输入硬上限 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -590,6 +591,45 @@ npm test              12 个测试文件、96 个测试通过（阶段 13 为 91
 npm run build         通过
 npm run verify        通过（连续 2 次）
 npm run smoke:memory  通过（gpt-5.6-luna 实测 16 项检查）
+```
+
+## 阶段 15：第三轮复审修复
+
+**状态：已完成**
+
+依据第三轮 [`docs/memory-system-review.md`](./docs/memory-system-review.md)（复审提交 `3d572e1`）修复其余全部 P0 与 P1。两个 P0 均由审查在当前 build 上定点复现，本阶段修复前后均已复现验证。
+
+已完成内容：
+
+- **P0-1 Consolidation 期间追加的内容被删除**：原流程读取会话笔记后释放全部锁、调用模型、再删除这些笔记，期间同一会话向笔记追加的内容会随文件一起消失；partial 笔记还会被调用前算出的 remainder 覆盖。改为单个原子提交：在同一临界区重新校验 `MEMORY.md` 与所有将被改写或删除的笔记的内容 hash，任一不符即整体放弃并返回 conflict，不修改任何文件；
+- **P0-2 锁会从存活持有者手中被夺走**：原实现仅凭 `age > staleAfterMs` 即回收，存活持有者会被挤出临界区。改为持有者心跳、存活的本机进程永不因年龄被夺锁、释放时校验 owner token；
+- **多进程测试发现的第三个缺陷**：心跳原地截断重写 `owner.json`，等待者可能读到空文件、误判为无主目录并删除活锁。8 次试验复现 1 次；owner 记录改为原子 rename 写入后，12 次试验零重叠。此缺陷同进程测试无法暴露；
+- **P1-1 32K 输入硬上限**：按实际 framed part（含 header、partial 标记与分隔符）精确计算预算，此前会产出 32038 字符；
+- **P1-2 partial 笔记的 `NO_REPLY` 进度**：declined 路径改为走同一原子提交，已读 head 计为已消费并写回 remainder，不再每次启动重复提交相同前缀并重复付费；
+- **P1-3 shutdown 真正取消**：为记忆后台任务建立独立 AbortController，drain 截止后显式 abort 而非仅停止等待；drain 预算改为固定 20 秒，不再继承 Shadow 的 headless drain（此前 headless 下实际可达 120 秒，与文档不符）；
+- **P1-4 scaffold 纳入锁**：两个 Runtime 同时启动时，迟到的 scaffold 不会覆盖另一进程刚写入的真实记忆；
+- **P1-5 Consolidation 输出结构校验**：无 `##` section 的响应按 failed 处理并保留笔记，不再用任意文本覆盖整个 `MEMORY.md`；
+- **测试缺口**：新增 [`test/memory-multiprocess.test.ts`](./test/memory-multiprocess.test.ts)，用真实子进程覆盖多进程并发 append、活持有者不被夺锁、持有者崩溃后恢复；原名为"loads a trusted project's instruction file"但只验证默认未信任的测试，改为真正执行同一 Runtime 内的 grant 与 revoke。
+
+P1-7（旧 SQLite 表删除）仍维持既有决定并保留为发布前确认项。
+
+主要文件：
+
+- [`src/memory/memory-lock.ts`](./src/memory/memory-lock.ts)
+- [`src/memory/memory-store.ts`](./src/memory/memory-store.ts)
+- [`src/memory/consolidate.ts`](./src/memory/consolidate.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+- [`test/memory-multiprocess.test.ts`](./test/memory-multiprocess.test.ts)
+
+验证记录：
+
+```text
+npm run typecheck     通过
+npm test              13 个测试文件、108 个测试通过（阶段 14 为 96）
+npm run build         通过
+npm run verify        通过（连续 3 次）
+npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
+多进程锁压测          12 次试验零临界区重叠（修复前 8 次试验重叠 1 次）
 ```
 
 ## 下一步
