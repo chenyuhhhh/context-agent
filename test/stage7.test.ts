@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EMPTY_USAGE } from "../src/agent-runtime/results.js";
-import { MemoryService } from "../src/memory/memory-service.js";
+import { MemoryStore } from "../src/memory/memory-store.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 import { EventLog } from "../src/observability/event-log.js";
 import { evaluateCompletion } from "../src/orchestration/completion-gate.js";
@@ -60,15 +60,17 @@ describe("observability and memory governance", () => {
     await expect(readFile(debugFile, "utf8")).rejects.toThrow();
   });
 
-  it("supports forget, guarded revalidation, and export", () => {
-    const store = new NodeSqliteStore(); const service = new MemoryService(store);
-    const memory = service.capture({ projectId: "p", sessionId: "s", taskId: "t", verifiedProjectEvidence: true, sourceFingerprints: { "a.ts": "one" }, draft: { kind: "project-fact", statement: "A durable fact", sourceRefs: [{ kind: "file", source: "a.ts" }] } }).memory!;
-    service.invalidateSource("a.ts", "two");
-    expect(() => service.revalidate(memory.id, { "a.ts": "two" })).toThrow(/not revalidated/);
-    expect(service.revalidate(memory.id, { "a.ts": "one" }).status).toBe("valid");
-    expect(service.export("p").memories).toHaveLength(1);
-    expect(service.forget(memory.id).status).toBe("rejected");
-    expect(service.recall("p", "durable fact")).toHaveLength(0);
-    store.close();
+  it("stores, clears, and exports markdown-backed memory", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    expect(await store.readCurated("workspace")).toBe("");
+    await store.appendMemory("workspace", "## Build\n- verify takes 40s");
+    await store.appendMemory("workspace", "## Gotchas\n- qemu fails under WSL");
+    const content = await store.readCurated("workspace");
+    expect(content).toContain("verify takes 40s");
+    expect(content).toContain("qemu fails under WSL");
+    await store.writeMemory("workspace", "");
+    expect(await store.readCurated("workspace")).toBe("");
   });
 });

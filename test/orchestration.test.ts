@@ -111,7 +111,7 @@ describe("Execution Lease", () => {
 
 const usage: UsageSummary = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 0 };
 const submission: RunSubmission = {
-  status: "completed", summary: "done", evidence: [], validation: [], workingNotes: [], memoryCandidates: [],
+  status: "completed", summary: "done", evidence: [], validation: [], workingNotes: [],
 };
 
 function controlledFactory(events: string[], releases: Map<string, () => void>): RunSessionFactory {

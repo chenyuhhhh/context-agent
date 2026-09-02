@@ -13,13 +13,26 @@ import { createPiRunSessionFactory } from "../agent-runtime/pi-session-factory.j
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
+import { TrustStore } from "./trust.js";
 import { KnowledgeIndex } from "../memory/knowledge-index.js";
-import { MemoryService } from "../memory/memory-service.js";
+import { MemoryStore } from "../memory/memory-store.js";
+import { MemoryRunner } from "../memory/memory-runner.js";
+import { createFlushExtension } from "../memory/flush-extension.js";
+import { consolidateMemory, MAX_GLOBAL_CHARS } from "../memory/consolidate.js";
+
+/** Consolidation runs in the background but must not outlive a session waiting to exit. */
+const CONSOLIDATION_TIMEOUT_MS = 120_000;
+
+/** Bound on work started by session_shutdown, so exiting cannot hang on a slow model. */
+const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
+
+/** Grace period for cancelled memory work to unwind after the shutdown abort. */
+const SHUTDOWN_SETTLE_TIMEOUT_MS = 2_000;
 import { createMemoryTools } from "../memory/memory-tools.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
 import { createEvaluationBindings, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS, type EvaluationModelConfiguration, type EvaluationVariant } from "../evaluation/config.js";
-import { featuresForVariant, type EvaluationFeatures } from "../evaluation/features.js";
+import { featuresForVariant, productFeatures, type EvaluationFeatures } from "../evaluation/features.js";
 import { createDelegationTools } from "../orchestration/delegation-tools.js";
 import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
 import { ExecutionLease } from "../orchestration/execution-lease.js";
@@ -54,6 +67,21 @@ export interface CreateProductRuntimeOptions {
     seed: number;
     models?: EvaluationModelConfiguration;
   };
+  /**
+   * Pre-built model runtime, for tests that drive the product with a scripted provider.
+   *
+   * Production always builds its own from the configured credential paths; supplying one here is the
+   * only way to exercise the assembled runtime without network access or real credentials.
+   */
+  modelRuntime?: ModelRuntime;
+  /**
+   * Override the model bound to memory extraction.
+   *
+   * Memory otherwise resolves a fixed provider and model, which a scripted test runtime does not
+   * have; without this a flush fails as "model unavailable" and the failure is only visible in the
+   * audit log.
+   */
+  memoryModel?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
 }
 
 export async function createProductRuntime(
@@ -69,17 +97,19 @@ export async function createProductRuntime(
   // The product runs its complete governed feature set by default; evaluation variants only subtract features.
   const runtimeFeatures: EvaluationFeatures = options.evaluation
     ? featuresForVariant(options.evaluation.variant)
-    : featuresForVariant("full");
+    : productFeatures();
   const shadowProfile = options.evaluation ? BENCHMARK_SHADOW_PROFILE : PRODUCT_SHADOW_PROFILE;
   const activeSandboxes = new Set<DockerIsolatedBackend>();
   const backgroundRuns = new Set<Promise<unknown>>();
+  /** Aborted once the runtime stops waiting, so memory work cannot outlive the session. */
+  const memoryShutdown = new AbortController();
   const trackBackground = <T>(promise: Promise<T>): Promise<T> => {
     backgroundRuns.add(promise);
     void promise.then(() => backgroundRuns.delete(promise), () => backgroundRuns.delete(promise));
     return promise;
   };
 
-  const modelRuntime = await ModelRuntime.create({
+  const modelRuntime = options.modelRuntime ?? await ModelRuntime.create({
     authPath: paths.authFile,
     modelsPath: paths.modelsFile,
     modelsStorePath: paths.modelsStoreFile,
@@ -132,10 +162,16 @@ export async function createProductRuntime(
     const shadowScheduler = new ShadowScheduler({ runner: shadowRunner, seed: options.evaluation?.seed,
       heartbeatProbability: shadowProfile.heartbeatProbability,
       evidenceActivationProbability: shadowProfile.evidenceActivationProbability });
+    const memoryStore = new MemoryStore(paths.memoryDir, effectiveCwd);
+    await memoryStore.ensureScaffold();
+    const trustStore = new TrustStore(paths.trustFile);
     const contextExtension = createProductContextExtension({
       projectId: effectiveCwd,
+      root: effectiveCwd,
+      trusted: () => trustStore.isTrusted(effectiveCwd),
       store: retrievalStore,
       knowledgeIndex,
+      memoryStore,
       includeMemory: runtimeFeatures.memory,
       state: uiState,
       onPacket: (packet) => { void eventLog.append({ category: "packet", type: "packet_built", projectId: effectiveCwd,
@@ -144,14 +180,33 @@ export async function createProductRuntime(
           excludedCount: packet.excluded.length, tokenEstimate: packet.budget.tokenEstimate, tokenBudget: packet.budget.tokenBudget } }); },
     });
     const productExtension = createProductExtension({ projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
-      store: retrievalStore, eventLog, exportsDirectory: `${paths.logsDir}/exports`, state: uiState,
+      store: retrievalStore, memoryStore, eventLog, exportsDirectory: `${paths.logsDir}/exports`, state: uiState,
       shadowProfile,
+      trust: {
+        root: effectiveCwd,
+        isTrusted: () => trustStore.isTrusted(effectiveCwd),
+        setTrusted: (trusted) => trustStore.setTrusted(effectiveCwd, trusted),
+      },
       onSessionShutdown: async () => {
         await runManager.cancelAll("session_replaced");
         if (sandbox) { await sandbox.stop(); activeSandboxes.delete(sandbox); }
       } });
+    const memoryModels = options.evaluation?.models ?? (options.evaluation ? OPENAI_CODEX_EVALUATION_MODELS : OPENAI_CODEX_PRODUCT_MODELS);
+    const memoryRunner = new MemoryRunner({
+      modelRuntime, binding: options.memoryModel ?? memoryModels.memory,
+      cwd: effectiveCwd, agentDir: paths.configDir,
+    });
     const extensionFactories = [
       ...(runtimeFeatures.gssc === false ? [] : [{ name: "context-agent-gssc", factory: contextExtension, hidden: true }]),
+      ...(runtimeFeatures.memory ? [{ name: "context-agent-memory-flush", hidden: true,
+        factory: createFlushExtension({
+          store: memoryStore, runner: memoryRunner, sessionId: sessionManager.getSessionId(),
+          track: trackBackground, signal: memoryShutdown.signal,
+          onFlush: (event) => { void eventLog.append({ category: "memory", type: "memory_flush",
+            projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
+            data: { status: event.status, chars: event.chars, trigger: event.trigger, usage: event.usage,
+              ...(event.redacted ? { redacted: event.redacted } : {}) } }); },
+        }) }] : []),
       { name: "context-agent-product", factory: productExtension, hidden: true },
       ...(runtimeFeatures.shadow ? [
         { name: "context-agent-evidence-review", factory: createEvidenceReviewExtension({
@@ -230,8 +285,7 @@ export async function createProductRuntime(
       },
     }) : [];
     const memoryTools = runtimeFeatures.memory ? createMemoryTools({
-      memory: new MemoryService(retrievalStore), store: retrievalStore,
-      projectId: effectiveCwd, sessionId: sessionManager.getSessionId(), taskId: () => activeTaskId,
+      store: memoryStore, projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
     }) : [];
     const tools = [...baseTools, ...delegationTools, ...memoryTools];
     let created;
@@ -250,6 +304,38 @@ export async function createProductRuntime(
       if (sandbox) { await sandbox.stop(true); activeSandboxes.delete(sandbox); }
       throw error;
     }
+    // Consolidation is a background maintenance pass; evaluation runs keep memory out of the loop
+    // entirely so trials stay independent and their usage stays attributable.
+    if (runtimeFeatures.memory && !options.evaluation) {
+      // Checked on startup, not only after a successful consolidation: global memory is only ever
+      // appended to, so a gated-out consolidation must not hide unbounded growth.
+      trackBackground(memoryStore.readCurated("global").then((content) => content.length > MAX_GLOBAL_CHARS
+        ? eventLog.append({ category: "memory", type: "memory_consolidation", projectId: effectiveCwd,
+            sessionId: sessionManager.getSessionId(), data: { status: "global_memory_oversized", chars: content.length } })
+        : undefined).catch(() => undefined));
+
+      const auditConsolidation = (data: Record<string, unknown>): Promise<unknown> => eventLog.append({
+        category: "memory", type: "memory_consolidation", projectId: effectiveCwd,
+        sessionId: sessionManager.getSessionId(), data,
+      });
+      trackBackground(consolidateMemory({
+        store: memoryStore,
+        complete: (systemPrompt, userMessage) =>
+          memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
+        onOversizedGlobal: (chars) => { void auditConsolidation({ status: "global_memory_oversized", chars }); },
+      }).then((outcome) => auditConsolidation({
+        status: outcome.status,
+        ...(outcome.status === "completed" ? { charsWritten: outcome.charsWritten, cleaned: outcome.cleanedStems.length,
+            ...(outcome.redacted ? { redacted: outcome.redacted } : {}) }
+          : outcome.status === "nothing-to-consolidate" ? { declined: outcome.declinedStems.length }
+          : { reason: outcome.reason }),
+        ...("usage" in outcome && outcome.usage ? { usage: outcome.usage } : {}),
+      }))
+        // A failure here must still be visible; only the audit write itself may be dropped.
+        .catch((error) => auditConsolidation({ status: "failed",
+          reason: error instanceof Error ? error.message : String(error) }).catch(() => undefined)));
+    }
+
     created.session.subscribe((event) => {
       if (event.type === "agent_start" && !activeTaskId) {
         activeTaskId = `${created.session.sessionId}:${++taskSequence}`;
@@ -311,7 +397,34 @@ export async function createProductRuntime(
         if (backgroundRuns.size === 0) break;
       }
       if (backgroundRuns.size > 0 && Date.now() >= deadline) await runtime.session.abort().catch(() => {});
+      // `dispose()` is what emits session_shutdown, so work started by that event -- the final memory
+      // flush above all -- is only scheduled here. Drain once more afterwards, or the flush that
+      // exists to catch a session ending early would be abandoned the moment it starts.
       await dispose();
+      if (backgroundRuns.size > 0) {
+        // A fixed budget regardless of the Shadow drain: this bounds shutdown, and the docs state
+        // this number. Waiting is not enough on its own, so anything still running is aborted after.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...backgroundRuns]),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS); }),
+          ]);
+        } finally { if (timer) clearTimeout(timer); }
+      }
+      // Cancel rather than merely stop waiting: an un-aborted flush would keep running against
+      // resources this function is about to close. Give the cancelled work a brief moment to settle
+      // so its abort path finishes before those resources go away.
+      memoryShutdown.abort();
+      if (backgroundRuns.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...backgroundRuns]),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS); }),
+          ]);
+        } finally { if (timer) clearTimeout(timer); }
+      }
     }
     finally {
       await Promise.all([...activeSandboxes].map((sandbox) => sandbox.stop(true)));

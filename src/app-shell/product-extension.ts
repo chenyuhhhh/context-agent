@@ -2,7 +2,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
-import { MemoryService } from "../memory/memory-service.js";
+import { MemoryStore } from "../memory/memory-store.js";
+import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { TaskPlan } from "../orchestration/task-plan.js";
@@ -20,10 +21,16 @@ export interface ProductExtensionOptions {
   projectId: string;
   sessionId: string;
   store: RetrievalStore;
+  memoryStore: MemoryStore;
   eventLog: EventLog;
   exportsDirectory: string;
   state: ProductUiState;
   shadowProfile?: { name: string; thinkingLevel: string; shadowTimeoutMs: number; headlessDrainTimeoutMs: number; maxInspectionCalls?: number };
+  trust?: {
+    root: string;
+    isTrusted: () => Promise<boolean>;
+    setTrusted: (trusted: boolean) => Promise<void>;
+  };
   onSessionShutdown?: () => Promise<void>;
 }
 
@@ -65,7 +72,7 @@ function rememberEvent(state: ProductUiState, event: ProductEvent): void {
 /** Product-owned slash commands, compact Guarded status UI, and metadata-only lifecycle logging. */
 export function createProductExtension(options: ProductExtensionOptions): ExtensionFactory {
   return (pi) => {
-    const memory = new MemoryService(options.store);
+    const memory = options.memoryStore;
     const record = async (event: Parameters<EventLog["append"]>[0]): Promise<void> => {
       const saved = await options.eventLog.append({ projectId: options.projectId, sessionId: options.sessionId, ...event });
       rememberEvent(options.state, saved);
@@ -107,32 +114,90 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         : "Safety mode: guarded\nHost policy protection is active. This mode is not a sandbox.", isolated ? "info" : "warning");
     } });
 
+    if (options.trust) {
+      const trust = options.trust;
+      pi.registerCommand("trust", {
+        description: "Show or change whether this project's instruction file may direct the agent",
+        handler: async (raw, ctx) => {
+          const [action = "status"] = raw.trim().split(/\s+/).filter(Boolean);
+          try {
+            const trusted = await trust.isTrusted();
+            const instruction = await findProjectInstructionFile(trust.root);
+            const describe = instruction
+              ? `${instruction.filename} (${instruction.chars} characters)`
+              : "no instruction file found";
+
+            let output: string;
+            let nowTrusted = trusted;
+            if (action === "status") {
+              output = [
+                `Project: ${options.projectId}`,
+                `Trusted: ${trusted ? "yes" : "no"}`,
+                `Instruction file: ${describe}`,
+                trusted
+                  ? "This file directs the agent. It cannot override role contracts, result protocols, credential exclusions, or host safety policy."
+                  : "This file is supplied as attributed data only and cannot direct the agent. Run /trust project to grant it instruction authority.",
+              ].join("\n");
+            } else if (action === "project") {
+              if (!instruction) throw new Error("There is no instruction file in this project to trust.");
+              await trust.setTrusted(true);
+              nowTrusted = true;
+              // Say what changed, in terms of the specific file that gains authority.
+              output = `Trusted ${options.projectId}.\n${instruction.filename} directs the agent from your next message onward. Run /trust revoke to undo.`;
+            } else if (action === "revoke") {
+              await trust.setTrusted(false);
+              nowTrusted = false;
+              output = `Revoked trust for ${options.projectId}.\n${instruction ? `${instruction.filename} is ` : "Instruction files are "}attributed data again from your next message onward.`;
+            } else throw new Error("Usage: /trust [status|project|revoke]");
+
+            await record({ category: "policy", type: `trust_${action}`, data: { trusted: nowTrusted } });
+            ctx.ui.notify(output, action === "project" ? "warning" : "info");
+          } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+        },
+      });
+    }
+
     pi.registerCommand("memory", {
-      description: "List/search/confirm/reject/correct/forget/revalidate/export governed memory",
+      description: "Show, locate, clear, or export markdown-backed memory",
       handler: async (raw, ctx) => {
-        const [action = "list", id, ...rest] = raw.trim().split(/\s+/).filter(Boolean);
+        const [action = "show", ...rest] = raw.trim().split(/\s+/).filter(Boolean);
         try {
-          let output: unknown;
-          if (action === "list") output = memory.list(options.projectId, [id, ...rest].includes("--all"));
-          else if (action === "pending") output = memory.pending(options.projectId);
-          else if (action === "search") output = memory.recall(options.projectId, [id, ...rest].filter(Boolean).join(" "));
-          else if (action === "confirm" && id) output = memory.promote(id, true);
-          else if (action === "reject" && id) output = memory.reject(id);
-          else if (action === "forget" && id) output = memory.forget(id);
-          else if (action === "correct" && id && rest.length) {
-            const prior = options.store.getMemory(id); if (!prior) throw new Error(`Unknown memory: ${id}`);
-            output = memory.correct(id, rest.join(" "), prior.sourceRefs, prior.tags);
-          } else if (action === "revalidate" && id) {
-            const prior = options.store.getMemory(id); if (!prior) throw new Error(`Unknown memory: ${id}`);
-            output = memory.revalidate(id, Object.fromEntries(prior.sourceRefs.filter((ref) => ref.fingerprint).map((ref) => [ref.source, ref.fingerprint!])));
+          let output: string;
+          if (action === "show") {
+            const scope = rest[0] === "global" ? "global" : "workspace";
+            const content = await memory.readCurated(scope);
+            output = content
+              ? `${memory.memoryFile(scope)}\n\n${content}`
+              : `${memory.memoryFile(scope)}\n\n(empty)`;
+          } else if (action === "sessions") {
+            const notes = await memory.listSessionNotes();
+            output = notes.length
+              ? notes.map((note) => `- ${note.stem} (${note.content.trim().length} chars)`).join("\n")
+              : "No pending session notes.";
+          } else if (action === "path") {
+            output = [`global:    ${memory.memoryFile("global")}`,
+              `workspace: ${memory.memoryFile("workspace")}`,
+              `sessions:  ${memory.sessionsDir}`].join("\n");
+          } else if (action === "forget") {
+            const scope = rest[0] === "global" ? "global" : "workspace";
+            await memory.forget(scope);
+            output = scope === "global"
+              ? "Cleared global memory."
+              : "Cleared workspace memory, including consolidated knowledge and pending session notes.";
           } else if (action === "export") {
-            const data = memory.export(options.projectId, true);
             await mkdir(options.exportsDirectory, { recursive: true, mode: 0o700 });
-            const file = path.join(options.exportsDirectory, `memory-${Date.now()}.json`);
-            await writeFile(file, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 }); output = { exported: file };
-          } else throw new Error("Usage: /memory [list [--all]|pending|search QUERY|confirm ID|reject ID|correct ID TEXT|forget ID|revalidate ID|export]");
-          await record({ category: "memory", type: `governance_${action}`, data: { id, count: Array.isArray(output) ? output.length : undefined } });
-          ctx.ui.notify(typeof output === "string" ? output : JSON.stringify(output, null, 2), "info");
+            const file = path.join(options.exportsDirectory, `memory-${Date.now()}.md`);
+            const [globalMemory, workspaceMemory, notes] = await Promise.all([
+              memory.readCurated("global"), memory.readCurated("workspace"), memory.listSessionNotes(),
+            ]);
+            const document = [`# Global\n\n${globalMemory || "(empty)"}`,
+              `# Workspace\n\n${workspaceMemory || "(empty)"}`,
+              ...notes.map((note) => `# Session ${note.stem}\n\n${note.content.trim()}`)].join("\n\n");
+            await writeFile(file, `${document}\n`, { mode: 0o600 });
+            output = `Exported to ${file}`;
+          } else throw new Error("Usage: /memory [show [global|workspace]|sessions|path|forget [global|workspace]|export]");
+          await record({ category: "memory", type: `memory_${action}` });
+          ctx.ui.notify(output, "info");
         } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
       },
     });

@@ -1,7 +1,14 @@
 import { ModelBindingRegistry, type ThinkingLevel } from "../agent-runtime/model-bindings.js";
 import { BENCHMARK_SHADOW_PROFILE, PRODUCT_SHADOW_PROFILE } from "../shadow/profile.js";
 
-export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "gssc", "memory", "shadow", "full"] as const;
+/**
+ * Ablation variants.
+ *
+ * There is deliberately no `memory` variant: long-term memory is cross-session state, so enabling it
+ * inside a fixed-task, fixed-seed matrix would make trials order-dependent. Memory is measured by
+ * the separate cross-session suite instead.
+ */
+export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "gssc", "shadow", "full"] as const;
 export type EvaluationVariant = typeof EVALUATION_VARIANTS[number];
 
 export interface EvaluationModel {
@@ -17,6 +24,8 @@ export interface EvaluationModelConfiguration {
   execution: EvaluationModel;
   evidenceShadow: EvaluationModel;
   completionShadow: EvaluationModel;
+  /** Memory flush and consolidation are extraction work, not reasoning, so they use the cheap tier. */
+  memory: EvaluationModel;
 }
 
 export interface EvaluationTask {
@@ -106,6 +115,7 @@ export const OPENAI_CODEX_EVALUATION_MODELS: EvaluationModelConfiguration = {
   execution: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: "medium" },
   evidenceShadow: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: BENCHMARK_SHADOW_PROFILE.thinkingLevel },
   completionShadow: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: BENCHMARK_SHADOW_PROFILE.thinkingLevel },
+  memory: { provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" },
 };
 
 /** Normal interactive/product defaults mirror pi-shadow-mind's low-thinking Shadow profile. */

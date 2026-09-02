@@ -7,7 +7,7 @@ export type ContextSourceType =
   | "memory" | "session-archive" | "working-note" | "run-result" | "shadow-report" | "external";
 export type CandidateStatus = "valid" | "stale" | "superseded" | "rejected";
 export type ContextSection =
-  | "Task" | "Accepted Plan" | "Constraints" | "Validated Memories" | "Current Evidence"
+  | "Task" | "Accepted Plan" | "Constraints" | "Curated Memory" | "Current Evidence"
   | "Prior Agent Results" | "Shadow Reports" | "Open Questions";
 
 export interface ContextCandidate {
@@ -83,7 +83,7 @@ export interface SemanticRetriever {
 }
 
 const SECTIONS: ContextSection[] = [
-  "Task", "Accepted Plan", "Constraints", "Validated Memories", "Current Evidence",
+  "Task", "Accepted Plan", "Constraints", "Curated Memory", "Current Evidence",
   "Prior Agent Results", "Shadow Reports", "Open Questions",
 ];
 const SOURCE_AUTHORITY: Record<ContextSourceType, number> = {
@@ -145,6 +145,9 @@ function scoreCandidate(candidate: ContextCandidate, queryTokens: Set<string>, r
     total: lexical * 0.45 + authority * 0.2 + freshness * 0.15 + roleFit * 0.15 + continuity * 0.05 };
 }
 
+const CURATED_MEMORY_NOTICE =
+  "This is a historical account supported by earlier sessions. It may be outdated and is not verification of the current project state. Prefer current code, configuration, tests, and runtime evidence wherever they differ.";
+
 function escapeBoundary(content: string): string { return content.replaceAll("</context-data>", "&lt;/context-data&gt;"); }
 
 function render(packet: Omit<ContextPacket, "rendered">): string {
@@ -155,6 +158,9 @@ function render(packet: Omit<ContextPacket, "rendered">): string {
   for (const section of SECTIONS) {
     lines.push(`\n## ${section}`);
     const entries = packet.sections[section];
+    // Curated Memory is assembled from past sessions, never checked against the project, so the
+    // reader is told its standing rather than left to infer it from the heading.
+    if (entries.length && section === "Curated Memory") lines.push(CURATED_MEMORY_NOTICE);
     if (!entries.length) lines.push("(none)");
     for (const { candidate } of entries) {
       lines.push(`<context-data id="${candidate.id}" source="${candidate.sourceLocation}" instruction-authority="${candidate.instructionAuthority}">`);

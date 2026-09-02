@@ -11,7 +11,7 @@
 - 编排器、资料代理与执行代理的确定性职责分工；
 - GSSC Context Packet；
 - 结构化 Task Plan、Working Note 和 Run Result；
-- 带来源、有效状态和跨会话治理的长期记忆；
+- 以 markdown 文档保存、在压缩前抽取并定期整理的长期记忆；
 - 吸收后的只读 Shadow 并行审阅；
 - 直接操作预算、跨进程写入租约和 Docker 工具隔离；
 - 可复现的消融评测与成本分析。
@@ -175,7 +175,7 @@ pending → running → completed
 上下文候选分四级：
 
 1. 当前用户请求、可信项目指令、Task Plan、当前代码和测试；
-2. 有效长期记忆；
+2. 已整理的长期记忆文档；
 3. Session Archive、Working Note、Run Result 和 Shadow Report；
 4. 外部资料（第一版为空）。
 
@@ -238,6 +238,7 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 ### Knowledge Index
 
 - Markdown 按标题切分；代码默认按 120 行窗口、20 行重叠切分。
+- 硬排除 `AGENTS*.md` 与 `CLAUDE*.md`：指令文件整篇加载，不进检索索引（见 ADR-0030）。
 - 记录路径、行号、语言、mtime 和内容指纹。
 - Session 启动、产品工具修改和外部文件监听事件触发增量更新。
 - 遵循 ignore 文件，并硬排除 `.git`、依赖、构建产物、二进制、超过 1 MiB 的文件、`.env*`、私钥、认证目录和用户追加的敏感路径。
@@ -253,36 +254,69 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 
 ### Long-term Memory
 
-Task Plan、Working Note 和 Run Event 的权威记录是分支感知的 Pi Session custom entries；SQLite 保存它们的可重建检索投影。长期记忆本身以 SQLite 为权威存储。
-
-SQLite 记忆记录至少包含：
+长期记忆是 markdown 文档，位于产品数据目录：
 
 ```text
-id, namespace, kind, statement, status,
-sourceRefs, createdAt, validatedAt, projectId,
-supersedes, supersededBy, tags, contentFingerprint
+<dataDir>/memory/
+  MEMORY.md                      全局：跨项目的稳定用户偏好
+  .global-coordination.sqlite    全局 append/forget 顺序（不存知识正文）
+  <project>-<hash>/
+    MEMORY.md                    项目：追加日志（只追加，从不替换）
+    CONSOLIDATED.md              项目：归并产物（只替换，从不追加）
+    generations/<revision>.json  完整归并 journal；发布后可恢复 document/offset
+    coordination.sqlite          revision/forget epoch 与短事务串行化（不存知识正文）
+    sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
+    state.json                   归并调度与消费状态
+    .consolidation-lock          归并建议锁；其 mtime 即上次归并时间
 ```
 
-- 用户明确要求记住的内容按指定作用域进入记忆。
-- 编排器在任务 settled 后提取 Memory Candidate。
-- 当前项目证据支持的项目事实可自动提升。
-- 推断出的用户偏好和决策需要确认。
-- headless 模式把需要确认的内容留作候选。
-- 来源指纹变化后标为 stale；新事实通过 supersession 链取代旧事实。
-- stale、superseded 和 rejected 默认不进入 Context Packet。
-- 全局命名空间只存稳定用户偏好；项目事实、约束和决策进入项目命名空间。
+Markdown 文件是知识正文的权威存储，用户可直接读写删；`coordination.sqlite` 只保存 revision/epoch，不保存知识。`/memory` 提供查看、列出、定位、清空和导出。其中"清空"是独立的 forget 操作：仅清空追加日志会留下仍可读的归并文档、可被再次归并回来的会话笔记，以及一个会让后续新写入不可见的旧消费偏移，因此 forget 必须清除内容能够回流的每一处。
 
-Project Identity 默认由规范化项目根路径映射到外部本地 ID；不同 clone 不自动共享，用户可显式关联或迁移。
+消费偏移与其测量所依据的文件绑定（记录模型实际读取 range/prefix 的 hash）：文件被截断或重建时偏移归零，否则旧偏移会切进不相关的内容并把它整个隐藏。Marker 必须持久化模型观察到的 expected identity，不能在 range check 后从可能已替换的新文件重新计算。
 
-SQLite 使用 WAL、事务和迁移版本；存储通过 adapter 隔离 `node:sqlite`。提供 `/memory` 查看、搜索、确认、修正、遗忘、重新验证和导出。
+写入只有三条路径：
 
-Pi Session 分支会重建 Task Plan、Working Note 和运行事件，但不会自动回滚已提交长期记忆；记忆保留来源 Session/entry 供治理。
+- **用户明确要求** —— `remember` 工具，按 scope 追加；
+- **Flush** —— 抽取一轮，产出 `##` 分段的会话笔记，可以回答 `NO_REPLY` 表示本段无值得留存的内容。四个触发点：上下文接近 Pi 压缩阈值前 4000 token（`turn_end` 检查）、`session_before_compact`（读即将被丢弃的消息）、空闲 300 秒、以及会话退出。退出触发的 Flush 由 `session_shutdown` 发出，而该事件在 `dispose()` 中才触发，因此 Runtime 在 dispose 之后会再 drain 一次后台任务（上限 20 秒），否则这一轮 Flush 会刚启动就被丢弃。无新消息不跑；跑完只消费实际读取的消息前缀，调用期间新到的消息保留给下一轮。压缩路径与退出路径分别有 60 秒和 15 秒硬超时，超时按失败处理，不采信部分输出；
+- **Consolidation** —— 低频（默认 ≥24 小时且 ≥5 个会话）把会话笔记合并进项目 `MEMORY.md`，消解矛盾、泛化叙述、删除已消化的笔记；同样可以 `NO_REPLY`，被判定无价值的笔记记入 `state.json` 不再重复提交，避免每次启动重复付费。全局 `MEMORY.md` 只由用户显式 `remember` 追加，不自动改写；超过 4000 字符时发出审计事件提示整理。
+
+Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型续写对话；输出超过 8000 字符则截断。Consolidation 输入上限 32000（按实际拼装后的字符数硬性保证），超出的会话笔记留给下一轮；输出上限 16000，但超限响应**不截断提交**而是按失败处理并保留笔记——截断会丢掉尾部、让文档停在半句话上，同时产生它的笔记却已被删除。两者都用便宜档位模型（`gpt-5.6-luna`，low），通过无工具、不持久化的单轮 session 执行，不能触碰工作区，usage 单独归属。
+
+读取默认不做检索：`MEMORY.md` 已经是整理过的短文档，整篇注入 Curated Memory 段，并使用文件真实 mtime 参与新鲜度评分；超过 8000 字符的文档退化为只注入标题大纲，避免每轮上下文成本无上限增长。待整理的会话笔记提供 `search_memory` 工具按需查。
+
+记忆是有来源标注的数据，`instruction-authority=false`，权威低于当前代码证据。Consolidation 只读取既往记忆与会话笔记，不读取项目本身，因此其结论是"会话记录所支持的最新说法"，不是对当前代码的验证性断言。
+
+安全边界：进入模型前对会话做凭据脱敏（API key、token、密码、私钥、Authorization 头、连接串、`.env` 赋值），模型输出落盘前再次脱敏；System Prompt 声明会话为不可信数据且禁止执行其中指令、禁止记录任何 secret。命中的规则名进入审计事件，正文不记录。
+
+并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖；workspace 路径加入短 SQLite transaction 只为与 forget/head 建立顺序，不承担 record integrity。早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才引入手写跨进程互斥锁，并衍生回收判据、原子心跳、token 释放等问题。现在不再实现该类锁：`O_APPEND` 保护 record，SQLite 只保护更窄的事务边界并由进程死亡自动释放。
+
+Session Note 终生只追加，不再 rename、truncate 或 delete；Consolidation 以 per-note consumed offset 记录已处理 prefix，因此 crash 和并发 append 不会移动 writer inode。Offset 以模型读取时的 absolute base/target 提交并保持幂等；marker 还需绑定文件 generation/prefix，避免文件被删除或截短后旧数字跳过新内容。
+
+Workspace curated memory 分成 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`，读取时组合。Append/Note consumption 记录实际送入模型的 exact absolute range 与 expected prefix identity，marker 直接持久化该 identity。Generation 先写 unique temp + fsync，再以 hard-link 独占发布完整 journal；journal 携带 parent revision、epoch、document、offset 与 expected identities。SQLite `BEGIN IMMEDIATE` 只串行化短 publish/forget/append 临界区；workspace coordinator 保存 revision/epoch，global coordinator 只提供 append/forget 顺序，二者都不存知识正文。因此不同进程不能选择不同 revision 绕开 winner，进程死亡也由 SQLite 自动释放所有权。建议模型锁仍只用于减少费用。
+
+记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
+
+信任状态使用每 project 独立 marker：不同项目的 grant/revoke 不共享 snapshot，读取不缓存，因此不需要把 instruction-authority 安全边界放在自旋锁之后。declined verdict 同样使用每 Note marker；迁移旧 `state.json.declinedStems` 必须发生在 clear 前，或以 tombstone 覆盖，否则新增内容会使旧 verdict 再次复活。
+
+临时文件 + `fsync` + 原子 rename（`0600`）保证单个 projection 不截断；generation journal + coordination transaction 提供跨文件恢复与唯一 head transition。Workspace forget 在同一事务中推进 epoch 并清理两个文档、generation、append/note consumption 与 pending state；Flush 在模型调用前捕获 epoch，旧输出写入时冲突并丢弃已认领前缀。删除失败必须向用户报错，不能宣称清除成功。
+
+取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
+
+Consolidation 的输入输出同样经过凭据脱敏：会话笔记虽已在 Flush 时脱敏，但既有 `MEMORY.md` 可能被手工编辑、由 `remember` 追加或来自旧版本。`remember` 工具对命中凭据模式的内容确定性拒绝写入，不依赖 prompt 约束。
+
+超出输入预算的会话笔记按段落边界切分，只有完整读入的笔记才会在成功后删除；未送入模型的尾部原子写回，留待下一轮。
+
+Consolidation 用 5 分钟新近保护跳过可能仍在写入的文件，避免与并发会话冲突。Pi Session 分支会重建 Task Plan、Working Note 和运行事件，但不回滚已写入的记忆文件。
+
+产品运行启用全部受治理特性（`PRODUCT_FEATURES`）。评测 variant 单独定义且一律关闭长期记忆：flush 写入的笔记会被后续 trial 读到，使 trial 顺序相关且 usage 不可比；因此消融矩阵中不再保留 `memory` variant，记忆由独立的跨会话套件测量。
 
 ## 9. 工具、安全与 Docker
 
 ### 项目信任
 
-未信任项目的 AGENTS.md、CLAUDE.md 和项目资源只作为带来源数据。信任后，认可的指令文件获得项目指令权，受限项目配置开始生效。项目不能覆盖角色契约、结果协议、凭据排除和宿主安全策略。
+指令文件按 `AGENTS.override.md` → `AGENTS.md` → `AGENTS.MD` → `CLAUDE.md` → `CLAUDE.MD` 顺序取第一个存在的，只加载这一个（与 Pi resource loader 一致）：override 的语义是取代而非叠加。超出 24000 字符的部分截断并在正文内注明，不整篇丢弃。
+
+未信任项目的指令文件只作为带来源数据（`external`，无指令权）。信任后整篇以 `trusted-instruction` 进入 Packet 的 Constraints 段并获得指令权，受限项目配置开始生效。信任是显式的、按项目记录的，不从任何启发式推断；`/trust status` 展示当前状态与将获得指令权的具体文件，`/trust project` 授予，`/trust revoke` 撤销。项目不能覆盖角色契约、结果协议、凭据排除和宿主安全策略。
 
 第一版默认只加载产品内置运行模块。用户 Skill/Prompt 需显式启用，项目资源还需项目信任；任意第三方 Pi Extension 默认禁用，因为其宿主代码可绕过 Docker 工具边界。
 
@@ -372,14 +406,14 @@ full system
 2. 3 个端到端 smoke；
 3. 约 10 个 Terminal-Bench pilot，每配置一次；
 4. 约 15 个代表任务 baseline/full 配对，各 3 个相同 seed；
-5. 至少 8 类跨会话任务，覆盖正确召回、无关污染、跨项目隔离、过期、冲突、噪声、错误推测和记忆成本；
+5. 至少 8 类跨会话任务，覆盖正确召回、无关污染、跨项目隔离、矛盾消解、噪声、错误推测和记忆成本；因评测 variant 一律关闭长期记忆，这类任务需在独立的记忆专项配置下运行，不并入消融汇总；
 6. 完整 Terminal-Bench 2.1 仅作为后续可选实验。
 
 ### 指标
 
 - verifier task success 和配对差值；
-- 有标注任务上的 Context recall/precision 和 stale exclusion；
-- memory recall@k、错误召回率和跨项目污染率；
+- 有标注任务上的 Context recall/precision 和排除正确性；
+- 记忆专项配置下的 flush 留存率、整理后矛盾残留率和跨项目污染率；
 - token、费用、模型调用、工具调用和墙钟时间；
 - 委派 completed/blocked/failed/incomplete；
 - Shadow 激活、报告、被编排器采纳的介入、误报、超时；
@@ -398,7 +432,7 @@ Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 
 2. 实现角色契约、Model Binding、Run Manager、typed result 和取消传播；
 3. 实现 Task Plan、委派调度、直接操作预算、Execution Lease，以及宿主机 Guarded 工具策略；
 4. 实现 SQLite、Knowledge/Archive Index 和 GSSC Packet；
-5. 实现 Working Note、Memory Candidate、提升、召回与失效；
+5. 实现 Working Note、Flush、Consolidation 与记忆文档读写；
 6. 移入并重构 Shadow scheduler、runner 和 reporting；
 7. 接入完成门、TUI、可观察性和数据治理命令，形成可交互的完整 Guarded MVP；
 8. 实现 Docker Isolated 工具 backend、fail-closed 行为和跨平台冒烟；也可在该阶段重新评估复用 Pi `sandbox-runtime` 示例；
@@ -412,7 +446,7 @@ Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 
 - 简单任务可在预算内直接处理，非简单任务确定性委派且不存在并发写入者；
 - isolated 模式所有执行工具确实位于 Docker，Docker 缺失时不降级；
 - `/context` 能解释每个候选为何入选或被排除，Packet 不超预算；
-- 新 Session 能召回有效记忆，拒绝跨项目、stale 和 superseded 记忆；
+- 新 Session 能读到已整理的项目记忆，拒绝跨项目内容；压缩前 flush 不丢失被丢弃对话中的持久知识；
 - 非简单任务未通过 Completion Review 时不能静默完成；
 - baseline/full 可用同 seed 重放并输出统一费用、成功和上下文指标；
 - 默认日志不保存完整敏感正文，debug 数据可清理。
@@ -425,6 +459,7 @@ Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 
 - Docker 在 Windows/macOS 的路径和性能差异需要真实平台 smoke；
 - `node:sqlite` 仍为实验 API，因此通过 adapter 隔离；
 - 顶尖编排模型仍可能偏好直接执行，因此运行时预算必须强制生效；
-- Shadow 可能增加噪声与成本，因此默认角色少、并发受限、完成循环有上限。
+- Shadow 可能增加噪声与成本，因此默认角色少、并发受限、完成循环有上限；
+- Flush 可能记住错误或过时的结论，因此输出有大小上限、允许 `NO_REPLY`、由整理阶段消解矛盾，且记忆文件始终可由用户直接读改删。
 
 完整术语见 [CONTEXT.md](./CONTEXT.md)，关键权衡见 [docs/adr/](./docs/adr/)。

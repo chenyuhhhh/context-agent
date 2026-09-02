@@ -7,13 +7,33 @@ export interface EvaluationFeatures {
   shadow: boolean;
 }
 
+/** The product runs every governed feature; see PRODUCT_FEATURES. */
 const FEATURES: Record<Exclude<EvaluationVariant, "pi-baseline">, EvaluationFeatures> = {
   delegation: { delegation: true, gssc: false, memory: false, shadow: false },
   gssc: { delegation: true, gssc: true, memory: false, shadow: false },
-  memory: { delegation: true, gssc: true, memory: true, shadow: false },
   shadow: { delegation: true, gssc: true, memory: false, shadow: true },
-  full: { delegation: true, gssc: true, memory: true, shadow: true },
+  full: { delegation: true, gssc: true, memory: false, shadow: true },
 };
+
+/**
+ * Feature set for ordinary product runs.
+ *
+ * This is deliberately separate from the evaluation variants. Long-term memory is cross-session
+ * state by construction: a flush writes notes a later trial would read, which would make trials
+ * order-dependent and their usage non-comparable, so every evaluation variant disables it. The
+ * product has no such constraint and runs memory like any other governed feature — reusing the
+ * `full` variant here would silently ship the benchmark's restriction to users.
+ */
+export const PRODUCT_FEATURES: EvaluationFeatures = Object.freeze({
+  delegation: true,
+  gssc: true,
+  memory: true,
+  shadow: true,
+});
+
+export function productFeatures(): EvaluationFeatures {
+  return { ...PRODUCT_FEATURES };
+}
 
 export function featuresForVariant(variant: Exclude<EvaluationVariant, "pi-baseline">): EvaluationFeatures {
   return { ...FEATURES[variant] };

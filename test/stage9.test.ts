@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -7,12 +7,12 @@ import { importPiConfiguration } from "../src/app-shell/pi-config-import.js";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createEvaluationCommand, evaluationMatrix } from "../src/evaluation/adapter.js";
 import { EvaluationArtifactStore } from "../src/evaluation/artifacts.js";
-import { createEvaluationBindings, createEvaluationManifest, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS } from "../src/evaluation/config.js";
-import { featuresForVariant } from "../src/evaluation/features.js";
+import { createEvaluationBindings, createEvaluationManifest, EVALUATION_VARIANTS, OPENAI_CODEX_EVALUATION_MODELS, OPENAI_CODEX_PRODUCT_MODELS } from "../src/evaluation/config.js";
+import { featuresForVariant, productFeatures } from "../src/evaluation/features.js";
 import { createDelegationTools } from "../src/orchestration/delegation-tools.js";
 import { comparePaired, summarizeVariant, type EvaluationUsage, type TrialResult } from "../src/evaluation/metrics.js";
 import { DEFAULT_ISOLATED_IMAGE } from "../src/sandbox/docker-backend.js";
-import { MemoryService } from "../src/memory/memory-service.js";
+import { MemoryStore } from "../src/memory/memory-store.js";
 import { createMemoryTools } from "../src/memory/memory-tools.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
@@ -33,13 +33,25 @@ function trial(taskId: string, variant: TrialResult["variant"], outcome: TrialRe
 }
 
 describe("stage 9 evaluation", () => {
-  it("fixes model bindings and produces deterministic isolated command cells", () => {
+  it("fixes model bindings and produces deterministic isolated command cells", async () => {
     const value = manifest();
     expect(createEvaluationBindings(value.models).require("research")).toMatchObject({ modelId: "gpt-5.6-luna", thinkingLevel: "low" });
     expect(createEvaluationBindings(value.models).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "off" });
     expect(createEvaluationBindings(OPENAI_CODEX_PRODUCT_MODELS).require("shadow")).toMatchObject({ modelId: "gpt-5.6-sol", thinkingLevel: "low" });
     expect(featuresForVariant("delegation")).toEqual({ delegation: true, gssc: false, memory: false, shadow: false });
-    expect(featuresForVariant("full")).toEqual({ delegation: true, gssc: true, memory: true, shadow: true });
+    // Long-term memory is cross-session state, so no evaluation variant enables it, and there is no
+    // memory variant. The product enables it like any other governed feature.
+    expect(featuresForVariant("full")).toEqual({ delegation: true, gssc: true, memory: false, shadow: true });
+    expect(EVALUATION_VARIANTS).not.toContain("memory");
+    expect(productFeatures()).toEqual({ delegation: true, gssc: true, memory: true, shadow: true });
+    // Regression: the product must not inherit the benchmark's memory restriction.
+    expect(productFeatures().memory).toBe(true);
+    expect(featuresForVariant("full").memory).toBe(false);
+    // Every checked-in model profile must bind the memory tier the runtime requires.
+    for (const file of ["openai-codex.json", "openai-codex-product.json"]) {
+      const profile = JSON.parse(await readFile(path.resolve("evaluation/configs", file), "utf8"));
+      expect(profile.memory).toMatchObject({ provider: "openai-codex", modelId: "gpt-5.6-luna" });
+    }
     expect(evaluationMatrix(value)).toHaveLength(4);
     const full = createEvaluationCommand(value, "full", tasks[0]!, 7, { piAgentDirectory: "/pi" });
     expect(full.args).toContain("--isolated");
@@ -67,7 +79,7 @@ describe("stage 9 evaluation", () => {
       scheduler: { schedule: async (request) => {
         requests.push(request);
         return { runId: "run-1", status: "completed", summary: "done", evidence: [], validation: [], changedFiles: [],
-          workingNotes: [], memoryCandidates: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 1 } };
+          workingNotes: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 1 } };
       } },
     });
     const research = tools.find((tool) => tool.name === "delegate_research")!;
@@ -84,16 +96,23 @@ describe("stage 9 evaluation", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("admits and recalls only evidenced project memory through model-callable tools", async () => {
-    const store = new NodeSqliteStore();
-    store.upsertKnowledgeDocument({ path: "config.md", projectId: "/project", mtimeMs: 1, size: 4, fingerprint: "fp" }, []);
-    const tools = createMemoryTools({ memory: new MemoryService(store), store, projectId: "/project", sessionId: "session", taskId: () => "task" });
-    const remember = tools.find((tool) => tool.name === "remember_project_fact")!;
-    await remember.execute("call", { statement: "service port is 4317", sourcePath: "config.md", explicitUserRequest: true }, undefined, undefined, {} as never);
-    const search = tools.find((tool) => tool.name === "search_memory")!;
-    expect(JSON.stringify(await search.execute("call", { query: "4317" }, undefined, undefined, {} as never))).toContain("service port is 4317");
-    await expect(remember.execute("call", { statement: "guess", sourcePath: "missing.md", explicitUserRequest: false }, undefined, undefined, {} as never)).rejects.toThrow(/not currently indexed/);
-    store.close();
+  it("writes user-requested memory and searches pending session notes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "context-agent-stage9-memory-"));
+    try {
+      const store = new MemoryStore(root, "/project");
+      await store.ensureScaffold();
+      const tools = createMemoryTools({ store, projectId: "/project", sessionId: "session" });
+      const remember = tools.find((tool) => tool.name === "remember")!;
+      await remember.execute("call", { content: "service port is 4317", scope: "workspace" }, undefined, undefined, {} as never);
+      expect(await store.readCurated("workspace")).toContain("service port is 4317");
+
+      await store.writeSessionNote("session", "## Technical context\n- the collector listens on 4317");
+      const search = tools.find((tool) => tool.name === "search_memory")!;
+      const found = JSON.stringify(await search.execute("call", { query: "collector" }, undefined, undefined, {} as never));
+      expect(found).toContain("listens on 4317");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("excludes infrastructure failures and computes paired bootstrap metrics", () => {
@@ -124,8 +143,8 @@ describe("stage 9 evaluation", () => {
   it("defines all eight required cross-session evaluation classes", async () => {
     const fixture = JSON.parse(await readFile(path.resolve("evaluation/tasks/cross-session.json"), "utf8"));
     expect(new Set(fixture.scenarios.map((item: { class: string }) => item.class))).toEqual(new Set([
-      "correct_recall", "irrelevant_pollution", "cross_project_isolation", "stale_exclusion",
-      "conflict_supersession", "noise_resistance", "incorrect_inference", "memory_cost",
+      "correct_recall", "irrelevant_pollution", "cross_project_isolation", "exclusion_correctness",
+      "contradiction_resolution", "noise_resistance", "incorrect_inference", "memory_cost",
     ]));
   });
 });

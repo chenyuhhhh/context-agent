@@ -18,7 +18,6 @@ const submission: RunSubmission = {
   evidence: [{ kind: "tool", source: "submit-call" }],
   validation: [{ check: "deterministic check", status: "passed", evidence: [{ kind: "tool", source: "submit-call" }] }],
   workingNotes: [],
-  memoryCandidates: [],
 };
 
 const zeroUsage: UsageSummary = {

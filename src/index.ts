@@ -33,7 +33,6 @@ export {
 } from "./agent-runtime/run-manager.js";
 export {
   EvidenceRefSchema,
-  MemoryCandidateDraftSchema,
   PlanChangeProposalSchema,
   RunSubmissionSchema,
   ShadowIssueSchema,
@@ -124,13 +123,7 @@ export {
   type ArchiveArtifactRecord,
   type KnowledgeChunkRecord,
   type KnowledgeDocumentRecord,
-  type MemoryCandidateRecord,
-  type MemoryCandidateStatus,
-  type MemoryKind,
-  type MemoryNamespace,
-  type MemoryRecord,
   type MemorySourceRef,
-  type MemoryStatus,
   type PacketAuditRecord,
   type RetrievalStore,
   type SearchHit,
@@ -139,17 +132,34 @@ export { KnowledgeIndex, type IndexReport, type KnowledgeIndexOptions } from "./
 export { SessionArchiveIndex, type ArchiveArtifactInput } from "./memory/archive-index.js";
 export { createMemoryTools, type MemoryToolContext } from "./memory/memory-tools.js";
 export {
-  MemoryService,
   WorkingNoteManager,
-  MEMORY_CANDIDATE_ENTRY,
   WORKING_NOTE_ENTRY,
-  memoryCandidateToDraft,
   type AcceptWorkingNoteOptions,
-  type CaptureMemoryCandidateOptions,
-  type PromoteMemoryOptions,
   type SessionEntryWriter,
   type WorkingNoteRecord,
-} from "./memory/memory-service.js";
+} from "./memory/working-notes.js";
+export { MemoryStore, MemoryConflictError, contentHash, type MemoryScope, type MemoryState, type SessionNote } from "./memory/memory-store.js";
+export { redactSecrets, type RedactionResult } from "./memory/redaction.js";
+export {
+  DEFAULT_FLUSH_CONFIG,
+  FLUSH_SYSTEM_PROMPT,
+  FLUSH_DELTA_SYSTEM_PROMPT,
+  buildFlushSystemPrompt,
+  isNoReply,
+  processFlushResponse,
+  shouldFlush,
+  type FlushConfig,
+  type FlushOutcome,
+} from "./memory/flush.js";
+export {
+  CONSOLIDATION_SYSTEM_PROMPT,
+  DEFAULT_CONSOLIDATION_CONFIG,
+  buildConsolidationMessage,
+  consolidateMemory,
+  evaluateGates,
+  type ConsolidationConfig,
+  type ConsolidationOutcome,
+} from "./memory/consolidate.js";
 export {
   ContextPacketBuilder,
   contextTokenBudget,
@@ -177,7 +187,7 @@ export {
 
 export { EventLog, type EventLogOptions, type ProductEvent, type ProductEventCategory } from "./observability/event-log.js";
 
-export { featuresForVariant, parseProductEvaluationVariant, type EvaluationFeatures } from "./evaluation/features.js";
+export { featuresForVariant, productFeatures, PRODUCT_FEATURES, parseProductEvaluationVariant, type EvaluationFeatures } from "./evaluation/features.js";
 export {
   createEvaluationBindings,
   createEvaluationManifest,

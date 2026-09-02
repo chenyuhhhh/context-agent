@@ -7,25 +7,16 @@ export interface GatherContextOptions {
   taskId: string;
   query: string;
   current: ContextCandidate[];
-  memories?: ContextCandidate[];
   artifacts?: ContextCandidate[];
-  store?: Pick<RetrievalStore, "searchKnowledge" | "searchArchive" | "searchMemories">;
+  store?: Pick<RetrievalStore, "searchKnowledge" | "searchArchive">;
   limitPerIndex?: number;
 }
 
 /** Gather is additive and attributed; hard filtering remains the Select phase's responsibility. */
 export function gatherContext(options: GatherContextOptions): ContextCandidate[] {
-  const gathered = [...options.current, ...(options.memories ?? []), ...(options.artifacts ?? [])];
+  const gathered = [...options.current, ...(options.artifacts ?? [])];
   if (!options.store) return gathered;
   const limit = options.limitPerIndex ?? 20;
-  for (const hit of options.store.searchMemories(options.projectId, options.query, limit)) {
-    gathered.push(createContextCandidate({
-      id: `memory:${hit.id}`, sourceType: "memory", sourceLocation: hit.source,
-      content: hit.content, projectId: options.projectId, section: "Validated Memories", normative: false,
-      authority: 0.75, collectedAt: typeof hit.metadata.validatedAt === "string" ? hit.metadata.validatedAt : undefined,
-      contentFingerprint: typeof hit.metadata.fingerprint === "string" ? hit.metadata.fingerprint : undefined,
-    }));
-  }
   for (const hit of options.store.searchKnowledge(options.projectId, options.query, limit)) {
     gathered.push(createContextCandidate({
       id: `knowledge:${hit.id}`, sourceType: "current-code", sourceLocation: `${hit.source}:${hit.lineStart ?? 1}-${hit.lineEnd ?? 1}`,

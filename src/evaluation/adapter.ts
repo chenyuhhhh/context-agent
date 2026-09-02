@@ -10,9 +10,8 @@ const FEATURES: Record<EvaluationVariant, readonly string[]> = {
   "pi-baseline": [],
   delegation: ["delegation"],
   gssc: ["delegation", "gssc"],
-  memory: ["delegation", "gssc", "memory"],
   shadow: ["delegation", "gssc", "shadow"],
-  full: ["delegation", "gssc", "memory", "shadow"],
+  full: ["delegation", "gssc", "shadow"],
 };
 
 export interface EvaluationCommandOptions {

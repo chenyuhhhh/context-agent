@@ -1,59 +1,85 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { MemoryService } from "./memory-service.js";
-import type { RetrievalStore } from "./sqlite.js";
+import type { MemoryScope, MemoryStore } from "./memory-store.js";
+import { redactSecrets } from "./redaction.js";
 
 export interface MemoryToolContext {
-  memory: MemoryService;
-  store: Pick<RetrievalStore, "getKnowledgeDocument">;
+  store: MemoryStore;
   projectId: string;
   sessionId: string;
-  taskId: () => string | undefined;
 }
 
-/** Governed model-callable memory admission and inspection for memory-enabled variants. */
+const MAX_REMEMBER_CHARS = 2_000;
+
+/**
+ * Model-callable memory writes.
+ *
+ * Automatic capture belongs to flush and consolidation; this tool exists for the case they cannot
+ * cover, where the user explicitly asks for something to be remembered right now.
+ */
 export function createMemoryTools(context: MemoryToolContext) {
-  const rememberProjectFact = defineTool({
-    name: "remember_project_fact",
-    label: "Remember Project Fact",
-    description: "Store a project-scoped fact only when the user explicitly asked to remember it or a current indexed source file directly supports it.",
-    promptSnippet: "Admit an evidenced project fact into governed long-term memory",
-    promptGuidelines: ["Use remember_project_fact only for durable project facts with a current supporting file; never store guesses, task chatter, secrets, or temporary observations."],
+  const remember = defineTool({
+    name: "remember",
+    label: "Remember",
+    description: "Append a durable fact to memory. Use only when the user explicitly asks to remember something. Routine findings are captured automatically and must not be stored here.",
+    promptSnippet: "Record a user-requested durable fact",
+    promptGuidelines: [
+      "Call remember only on an explicit user request to remember something; never for ordinary observations, task chatter, secrets, or transient state.",
+      "Use the global scope for cross-project preferences such as tooling or style, and the workspace scope for facts about this project.",
+    ],
     parameters: Type.Object({
-      statement: Type.String({ minLength: 1 }),
-      sourcePath: Type.String({ minLength: 1, description: "Indexed project-relative source path supporting the fact." }),
-      explicitUserRequest: Type.Boolean({ description: "True only when the current user explicitly requested durable memory." }),
+      content: Type.String({ minLength: 1, description: "The fact to store, as one or more markdown lines." }),
+      scope: Type.Union([Type.Literal("workspace"), Type.Literal("global")], {
+        description: "workspace for project-specific facts; global for cross-project preferences.",
+      }),
     }),
     executionMode: "sequential",
     async execute(_id, params) {
-      const taskId = context.taskId();
-      if (!taskId) throw new Error("No active Task exists for memory admission");
-      const sourcePath = params.sourcePath.replace(/^\.\//, "");
-      const document = context.store.getKnowledgeDocument(context.projectId, sourcePath);
-      if (!document) throw new Error(`Memory source is not currently indexed: ${sourcePath}`);
-      const captured = context.memory.capture({
-        projectId: context.projectId, sessionId: context.sessionId, taskId,
-        draft: { kind: "project-fact", statement: params.statement,
-          sourceRefs: [{ kind: "file", source: sourcePath, description: "Current indexed project evidence" }] },
-        explicitRemember: params.explicitUserRequest,
-        verifiedProjectEvidence: true,
-        sourceFingerprints: { [sourcePath]: document.fingerprint },
-      });
-      return { content: [{ type: "text" as const, text: `Stored project memory ${captured.memory?.id ?? captured.candidate.id}: ${captured.candidate.statement}` }],
-        details: { candidateId: captured.candidate.id, memoryId: captured.memory?.id, status: captured.memory?.status ?? captured.candidate.status } };
+      const content = params.content.trim();
+      if (content.length > MAX_REMEMBER_CHARS) {
+        throw new Error(`Memory entry exceeds ${MAX_REMEMBER_CHARS} characters`);
+      }
+      // A prompt guideline is not a storage boundary: refuse deterministically rather than trusting
+      // the model to have followed instructions about secrets.
+      const scan = redactSecrets(content);
+      if (scan.matched.length > 0) {
+        throw new Error(`Refusing to store credentials in memory (matched: ${scan.matched.join(", ")}). Describe what is needed without the secret value.`);
+      }
+      const scope = params.scope as MemoryScope;
+      await context.store.appendMemory(scope, content);
+      return {
+        content: [{ type: "text" as const, text: `Stored in ${scope} memory: ${content}` }],
+        details: { scope, file: context.store.memoryFile(scope) },
+      };
     },
   });
 
   const searchMemory = defineTool({
     name: "search_memory",
     label: "Search Memory",
-    description: "Inspect valid governed memories in the current project namespace. Invalid and cross-project memories are excluded.",
-    parameters: Type.Object({ query: Type.String({ minLength: 1 }), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })) }),
+    description: "Search accumulated session notes for this project. Curated memory is already in context and does not need searching.",
+    parameters: Type.Object({
+      query: Type.String({ minLength: 1 }),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+    }),
     async execute(_id, params) {
-      const hits = context.memory.recall(context.projectId, params.query, params.limit ?? 10);
-      return { content: [{ type: "text" as const, text: hits.length ? hits.map((hit) => `- ${hit.content} [${hit.source}]`).join("\n") : "No valid matching memory." }],
-        details: { hits } };
+      const notes = await context.store.listSessionNotes();
+      const terms = params.query.toLocaleLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
+      const scored = notes
+        .map((note) => {
+          const haystack = note.content.toLocaleLowerCase();
+          const score = terms.reduce((total, term) => (haystack.includes(term) ? total + 1 : total), 0);
+          return { note, score };
+        })
+        .filter((entry) => entry.score > 0)
+        .sort((left, right) => right.score - left.score || right.note.mtimeMs - left.note.mtimeMs)
+        .slice(0, params.limit ?? 5);
+      const text = scored.length
+        ? scored.map((entry) => `--- ${entry.note.stem} ---\n${entry.note.content.trim()}`).join("\n\n")
+        : "No matching session notes.";
+      return { content: [{ type: "text" as const, text }], details: { matches: scored.length } };
     },
   });
-  return [rememberProjectFact, searchMemory];
+
+  return [remember, searchMemory];
 }

@@ -18,16 +18,17 @@ This copies the `openai-codex` entry from `~/.pi/agent/auth.json` into context-a
 pi-baseline
 + delegation
 + GSSC
-+ memory
 + Shadow
 full
 ```
 
-`src/evaluation/adapter.ts` creates deterministic headless command cells. `pi-baseline` invokes Pi without extensions or user resources. Product feature gates are active runtime behavior: delegation adds governed Research/Execution tools, GSSC adds ephemeral packets, memory adds governed admission/recall, and Shadow adds seeded, turn-level Evidence advisory plus one asynchronous Completion advisory with bounded headless drain; only the Orchestrator judges task state. Local commands use Isolated mode; Harbor uses its externally managed task Docker boundary. Trial results distinguish `capability_failure` from `infrastructure_failure`; infrastructure failures are excluded from capability denominators.
+`src/evaluation/adapter.ts` creates deterministic headless command cells. `pi-baseline` invokes Pi without extensions or user resources. Product feature gates are active runtime behavior: delegation adds governed Research/Execution tools, GSSC adds ephemeral packets, and Shadow adds seeded, turn-level Evidence advisory plus one asynchronous Completion advisory with bounded headless drain; only the Orchestrator judges task state. Long-term memory is disabled in every variant: a flush writes session notes that a later trial would read, which would make trials order-dependent and their usage non-comparable. There is deliberately no `memory` variant — it would be indistinguishable from `gssc` — and memory is measured by the cross-session suite instead. Ordinary product runs enable memory; the two feature sets are defined separately so the benchmark's restriction cannot reach users. Local commands use Isolated mode; Harbor uses its externally managed task Docker boundary. Trial results distinguish `capability_failure` from `infrastructure_failure`; infrastructure failures are excluded from capability denominators.
 
 ## Cross-session suite
 
-`tasks/cross-session.json` defines eight required classes: correct recall, irrelevant pollution, cross-project isolation, stale exclusion, conflict/supersession, noise resistance, incorrect inference, and memory cost. These are deterministic fixtures and do not call paid models during `npm test`.
+`tasks/cross-session.json` defines eight required classes: correct recall, irrelevant pollution, cross-project isolation, exclusion correctness, contradiction resolution, noise resistance, incorrect inference, and memory cost. These are deterministic fixtures and do not call paid models during `npm test`.
+
+Because the ablation variants disable long-term memory, this suite runs under its own configuration with a dedicated data directory per trial, and its results are not merged into the ablation summary. Trials recorded before the memory rewrite are not comparable with later ones: the `full` variant no longer includes flush calls or their cost.
 
 ## Terminal-Bench pilot
 
@@ -62,4 +63,4 @@ Do not alter task timeout or resources. Harbor's task Docker container is the ex
   summary.md
 ```
 
-The summary includes verifier success, paired difference, seeded bootstrap 95% CI, token/cost/model/tool totals, duration, context and memory metrics, Shadow metrics, completion reopens, and infrastructure-failure counts. Benchmark product runs explicitly enable the isolated seven-day debug log so artifacts retain agent exchanges needed for diagnosis: user input, Orchestrator visible output/tool requests, delegated assignments/Context Packets/typed results, and Shadow review inputs/reports/delivery. Reasoning and credentials are never recorded. Normal non-debug product logs continue to omit正文 fields.
+The summary includes verifier success, paired difference, seeded bootstrap 95% CI, token/cost/model/tool totals, duration, context metrics, Shadow metrics, completion reopens, and infrastructure-failure counts. Benchmark product runs explicitly enable the isolated seven-day debug log so artifacts retain agent exchanges needed for diagnosis: user input, Orchestrator visible output/tool requests, delegated assignments/Context Packets/typed results, and Shadow review inputs/reports/delivery. Reasoning and credentials are never recorded. Normal non-debug product logs continue to omit正文 fields.

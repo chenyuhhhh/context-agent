@@ -7,6 +7,7 @@ release/
 # Read-only upstream reference clones; not part of the context-agent release.
 pi/
 pi-shadow-mind/
+grok-build/
 **/__pycache__/
 *.pyc
 *.log
