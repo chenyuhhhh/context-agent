@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { gatherContext } from "../src/context-engine/gather.js";
 import { ContextPacketBuilder, createContextCandidate } from "../src/context-engine/context-packet.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
-import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { WorkingNoteManager } from "../src/memory/working-notes.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush } from "../src/memory/flush.js";
@@ -43,7 +42,7 @@ describe("Working Notes", () => {
     expect(notes.list("t")).toHaveLength(1);
     expect(notes.settle("t")).toEqual([note]);
     expect(notes.list("t")).toHaveLength(0);
-    expect(store.searchArchive("p", "packet rebuilt")).toHaveLength(1);
+    expect(store.listArchiveArtifacts("p")).toHaveLength(1);
     store.close();
   });
 });

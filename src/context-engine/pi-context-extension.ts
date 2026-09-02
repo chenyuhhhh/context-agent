@@ -1,5 +1,4 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { KnowledgeIndex } from "../memory/knowledge-index.js";
 import type { MemoryStore } from "../memory/memory-store.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import { gatherContext } from "./gather.js";
@@ -14,8 +13,8 @@ export interface ProductContextRuntimeState {
 
 export interface ProductContextExtensionOptions {
   projectId: string;
+  /** Used only to persist packet audits. */
   store: RetrievalStore;
-  knowledgeIndex: KnowledgeIndex;
   /** Curated memory documents injected verbatim; omit to disable memory in the packet. */
   memoryStore?: MemoryStore;
   contextWindow?: number;
@@ -101,9 +100,10 @@ export function createProductContextExtension(options: ProductContextExtensionOp
       builder.invalidate();
     });
 
-    pi.on("tool_execution_end", async (event) => {
+    pi.on("tool_execution_end", (event) => {
+      // The packet holds no retrieved code, so a workspace change only invalidates the cached packet
+      // rather than requiring an index rebuild.
       if (!["edit", "write", "bash"].includes(event.toolName)) return;
-      await options.knowledgeIndex.update();
       builder.invalidate();
     });
 
@@ -113,10 +113,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
         id: `${taskId}:user`, sourceType: "current-user", sourceLocation: "current user request",
         content: query, projectId: options.projectId, taskId, section: "Task",
       });
-      const candidates = gatherContext({
-        projectId: options.projectId, taskId, query, current: [task, ...instructions, ...memories],
-        store: options.store,
-      });
+      const candidates = gatherContext({ current: [task, ...instructions, ...memories] });
       const packet = builder.build({
         projectId: options.projectId, taskId, role: "orchestrator", query, candidates,
         budget: { contextWindow: options.contextWindow ?? 128_000 },

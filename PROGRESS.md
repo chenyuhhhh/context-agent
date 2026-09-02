@@ -12,7 +12,7 @@
 | 1 | npm CLI、独立数据目录、Pi SDK 固定版本、fake-provider 测试底座 | ✅ 已完成 |
 | 2 | 角色契约、Model Binding、Run Manager、类型化结果、取消传播 | ✅ 已完成 |
 | 3 | Task Plan、委派调度、直接操作预算、Execution Lease、Guarded 工具策略 | ✅ 已完成 |
-| 4 | SQLite、Knowledge/Archive Index、GSSC Context Packet | ✅ 已完成 |
+| 4 | SQLite、Knowledge/Archive Index、GSSC Context Packet | ⤳ 检索部分已被阶段 24 移除 |
 | 5 | Working Note、Memory Candidate、记忆提升、召回与失效 | ⤳ 已被阶段 10 取代 |
 | 6 | 移入并重构 Shadow scheduler、runner 与 reporting | ✅ 已完成 |
 | 7 | 完成门、TUI、可观察性、数据治理命令 | ✅ 已完成 |
@@ -911,6 +911,36 @@ npm run verify        通过
 13 个测试文件、146 个测试通过
 跨进程 duplicate      1 committed / 3 conflict
 付费 smoke            本轮未运行
+```
+
+## 阶段 24：移除上下文预检索
+
+**状态：已完成**
+
+上下文包此前用**用户消息**对代码索引与会话档案做 BM25，并把命中结果注入。本阶段移除该行为：包内只保留模型无法自行索取的内容。
+
+判断依据：
+
+- **检索键是错的。** 一句"修一下这个 bug"对索引几乎没有信息量；模型读完报错后清楚该 grep 什么。命中的代码切片还带 `authority: 0.9`，仅次于用户请求本身——一次词面巧合的权威性高于已整理的长期记忆；
+- **两个参考实现都不这么做，且是从相反起点得出同一结论。** Pi 只注入 context files；grok-build 拥有完整混合检索栈（FTS5 + 向量 + MMR + 时间衰减、三个 scope），却仍把它做成 `memory_search`/`memory_get` 工具，并在工具描述里教模型何时调用（含"压缩之后可能丢了上下文，这时该来搜"）。
+
+已完成内容：
+
+- 删除 `knowledge-index.ts` 与 `knowledge_*` FTS5 表、`archive_fts`，以及 `gather.ts` 中两路 BM25 注入；档案改为按时间倒序的普通列表读取，仍用于审计与导出；
+- 上下文包现只含：当前用户请求、项目指令文件、已整理记忆。实测三类来源、462 token，仓库中无关代码不会出现在包内；
+- 保留并强调包真正独有的部分：来源标注与指纹、`instruction-authority` 显式标记、按角色的预算账本与 `/context` 解释能力；
+- 评测 variant `gssc` 更名为 `context`——它衡量的已不再是检索，而是"把三类内容组装成带来源与权限标注的包"；
+- 新增 [ADR-0032](./docs/adr/0032-inject-only-what-the-model-cannot-fetch.md)，取代 ADR-0006 中的检索部分；ADR-0013 的检索投影随之不再存在。
+
+净删除约 335 行（含测试）。
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           13 个测试文件、144 个测试通过（阶段 23 为 146，减少的 2 项为已删除行为的测试）
+npm run build      通过
+npm run verify     通过（连续 2 次）
 ```
 
 ## 下一步

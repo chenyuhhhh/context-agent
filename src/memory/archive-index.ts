@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ArchiveArtifactKind, ArchiveArtifactRecord, RetrievalStore, SearchHit } from "./sqlite.js";
+import type { ArchiveArtifactKind, ArchiveArtifactRecord, RetrievalStore } from "./sqlite.js";
 
 const CURATED_KINDS = new Set<ArchiveArtifactKind>([
   "user-message", "approved-plan", "run-result", "working-note", "shadow-report",
@@ -34,7 +34,8 @@ export class SessionArchiveIndex {
     return artifact;
   }
 
-  search(projectId: string, query: string, limit = 20): SearchHit[] {
-    return this.store.searchArchive(projectId, query, limit);
+  /** Recent artifacts, newest first, for inspection and export. */
+  list(projectId: string, limit = 50): ArchiveArtifactRecord[] {
+    return this.store.listArchiveArtifacts(projectId, limit);
   }
 }

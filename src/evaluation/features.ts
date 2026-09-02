@@ -7,10 +7,18 @@ export interface EvaluationFeatures {
   shadow: boolean;
 }
 
-/** The product runs every governed feature; see PRODUCT_FEATURES. */
+/**
+ * The product runs every governed feature; see PRODUCT_FEATURES.
+ *
+ * `context` was called `gssc` while the packet performed BM25 retrieval over the code index and the
+ * session archive. That retrieval was removed — searching on the user's message is a poor proxy for
+ * what the model needs, and it can reach code with read/grep/find — so the variant now measures what
+ * remains: assembling the request, the project's instruction file, and consolidated memory into one
+ * attributed packet with explicit instruction authority.
+ */
 const FEATURES: Record<Exclude<EvaluationVariant, "pi-baseline">, EvaluationFeatures> = {
   delegation: { delegation: true, gssc: false, memory: false, shadow: false },
-  gssc: { delegation: true, gssc: true, memory: false, shadow: false },
+  context: { delegation: true, gssc: true, memory: false, shadow: false },
   shadow: { delegation: true, gssc: true, memory: false, shadow: true },
   full: { delegation: true, gssc: true, memory: false, shadow: true },
 };

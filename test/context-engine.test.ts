@@ -6,7 +6,6 @@ import { ContextPacketBuilder, createContextCandidate, estimateTokens } from "..
 import { gatherContext } from "../src/context-engine/gather.js";
 import { findProjectInstructionFile, loadProjectInstructions } from "../src/context-engine/project-instructions.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
-import { KnowledgeIndex } from "../src/memory/knowledge-index.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
 
 const directories: string[] = [];
@@ -18,30 +17,13 @@ async function temporary(): Promise<string> {
 }
 
 describe("SQLite retrieval indexes", () => {
-  it("incrementally chunks searchable files and hard-excludes sensitive content", async () => {
-    const root = await temporary();
-    await mkdir(path.join(root, "src"));
-    await writeFile(path.join(root, "src", "feature.ts"), "export function packetBudget() { return 'context packet'; }\n");
-    await writeFile(path.join(root, ".env.local"), "TOKEN=context-packet-secret\n");
-    await writeFile(path.join(root, ".gitignore"), "ignored.md\n");
-    await writeFile(path.join(root, "ignored.md"), "context packet ignored\n");
-    const store = new NodeSqliteStore();
-    const index = new KnowledgeIndex({ root, projectId: "project-a", store });
-    expect(await index.update()).toMatchObject({ indexed: 2, excluded: 2 });
-    expect(index.search("packet budget")).toHaveLength(1);
-    expect(index.search("secret")).toHaveLength(0);
-    expect((await index.update()).unchanged).toBe(2);
-    await rm(path.join(root, "src", "feature.ts"));
-    expect((await index.update()).removed).toBe(1);
-    store.close();
-  });
 
-  it("indexes only typed curated archive artifacts and isolates projects", () => {
+  it("stores only typed curated archive artifacts and isolates projects", () => {
     const store = new NodeSqliteStore();
     const archive = new SessionArchiveIndex(store);
     archive.add({ id: "a", projectId: "one", sessionId: "s", kind: "run-result", content: "validation packet passed", source: "session:s" });
     archive.add({ id: "b", projectId: "two", sessionId: "s", kind: "run-result", content: "validation packet failed", source: "session:s" });
-    expect(archive.search("one", "validation packet").map((hit) => hit.id)).toEqual(["a"]);
+    expect(archive.list("one").map((item) => item.id)).toEqual(["a"]);
     expect(() => archive.add({ id: "x", projectId: "one", sessionId: "s", kind: "thinking" as never, content: "secret thought", source: "session:s" })).toThrow(/not indexable/);
     store.close();
   });
@@ -81,15 +63,6 @@ describe("GSSC Context Packet", () => {
     ] })).toThrow(/protected/);
   });
 
-  it("gathers FTS evidence from knowledge and curated archives", async () => {
-    const root = await temporary(); await writeFile(path.join(root, "README.md"), "# Packet\nA special zebra context fact.\n");
-    const store = new NodeSqliteStore(); await new KnowledgeIndex({ root, projectId: "p", store }).update();
-    new SessionArchiveIndex(store).add({ id: "r", projectId: "p", sessionId: "s", kind: "run-result", content: "zebra validation passed", source: "run:r" });
-    const gathered = gatherContext({ projectId: "p", taskId: "t", query: "zebra", current: [], store });
-    expect(gathered.map((item) => item.sourceType)).toEqual(expect.arrayContaining(["current-code", "run-result"]));
-    expect(estimateTokens(gathered[0].content)).toBeGreaterThan(0);
-    store.close();
-  });
 });
 
 describe("Project instructions", () => {
@@ -144,17 +117,21 @@ describe("Project instructions", () => {
     }
   });
 
-  it("keeps instruction files out of the knowledge index so they are never chunked", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "context-agent-instructions-index-"));
+  it("loads exactly one instruction file and nothing else from the workspace", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "context-agent-instructions-only-"));
     try {
       await writeFile(path.join(root, "AGENTS.md"), "# Rules\nUnique instruction marker.\n");
-      await writeFile(path.join(root, "CLAUDE.md"), "# Rules\nUnique instruction marker.\n");
-      await writeFile(path.join(root, "notes.md"), "# Notes\nOrdinary indexable content.\n");
-      const store = new NodeSqliteStore();
-      await new KnowledgeIndex({ root, projectId: "p", store }).update();
-      expect(store.searchKnowledge("p", "instruction marker")).toHaveLength(0);
-      expect(store.searchKnowledge("p", "indexable content").length).toBeGreaterThan(0);
-      store.close();
+      await writeFile(path.join(root, "notes.md"), "# Notes\nOrdinary repository content.\n");
+      await writeFile(path.join(root, "src.ts"), "export const answer = 42;\n");
+
+      // The packet carries what the model cannot ask for; everything else is reached with read/grep.
+      const loaded = await loadProjectInstructions({ root, projectId: root, trusted: true });
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0].sourceLocation).toBe("AGENTS.md");
+      const gathered = gatherContext({ current: loaded });
+      expect(gathered).toHaveLength(1);
+      expect(JSON.stringify(gathered)).not.toContain("Ordinary repository content");
+      expect(JSON.stringify(gathered)).not.toContain("answer = 42");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

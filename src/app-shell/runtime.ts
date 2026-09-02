@@ -14,7 +14,6 @@ import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
 import { TrustStore } from "./trust.js";
-import { KnowledgeIndex } from "../memory/knowledge-index.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { MemoryRunner } from "../memory/memory-runner.js";
 import { createFlushExtension } from "../memory/flush-extension.js";
@@ -123,8 +122,6 @@ export async function createProductRuntime(
   }) => {
     // Project Pi settings are intentionally not loaded before context-agent trust exists.
     const settingsManager = SettingsManager.inMemory();
-    const knowledgeIndex = new KnowledgeIndex({ root: effectiveCwd, projectId: effectiveCwd, store: retrievalStore });
-    await knowledgeIndex.update();
     const sandbox = safetyMode === "isolated"
       ? new DockerIsolatedBackend({ ...options.sandbox, projectRoot: effectiveCwd })
       : undefined;
@@ -170,7 +167,6 @@ export async function createProductRuntime(
       root: effectiveCwd,
       trusted: () => trustStore.isTrusted(effectiveCwd),
       store: retrievalStore,
-      knowledgeIndex,
       memoryStore,
       includeMemory: runtimeFeatures.memory,
       state: uiState,

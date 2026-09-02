@@ -8,7 +8,7 @@ import { BENCHMARK_SHADOW_PROFILE, PRODUCT_SHADOW_PROFILE } from "../shadow/prof
  * inside a fixed-task, fixed-seed matrix would make trials order-dependent. Memory is measured by
  * the separate cross-session suite instead.
  */
-export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "gssc", "shadow", "full"] as const;
+export const EVALUATION_VARIANTS = ["pi-baseline", "delegation", "context", "shadow", "full"] as const;
 export type EvaluationVariant = typeof EVALUATION_VARIANTS[number];
 
 export interface EvaluationModel {

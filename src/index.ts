@@ -121,14 +121,11 @@ export {
   NodeSqliteStore,
   type ArchiveArtifactKind,
   type ArchiveArtifactRecord,
-  type KnowledgeChunkRecord,
-  type KnowledgeDocumentRecord,
   type MemorySourceRef,
   type PacketAuditRecord,
   type RetrievalStore,
   type SearchHit,
 } from "./memory/sqlite.js";
-export { KnowledgeIndex, type IndexReport, type KnowledgeIndexOptions } from "./memory/knowledge-index.js";
 export { SessionArchiveIndex, type ArchiveArtifactInput } from "./memory/archive-index.js";
 export { createMemoryTools, type MemoryToolContext } from "./memory/memory-tools.js";
 export {

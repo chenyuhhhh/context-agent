@@ -12,26 +12,6 @@ export interface SearchHit {
   metadata: Record<string, unknown>;
 }
 
-export interface KnowledgeDocumentRecord {
-  path: string;
-  projectId: string;
-  mtimeMs: number;
-  size: number;
-  fingerprint: string;
-  language?: string;
-}
-
-export interface KnowledgeChunkRecord {
-  id: string;
-  projectId: string;
-  path: string;
-  lineStart: number;
-  lineEnd: number;
-  content: string;
-  fingerprint: string;
-  language?: string;
-}
-
 export type ArchiveArtifactKind =
   | "user-message"
   | "approved-plan"
@@ -73,13 +53,9 @@ export interface PacketAuditRecord {
 }
 
 export interface RetrievalStore {
-  upsertKnowledgeDocument(document: KnowledgeDocumentRecord, chunks: KnowledgeChunkRecord[]): void;
-  getKnowledgeDocument(projectId: string, path: string): KnowledgeDocumentRecord | undefined;
-  listKnowledgePaths(projectId: string): string[];
   deleteKnowledgeDocument(projectId: string, path: string): void;
-  searchKnowledge(projectId: string, query: string, limit?: number): SearchHit[];
   upsertArchiveArtifact(artifact: ArchiveArtifactRecord): void;
-  searchArchive(projectId: string, query: string, limit?: number): SearchHit[];
+  listArchiveArtifacts(projectId: string, limit?: number): ArchiveArtifactRecord[];
   savePacketAudit(record: PacketAuditRecord): void;
   close(): void;
 }
@@ -142,6 +118,13 @@ const MIGRATIONS = [
   DROP TABLE IF EXISTS memories;
   DROP TABLE IF EXISTS memory_candidates;
   `,
+  // Retrieval into the packet was removed: the model reaches code through read/grep/find instead.
+  `
+  DROP TABLE IF EXISTS knowledge_fts;
+  DROP TABLE IF EXISTS knowledge_chunks;
+  DROP TABLE IF EXISTS knowledge_documents;
+  DROP TABLE IF EXISTS archive_fts;
+  `,
 ] as const;
 
 function ftsQuery(query: string): string | undefined {
@@ -180,42 +163,6 @@ export class NodeSqliteStore implements RetrievalStore {
     }
   }
 
-  upsertKnowledgeDocument(document: KnowledgeDocumentRecord, chunks: KnowledgeChunkRecord[]): void {
-    this.#database.exec("BEGIN IMMEDIATE");
-    try {
-      const oldIds = this.#database.prepare("SELECT id FROM knowledge_chunks WHERE project_id=? AND path=?")
-        .all(document.projectId, document.path).map((row) => String(objectRow(row).id));
-      const deleteFts = this.#database.prepare("DELETE FROM knowledge_fts WHERE id=?");
-      for (const id of oldIds) deleteFts.run(id);
-      this.#database.prepare("DELETE FROM knowledge_chunks WHERE project_id=? AND path=?").run(document.projectId, document.path);
-      this.#database.prepare(`INSERT INTO knowledge_documents(project_id,path,mtime_ms,size,fingerprint,language)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,path) DO UPDATE SET mtime_ms=excluded.mtime_ms,size=excluded.size,fingerprint=excluded.fingerprint,language=excluded.language`)
-        .run(document.projectId, document.path, document.mtimeMs, document.size, document.fingerprint, document.language ?? null);
-      const insert = this.#database.prepare("INSERT INTO knowledge_chunks(id,project_id,path,line_start,line_end,content,fingerprint,language) VALUES(?,?,?,?,?,?,?,?)");
-      const insertFts = this.#database.prepare("INSERT INTO knowledge_fts(id,project_id,path,content) VALUES(?,?,?,?)");
-      for (const chunk of chunks) {
-        insert.run(chunk.id, chunk.projectId, chunk.path, chunk.lineStart, chunk.lineEnd, chunk.content, chunk.fingerprint, chunk.language ?? null);
-        insertFts.run(chunk.id, chunk.projectId, chunk.path, chunk.content);
-      }
-      this.#database.exec("COMMIT");
-    } catch (error) {
-      this.#database.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  getKnowledgeDocument(projectId: string, path: string): KnowledgeDocumentRecord | undefined {
-    const raw = this.#database.prepare("SELECT * FROM knowledge_documents WHERE project_id=? AND path=?").get(projectId, path);
-    if (!raw) return undefined;
-    const row = objectRow(raw);
-    return { projectId, path, mtimeMs: Number(row.mtime_ms), size: Number(row.size), fingerprint: String(row.fingerprint), language: row.language ? String(row.language) : undefined };
-  }
-
-  listKnowledgePaths(projectId: string): string[] {
-    return this.#database.prepare("SELECT path FROM knowledge_documents WHERE project_id=? ORDER BY path").all(projectId)
-      .map((row) => String(objectRow(row).path));
-  }
-
   deleteKnowledgeDocument(projectId: string, path: string): void {
     this.#database.exec("BEGIN IMMEDIATE");
     try {
@@ -227,39 +174,34 @@ export class NodeSqliteStore implements RetrievalStore {
     } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
   }
 
-  searchKnowledge(projectId: string, query: string, limit = 20): SearchHit[] {
-    const match = ftsQuery(query);
-    if (!match) return [];
-    return this.#database.prepare(`SELECT c.*, bm25(knowledge_fts, 0, 0, 1, 4) rank FROM knowledge_fts
-      JOIN knowledge_chunks c ON c.id=knowledge_fts.id WHERE knowledge_fts MATCH ? AND knowledge_fts.project_id=? ORDER BY rank LIMIT ?`)
-      .all(match, projectId, limit).map((raw) => {
-        const row = objectRow(raw); const rank = Math.abs(Number(row.rank));
-        return { id: String(row.id), content: String(row.content), source: String(row.path), lineStart: Number(row.line_start), lineEnd: Number(row.line_end), score: 1 / (1 + rank), metadata: { language: row.language, fingerprint: row.fingerprint } };
-      });
-  }
-
   upsertArchiveArtifact(artifact: ArchiveArtifactRecord): void {
     this.#database.exec("BEGIN IMMEDIATE");
     try {
-      this.#database.prepare("DELETE FROM archive_fts WHERE id=?").run(artifact.id);
       this.#database.prepare(`INSERT INTO archive_artifacts(id,project_id,session_id,task_id,kind,content,source,created_at,fingerprint)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,session_id=excluded.session_id,task_id=excluded.task_id,kind=excluded.kind,content=excluded.content,source=excluded.source,created_at=excluded.created_at,fingerprint=excluded.fingerprint`)
         .run(artifact.id, artifact.projectId, artifact.sessionId, artifact.taskId ?? null, artifact.kind, artifact.content, artifact.source, artifact.createdAt, artifact.fingerprint);
-      this.#database.prepare("INSERT INTO archive_fts(id,project_id,content) VALUES(?,?,?)").run(artifact.id, artifact.projectId, artifact.content);
       this.#database.exec("COMMIT");
     } catch (error) { this.#database.exec("ROLLBACK"); throw error; }
   }
 
-  searchArchive(projectId: string, query: string, limit = 20): SearchHit[] {
-    const match = ftsQuery(query);
-    if (!match) return [];
-    return this.#database.prepare(`SELECT a.*, bm25(archive_fts, 0, 0, 3) rank FROM archive_fts
-      JOIN archive_artifacts a ON a.id=archive_fts.id WHERE archive_fts MATCH ? AND archive_fts.project_id=? ORDER BY rank LIMIT ?`)
-      .all(match, projectId, limit).map((raw) => {
-        const row = objectRow(raw); const rank = Math.abs(Number(row.rank));
-        return { id: String(row.id), content: String(row.content), source: String(row.source), score: 1 / (1 + rank), metadata: { sessionId: row.session_id, taskId: row.task_id, kind: row.kind, createdAt: row.created_at, fingerprint: row.fingerprint } };
+  /**
+   * Recent curated artifacts, newest first.
+   *
+   * The archive exists for inspection and export, not retrieval: nothing from it is injected into a
+   * packet, so it needs an ordered read rather than a search index.
+   */
+  listArchiveArtifacts(projectId: string, limit = 50): ArchiveArtifactRecord[] {
+    return this.#database.prepare(
+      "SELECT * FROM archive_artifacts WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT ?")
+      .all(projectId, limit).map((raw) => {
+        const row = objectRow(raw);
+        return { id: String(row.id), projectId: String(row.project_id), sessionId: String(row.session_id),
+          taskId: row.task_id ? String(row.task_id) : undefined,
+          kind: String(row.kind) as ArchiveArtifactKind, content: String(row.content),
+          source: String(row.source), createdAt: String(row.created_at), fingerprint: String(row.fingerprint) };
       });
   }
+
 
   savePacketAudit(record: PacketAuditRecord): void {
     this.#database.prepare(`INSERT OR REPLACE INTO packet_audits(id,project_id,task_id,role,created_at,token_estimate,token_budget,selected_count,excluded_count,source_stats_json,score_breakdown_json)

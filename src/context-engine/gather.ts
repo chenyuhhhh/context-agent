@@ -1,39 +1,22 @@
 import type { ContextCandidate } from "./context-packet.js";
-import { createContextCandidate } from "./context-packet.js";
-import type { RetrievalStore } from "../memory/sqlite.js";
 
 export interface GatherContextOptions {
-  projectId: string;
-  taskId: string;
-  query: string;
   current: ContextCandidate[];
   artifacts?: ContextCandidate[];
-  store?: Pick<RetrievalStore, "searchKnowledge" | "searchArchive">;
-  limitPerIndex?: number;
 }
 
-/** Gather is additive and attributed; hard filtering remains the Select phase's responsibility. */
+/**
+ * Collect the candidates a packet is assembled from.
+ *
+ * Deliberately no retrieval. An earlier version ran the user's message through BM25 over the code
+ * index and the session archive and injected whatever it hit, which searches on the wrong key: "fix
+ * this bug" tells an index almost nothing, while the model — after reading the error — knows exactly
+ * what to grep for. Pi injects only its context files, and grok-build, despite owning a full hybrid
+ * retrieval stack, still exposes memory search as a tool the model calls when it judges it useful.
+ *
+ * So the packet carries what the model cannot ask for — the request, the project's instructions, and
+ * consolidated memory — and everything else is reached through read, grep, find, and search_memory.
+ */
 export function gatherContext(options: GatherContextOptions): ContextCandidate[] {
-  const gathered = [...options.current, ...(options.artifacts ?? [])];
-  if (!options.store) return gathered;
-  const limit = options.limitPerIndex ?? 20;
-  for (const hit of options.store.searchKnowledge(options.projectId, options.query, limit)) {
-    gathered.push(createContextCandidate({
-      id: `knowledge:${hit.id}`, sourceType: "current-code", sourceLocation: `${hit.source}:${hit.lineStart ?? 1}-${hit.lineEnd ?? 1}`,
-      content: hit.content, projectId: options.projectId, taskId: options.taskId, section: "Current Evidence", normative: false,
-      authority: 0.9,
-    }));
-  }
-  for (const hit of options.store.searchArchive(options.projectId, options.query, limit)) {
-    const kind = String(hit.metadata.kind ?? "session-archive");
-    gathered.push(createContextCandidate({
-      id: `archive:${hit.id}`,
-      sourceType: kind === "run-result" ? "run-result" : kind === "working-note" ? "working-note" : kind === "shadow-report" ? "shadow-report" : "session-archive",
-      sourceLocation: hit.source, content: hit.content, projectId: options.projectId,
-      taskId: typeof hit.metadata.taskId === "string" ? hit.metadata.taskId : undefined,
-      section: kind === "shadow-report" ? "Shadow Reports" : kind === "run-result" ? "Prior Agent Results" : kind === "working-note" ? "Open Questions" : "Prior Agent Results",
-      normative: kind === "approved-plan",
-    }));
-  }
-  return gathered;
+  return [...options.current, ...(options.artifacts ?? [])];
 }

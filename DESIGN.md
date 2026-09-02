@@ -9,7 +9,7 @@
 产品不重做 Pi 已有的模型接入、ReAct Agent Loop、多轮工具调用、Session、Compaction、InteractiveMode、基础工具和用量统计。新增价值集中在：
 
 - 编排器、资料代理与执行代理的确定性职责分工；
-- GSSC Context Packet；
+- 只注入模型无法自行索取内容的 Context Packet；
 - 结构化 Task Plan、Working Note 和 Run Result；
 - 以 markdown 文档保存、在压缩前抽取并定期整理的长期记忆；
 - 吸收后的只读 Shadow 并行审阅；
@@ -20,7 +20,7 @@
 
 ### 目标
 
-第一版是展示型 Agent 项目，核心命题是：在同一 Pi、主模型、任务和工具条件下，结构化编排、GSSC、长期记忆和 Shadow 是否能提高任务成功率，以及增加多少成本。
+第一版是展示型 Agent 项目，核心命题是：在同一 Pi、主模型、任务和工具条件下，结构化编排、上下文包、长期记忆和 Shadow 是否能提高任务成功率，以及增加多少成本。
 
 ### 排除项
 
@@ -54,7 +54,6 @@ context-agent CLI
 │   ├── Working Notes
 │   ├── Long-term Memory
 │   ├── Session Archive Index
-│   └── Knowledge Index
 │
 ├── Policy and Isolation
 │   ├── Direct-operation Budget
@@ -168,18 +167,19 @@ pending → running → completed
 
 `not_run` 或 `unavailable` 在验收明确要求对应检查时阻塞完成；`preexisting_failure` 单独呈现。Completion Review 是建议性证据，不是完成门：只有编排器可以结合计划、验证、Shadow 意见和用户指令决定 complete、reopen 或 blocked。交互模式把重要选择、风险取舍、权限批准和无法自动判定的问题放到用户控制点；headless 只能使用评测前固定的通用自治策略，不能反向改变交互产品语义。
 
-## 7. GSSC Context Engine
+## 7. Context Engine
 
 ### Gather
 
-上下文候选分四级：
+上下文包**只注入模型无法自行索取的内容**：
 
-1. 当前用户请求、可信项目指令、Task Plan、当前代码和测试；
-2. 已整理的长期记忆文档；
-3. Session Archive、Working Note、Run Result 和 Shadow Report；
-4. 外部资料（第一版为空）。
+1. 当前用户请求；
+2. 项目指令文件（受信任时具有指令权）；
+3. 已整理的长期记忆文档。
 
 每个候选携带 ID、来源类型、来源位置、采集时间、Project/Task 作用域、内容指纹、指令权标记和权威等级。
+
+**不做预检索。** 早期版本用用户消息对代码索引与会话档案做 BM25 并注入命中结果，这是在错误的键上检索：一句"修一下这个 bug"对索引几乎没有信息量，而模型读完报错后清楚该 grep 什么。Pi 只注入其 context files；grok-build 拥有完整的混合检索栈（FTS5 + 向量 + MMR + 时间衰减），却仍把记忆搜索做成模型按需调用的工具而非注入。代码与历史因此交给 `read`/`grep`/`find` 与 `search_memory`。
 
 ### Select
 
@@ -194,8 +194,6 @@ task continuity     0.05
 ```
 
 候选按 MMR（默认 λ=0.75）去重。规范性要求和描述性事实分别处理，不能用一个简单数值让旧代码状态覆盖用户的新目标，也不能让用户目标伪造“已经完成”的事实。
-
-第一版使用 SQLite FTS5/BM25；保留 `SemanticRetriever` 接口但默认没有实现。
 
 ### Structure
 
@@ -233,16 +231,7 @@ Budget Ledger
 
 Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆或 Shadow Report 变化后失效，在下一认知边界重建。内容通过 Pi `context` hook 临时注入，不持久追加到主对话；Session 默认只保存 Packet ID、来源统计、分数分解和预算。
 
-## 8. 索引、笔记和长期记忆
-
-### Knowledge Index
-
-- Markdown 按标题切分；代码默认按 120 行窗口、20 行重叠切分。
-- 硬排除 `AGENTS*.md` 与 `CLAUDE*.md`：指令文件整篇加载，不进检索索引（见 ADR-0030）。
-- 记录路径、行号、语言、mtime 和内容指纹。
-- Session 启动、产品工具修改和外部文件监听事件触发增量更新。
-- 遵循 ignore 文件，并硬排除 `.git`、依赖、构建产物、二进制、超过 1 MiB 的文件、`.env*`、私钥、认证目录和用户追加的敏感路径。
-- 硬凭据排除不能由项目配置取消。
+## 8. 档案、笔记和长期记忆
 
 ### Working Note
 
@@ -392,7 +381,7 @@ Linux 默认：
 ```text
 Pi baseline
 + delegation
-+ GSSC
++ Context
 + memory
 + Shadow
 full system
@@ -431,7 +420,7 @@ Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 
 1. 建立 `context-agent` npm CLI、独立数据目录、Pi 0.84.1 SDK pin 和 fake-provider 测试底座；
 2. 实现角色契约、Model Binding、Run Manager、typed result 和取消传播；
 3. 实现 Task Plan、委派调度、直接操作预算、Execution Lease，以及宿主机 Guarded 工具策略；
-4. 实现 SQLite、Knowledge/Archive Index 和 GSSC Packet；
+4. 实现 SQLite、Archive Index 和 Context Packet；
 5. 实现 Working Note、Flush、Consolidation 与记忆文档读写；
 6. 移入并重构 Shadow scheduler、runner 和 reporting；
 7. 接入完成门、TUI、可观察性和数据治理命令，形成可交互的完整 Guarded MVP；
@@ -454,7 +443,7 @@ Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 
 ## 15. 主要风险
 
 - Pi SDK 升级可能破坏内部集成，因此固定版本并建立兼容测试；
-- GSSC 可能删除关键上下文，因此必须记录排除原因并用标注任务测 recall；
+- 上下文包可能删除关键内容，因此必须记录排除原因并用标注任务测 recall；
 - 压缩模型可能引入事实，因此限制压缩对象并保留来源；
 - Docker 在 Windows/macOS 的路径和性能差异需要真实平台 smoke；
 - `node:sqlite` 仍为实验 API，因此通过 adapter 隔离；

@@ -34,7 +34,7 @@ Options:
       --import-pi-provider NAME
                         Explicitly import one provider from ~/.pi/agent and exit
       --eval-variant NAME
-                        Run a product ablation variant (delegation|gssc|memory|shadow|full)
+                        Run a product ablation variant (delegation|context|shadow|full)
       --eval-seed N      Set the reproducible uint32 evaluation seed
       --purge-debug      Delete all saved debug events and exit
   -h, --help             Show this help
@@ -99,7 +99,7 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       index += 1;
     } else if (arg === "--eval-variant") {
       const variant = parseProductEvaluationVariant(args[index + 1]);
-      if (!variant) throw new Error("--eval-variant requires delegation|gssc|memory|shadow|full");
+      if (!variant) throw new Error("--eval-variant requires delegation|context|shadow|full");
       options.evaluation = { ...options.evaluation, variant };
       index += 1;
     } else if (arg === "--eval-seed") {
