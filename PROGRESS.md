@@ -901,6 +901,7 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 - Marker 直接写模型观察到的 expected prefix hash，不再在 range check 后重新读取文件计算 identity；外部 replacement 即使落在校验后也令 marker 失效并从 offset 0 重读；
 - Forget 在同一事务中推进 epoch、重置 revision 并清除所有内容来源；删除错误不再静默吞掉。Flush 在模型调用前捕获 epoch，跨越 forget 的输出被拒绝且不会再次提交旧 prefix/cache；
 - Legacy numeric consumed marker 无法证明 identity，迁移时安全归零，不再 adoption 当前未知文件；
+- 项目仍处开发阶段且旧用户数据无需保留，旧 `memories`/`memory_candidates` table 的 destructive DROP 明确接受，不实现迁移、备份或导入工具，也不再列为发布前确认项；
 - 新增确定性/真实多进程回归：exactly-one current head、identical output、manual canonical edit 不 wedge、generation recovery、append replacement after validation、stale Flush/Session Note after forget、跨进程 SIGKILL 与 8K records。
 
 验证记录：

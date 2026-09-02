@@ -19,7 +19,7 @@
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：第十二轮三个 P0 已通过共享 cross-process coordination transaction、完整 generation journal 和 expected-prefix marker 协议关闭；Flush 也绑定 forget epoch，legacy unverifiable marker 安全归零。当前确定性与真实多进程验证通过，未发现新的数据丢失/遗忘复活 blocker。本文末尾的第十三轮实施结论取代前文历史结论。
+- 当前结论：第十二轮三个 P0 已通过共享 cross-process coordination transaction、完整 generation journal 和 expected-prefix marker 协议关闭；Flush 也绑定 forget epoch，legacy unverifiable marker 安全归零。当前确定性与真实多进程验证通过，未发现新的数据丢失/遗忘复活 blocker。项目仍处开发阶段且无须保留旧数据，destructive 旧 SQLite table DROP 已明确接受，不再是发布前确认项。本文末尾的第十三轮实施结论取代前文历史结论。
 
 ## 验证情况
 
@@ -1030,7 +1030,7 @@ build             通过
 
 ## 第十三轮合并结论
 
-此前反复失败的根因是试图用多个 filesystem check-then-act 序列模拟事务。本轮不再增加最终检查，而是把唯一 head、forget epoch 和受治理 writer 放进具备 crash-release 的同一个跨进程事务，并让完整 journal承担跨文件恢复。第十二轮三个 P0 及两个 P1 已关闭；从本次复审范围看可以合并。发布前仍需按既有决定确认 destructive 旧 SQLite migration 的用户数据前提。
+此前反复失败的根因是试图用多个 filesystem check-then-act 序列模拟事务。本轮不再增加最终检查，而是把唯一 head、forget epoch 和受治理 writer 放进具备 crash-release 的同一个跨进程事务，并让完整 journal承担跨文件恢复。第十二轮三个 P0 及两个 P1 已关闭；当前实现已合并到 `main`。项目仍处开发阶段且旧数据明确无需保留，因此 destructive 旧 SQLite table DROP 不再构成迁移或发布 blocker。
 
 # 第三轮最终结论（历史）
 
