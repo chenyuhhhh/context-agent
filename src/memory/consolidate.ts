@@ -103,10 +103,13 @@ export interface ConsolidationMessage {
   /** Absolute offsets read from each note: where reading began and ended, by stem. */
   consumedFrom: Record<string, number>;
   consumedTo: Record<string, number>;
-  /** Absolute range of the append log this message read, and a hash of exactly that text. */
+  /** Hash of each note's complete prefix through consumedTo, from the model-input snapshot. */
+  consumedPrefixHashes: Record<string, string>;
+  /** Absolute range of the append log this message read, and hashes from the same snapshot. */
   appendsFrom?: number;
   appendsTo?: number;
   appendsHash?: string;
+  appendsPrefixHash?: string;
   /**
    * A note the model saw only part of, with the text that was not sent.
    *
@@ -151,13 +154,14 @@ export function buildConsolidationMessage(
   notes: readonly SessionNote[],
   existingMemory?: string,
   /** Pending append-log text, and where in the log it starts. */
-  appends?: { content: string; from: number },
+  appends?: { content: string; from: number; prefix?: string },
 ): ConsolidationMessage | undefined {
   const parts: string[] = [];
   const processedStems: string[] = [];
   const noteHashes: Record<string, string> = {};
   const consumedFrom: Record<string, number> = {};
   const consumedTo: Record<string, number> = {};
+  const consumedPrefixHashes: Record<string, string> = {};
   const separator = "\n\n";
   let used = 0;
 
@@ -179,6 +183,7 @@ export function buildConsolidationMessage(
   let appendsFrom: number | undefined;
   let appendsTo: number | undefined;
   let appendsHash: string | undefined;
+  let appendsPrefixHash: string | undefined;
   if (appends && appends.content.trim()) {
     const frame = "--- Pending appends ---\n";
     const share = Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 3);
@@ -190,6 +195,7 @@ export function buildConsolidationMessage(
       appendsFrom = appends.from;
       appendsTo = appends.from + included.length;
       appendsHash = contentHash(included);
+      appendsPrefixHash = contentHash(`${appends.prefix ?? ""}${included}`);
     }
   }
 
@@ -207,6 +213,7 @@ export function buildConsolidationMessage(
       noteHashes[note.stem] = note.hash;
       consumedFrom[note.stem] = note.consumedThrough;
       consumedTo[note.stem] = note.consumedThrough + note.content.length;
+      consumedPrefixHashes[note.stem] = contentHash(`${note.prefix ?? ""}${note.content}`);
       used += cost(whole);
       continue;
     }
@@ -225,13 +232,14 @@ export function buildConsolidationMessage(
     noteHashes[note.stem] = contentHash(note.content.slice(0, split.head.length));
     consumedFrom[note.stem] = note.consumedThrough;
     consumedTo[note.stem] = note.consumedThrough + split.head.length;
+    consumedPrefixHashes[note.stem] = contentHash(`${note.prefix ?? ""}${note.content.slice(0, split.head.length)}`);
     break;
   }
 
   if (processedStems.length === 0 && !partial) return undefined;
   const content = parts.join(separator);
-  return { content, processedStems, noteHashes, consumedFrom, consumedTo,
-    ...(appendsTo !== undefined ? { appendsFrom, appendsTo, appendsHash } : {}),
+  return { content, processedStems, noteHashes, consumedFrom, consumedTo, consumedPrefixHashes,
+    ...(appendsTo !== undefined ? { appendsFrom, appendsTo, appendsHash, appendsPrefixHash } : {}),
     ...(partial ? { partial } : {}) };
 }
 
@@ -272,11 +280,12 @@ export async function consolidateMemory(options: {
   if (!gate.proceed) return { status: "skipped", reason: gate.reason };
 
   const existingRaw = await options.store.readMemory("workspace");
-  // Consolidation replaces only the document it owns; the append log is separate and only the part
-  // actually placed in the message is recorded as folded in.
-  const baseHash = await options.store.consolidatedHash();
-  const epoch = await options.store.readEpoch();
-  const consolidated = await options.store.readConsolidated();
+  // Head hash, logical revision, and forget epoch must come from one coordinated snapshot. Reading
+  // them separately would let a publish or forget land between the fields.
+  const snapshot = await options.store.consolidatedSnapshot();
+  const baseHash = snapshot.hash;
+  const epoch = snapshot.epoch;
+  const consolidated = snapshot.content;
   const appends = await options.store.readPendingAppends();
   const message = buildConsolidationMessage(gate.notes, consolidated, appends);
   if (!message) return { status: "skipped", reason: "no readable sessions" };
@@ -326,6 +335,7 @@ export async function consolidateMemory(options: {
       expectedNoteHashes: message.noteHashes,
       consumedFrom: message.consumedFrom,
       consumedTo: message.consumedTo,
+      consumedPrefixHashes: message.consumedPrefixHashes,
       recordConsolidation: false,
     });
     await lock.rollback(hold);
@@ -358,14 +368,15 @@ export async function consolidateMemory(options: {
   const committed = await options.store.commitConsolidation({
     now,
     epoch,
-    memory: { content, expectedHash: baseHash },
+    memory: { content, expectedHash: baseHash, expectedRevision: snapshot.revision },
     ...(message.appendsTo !== undefined
       ? { foldedAppendsThrough: message.appendsTo, foldedAppendsFrom: message.appendsFrom,
-          foldedAppendsHash: message.appendsHash }
+          foldedAppendsHash: message.appendsHash, foldedAppendsPrefixHash: message.appendsPrefixHash }
       : {}),
     expectedNoteHashes: message.noteHashes,
     consumedFrom: message.consumedFrom,
     consumedTo: message.consumedTo,
+    consumedPrefixHashes: message.consumedPrefixHashes,
     recordConsolidation: true,
   });
   if (committed === "conflict") {

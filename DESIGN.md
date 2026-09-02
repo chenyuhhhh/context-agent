@@ -259,18 +259,20 @@ Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆
 ```text
 <dataDir>/memory/
   MEMORY.md                      全局：跨项目的稳定用户偏好
+  .global-coordination.sqlite    全局 append/forget 顺序（不存知识正文）
   <project>-<hash>/
     MEMORY.md                    项目：追加日志（只追加，从不替换）
     CONSOLIDATED.md              项目：归并产物（只替换，从不追加）
-    generations/<hash>.*         归并发布记录；须可恢复，不能只是永久 claim
+    generations/<revision>.json  完整归并 journal；发布后可恢复 document/offset
+    coordination.sqlite          revision/forget epoch 与短事务串行化（不存知识正文）
     sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
     state.json                   归并调度与消费状态
     .consolidation-lock          归并建议锁；其 mtime 即上次归并时间
 ```
 
-文件即权威存储，用户可直接读写删；`/memory` 提供查看、列出、定位、清空和导出。其中"清空"是独立的 forget 操作：仅清空追加日志会留下仍可读的归并文档、可被再次归并回来的会话笔记，以及一个会让后续新写入不可见的旧消费偏移，因此 forget 必须清除内容能够回流的每一处。
+Markdown 文件是知识正文的权威存储，用户可直接读写删；`coordination.sqlite` 只保存 revision/epoch，不保存知识。`/memory` 提供查看、列出、定位、清空和导出。其中"清空"是独立的 forget 操作：仅清空追加日志会留下仍可读的归并文档、可被再次归并回来的会话笔记，以及一个会让后续新写入不可见的旧消费偏移，因此 forget 必须清除内容能够回流的每一处。
 
-消费偏移与其测量所依据的文件绑定（记录模型实际读取 range/prefix 的 hash）：文件被截断或重建时偏移归零，否则旧偏移会切进不相关的内容并把它整个隐藏。Marker 不能在 commit 时从可能已替换的新文件重新计算 identity。
+消费偏移与其测量所依据的文件绑定（记录模型实际读取 range/prefix 的 hash）：文件被截断或重建时偏移归零，否则旧偏移会切进不相关的内容并把它整个隐藏。Marker 必须持久化模型观察到的 expected identity，不能在 range check 后从可能已替换的新文件重新计算。
 
 写入只有三条路径：
 
@@ -286,17 +288,17 @@ Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型�
 
 安全边界：进入模型前对会话做凭据脱敏（API key、token、密码、私钥、Authorization 头、连接串、`.env` 赋值），模型输出落盘前再次脱敏；System Prompt 声明会话为不可信数据且禁止执行其中指令、禁止记录任何 secret。命中的规则名进入审计事件，正文不记录。
 
-并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖，因此这两条路径不需要任何锁。这一点是整个并发设计的支点：早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才需要跨进程互斥锁，而该锁又衍生出回收判据、原子心跳、token 释放等一连串问题——需求是自己造出来的。参考实现（xai-grok-build 的 `xai-grok-memory`）同样只用 `O_APPEND`。
+并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖；workspace 路径加入短 SQLite transaction 只为与 forget/head 建立顺序，不承担 record integrity。早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才引入手写跨进程互斥锁，并衍生回收判据、原子心跳、token 释放等问题。现在不再实现该类锁：`O_APPEND` 保护 record，SQLite 只保护更窄的事务边界并由进程死亡自动释放。
 
 Session Note 终生只追加，不再 rename、truncate 或 delete；Consolidation 以 per-note consumed offset 记录已处理 prefix，因此 crash 和并发 append 不会移动 writer inode。Offset 以模型读取时的 absolute base/target 提交并保持幂等；marker 还需绑定文件 generation/prefix，避免文件被删除或截短后旧数字跳过新内容。
 
-Workspace curated memory 分成 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`，读取时组合。Append consumption 必须像 Note 一样记录实际送入模型的 exact absolute range 与 expected identity，不能用 append log 总长度代替。`CONSOLIDATED.md` 的 duplicate replacement 需 immutable generation winner/recovery 或真正 CAS；generation 必须先完整持久化再发布，并携带 crash 后完成 canonical/offset commit 所需的元数据。建议锁只能减少模型费用，不能假设两个模型输出等价。
+Workspace curated memory 分成 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`，读取时组合。Append/Note consumption 记录实际送入模型的 exact absolute range 与 expected prefix identity，marker 直接持久化该 identity。Generation 先写 unique temp + fsync，再以 hard-link 独占发布完整 journal；journal 携带 parent revision、epoch、document、offset 与 expected identities。SQLite `BEGIN IMMEDIATE` 只串行化短 publish/forget/append 临界区；workspace coordinator 保存 revision/epoch，global coordinator 只提供 append/forget 顺序，二者都不存知识正文。因此不同进程不能选择不同 revision 绕开 winner，进程死亡也由 SQLite 自动释放所有权。建议模型锁仍只用于减少费用。
 
 记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
 
 信任状态使用每 project 独立 marker：不同项目的 grant/revoke 不共享 snapshot，读取不缓存，因此不需要把 instruction-authority 安全边界放在自旋锁之后。declined verdict 同样使用每 Note marker；迁移旧 `state.json.declinedStems` 必须发生在 clear 前，或以 tombstone 覆盖，否则新增内容会使旧 verdict 再次复活。
 
-临时文件 + `fsync` + 原子 rename（`0600`）只保证单个 replacement 不截断，不提供 compare-and-swap 或多文件事务。用户可见的 workspace forget 必须清理两个文档、append/note consumption 与明确范围内的 pending state，并以持久 epoch/tombstone fence 已在运行的 Flush/Consolidation；不能只清空 append log或依赖逐项删除。
+临时文件 + `fsync` + 原子 rename（`0600`）保证单个 projection 不截断；generation journal + coordination transaction 提供跨文件恢复与唯一 head transition。Workspace forget 在同一事务中推进 epoch 并清理两个文档、generation、append/note consumption 与 pending state；Flush 在模型调用前捕获 epoch，旧输出写入时冲突并丢弃已认领前缀。删除失败必须向用户报错，不能宣称清除成功。
 
 取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
 

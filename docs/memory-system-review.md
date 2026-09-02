@@ -12,12 +12,14 @@
 - 第八轮修复提交：`da7bda6`
 - 第九轮修复提交：`e517eb7`
 - 第十轮修复提交：`522e265`
-- 当前复审提交：`c91fc98`
+- 第十一轮修复提交：`4b036de`
+- 第十二轮修复：当前工作区（待提交）
+- 当前复审基线：`26911cd`
 - 本轮主要提交：
   - `dc7157d`：Consolidation hash 校验、单锁提交及 Lock owner token
   - `f000340`：活 PID 不按 heartbeat 回收、typed cancellation、Trust 动态重载和测试修复
   - `4f1e4c2`：记录第四轮修复及本机/跨主机锁保证
-- 当前结论：append budget range、单 base 单 winner、顺序 forget、freshness 和新 marker prefix binding 均已实现并通过回归；但 generation 文件在 canonical publish 前崩溃会永久封死该 base，append log 的送模 range 没有 expected hash/from 校验，且并发中的旧 Consolidation 会在 forget 返回后复活已清除内容。当前仍有三个 P0，不建议直接合并发布。本文末尾的第十一轮复审结论取代前文历史结论。
+- 当前结论：第十二轮三个 P0 已通过共享 cross-process coordination transaction、完整 generation journal 和 expected-prefix marker 协议关闭；Flush 也绑定 forget epoch，legacy unverifiable marker 安全归零。当前确定性与真实多进程验证通过，未发现新的数据丢失/遗忘复活 blocker。本文末尾的第十三轮实施结论取代前文历史结论。
 
 ## 验证情况
 
@@ -909,6 +911,126 @@ build             通过
 ## 第十一轮合并结论
 
 第十轮五项顺序路径修复有效，但 generation crash recovery、append range identity 与 forget lifecycle fence 都属于持久性/数据治理协议，而不是补一条 happy-path test 即可关闭。三个 P0 修复前不建议合并或发布。
+
+# 第十二轮复审：`26911cd`
+
+## 已确认关闭
+
+- Generation 不再按 predecessor content hash 占用唯一后继名，identical-output self-loop 不再直接封死 base。
+- Consolidation message 已返回 append absolute from/to/hash。
+- 主 Consolidation 调用携带开始时 epoch；SIGKILL child fixture 已改用 `consumedFrom/consumedTo`。
+- 当前 `npm run verify` 通过：13 个测试文件、141 个测试通过。
+
+## P0-1：单调 revision 仍未提供唯一 generation winner
+
+涉及 `src/memory/memory-store.ts:496-529`。
+
+`latestRevision()+1` 后的 `open(..., "wx")` 只竞争同一个 revision 号。若 A 已创建 revision 1、尚未替换 canonical，B 会看到 1 并成功创建 revision 2。二者随后都可读取同一个 old canonical、都通过 hash check，再分别 atomic rename，仍然双 committed / last-writer-wins。
+
+当前 build 已用 barrier 确定性复现：A 在创建 revision 1 后停于 `readConsolidated()`，B 创建 revision 2 后也停在同一处，再同时释放；结果为 `["committed", "committed"]`，canonical 非确定地为 A 或 B。
+
+当前回归测试没有验证该不变量：只断言 committed 数量 `>= 1`，且检查最终单篇 replacement 是否同时包含 A/B（该条件无论是否双提交都为 false）。必须断言 exactly one committed，并用确定调度覆盖“第二个 caller 看见第一个 revision 后选择下一号”的路径。
+
+Revision number 解决命名 self-loop，不解决 head CAS。需要一个唯一 current-head transition 原语，或把 revision allocation、head publish 和 consumption 放在同一事务中；不能让每个竞争者通过选择不同 revision 绕开 exclusive create。
+
+## P0-2：epoch check 仍是 check-then-publish，forget 也没有覆盖 Flush
+
+Commit 在写 canonical 前读取 epoch，随后才调用 `writeFileAtomic()`；forget 可恰好发生在该读取返回之后、rename 之前。当前 build 通过在第二次 `readEpoch()` 返回旧值前执行 forget 确定性复现：commit 仍返回 `committed`，`readCurated()` 再次出现 `## Old - resurrected`，epoch 已为 1。
+
+另外：
+
+- `#bumpEpoch()` 是无 CAS 的 read-modify-write；两个进程可把 0 都写成 1，使其中一次 forget 对 epoch1 work 不形成新 fence；
+- `writeSessionNote()`/Flush 与 `appendMemory()` 不读取 epoch，旧 Flush 仍可在 forget 返回后创建新的 Session Note；
+- `GenerationRecord` 不保存 epoch，`recoverGenerations()` 也不校验 epoch，和 forget 并发时可恢复旧 generation。
+
+Forget 的线性化点必须与所有 publish/append 共享不可绕过的 epoch/head 协议。仅在 rename 前多读一次 marker 不能封闭 marker-read → rename 的窗口。
+
+## P0-3：range 校验与 `markConsumed()` 之间仍可替换文件
+
+Append commit 先校验 `contentHash(raw.slice(from,to))`，随后 `markConsumed()` **重新读取当前文件**并按它计算 prefix identity。用户若在这两步之间替换 `MEMORY.md`，marker 会认证新文件的 prefix，并永久隐藏模型未读的新内容。
+
+当前 build 通过在 `markConsumed("__appends__")` 入口替换文件确定性复现：commit 返回 `committed`、offset 为 500，`## New manual edit` 不再可见。Session Note 的“先校验 range、后重新计算 marker prefix”具有相同窗口；`recoverGenerations()` 更是只保存 `consumedTo/appendsTo`，完全没有 expected range identities，恢复时可直接消费已替换文件。
+
+`markConsumed` 必须接收并持久化模型观察到的 expected prefix/file identity，而不是从提交时文件派生；读取发现 identity 不符时归零。若要求 replacement 与 consumption 线性化，则仍需事务或 immutable file generation。
+
+## P1-1：Generation recovery 不是完整可恢复发布
+
+Generation 通过 `open("wx")` 后直接写 JSON；路径在内容完整前已可见，SIGKILL 可留下 invalid JSON。`recoverGenerations()` 只检查 latest、没有自动接入启动/归并路径；SIGKILL 测试把 recovery 结果存进 `afterRecovery` 后 `void` 掉，未断言恢复确实发生。当前行为通常可由下一 revision 重试而不封死，但不能声称 interrupted commit 已被恢复。
+
+若保留恢复语义，record 应先写 unique temp + fsync，再原子发布完整 record，并测试 canonical publish 前后各 crash point 的 document、offset、epoch 恢复结果。
+
+## P1-2：Legacy numeric marker 在最危险的迁移顺序下仍隐藏新文件
+
+无 prefix 的旧 marker 首次读取时被“adopt”到当前文件。若文件已在升级前被替换且长度不短于旧 offset，系统无法知道 identity，却会立刻为新文件补写 prefix 并信任旧数字。现有测试先读取旧文件完成 adoption、再替换文件，只覆盖容易路径。无法验证的 legacy offset 应安全归零，而不是认证当前未知文件。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、141 个测试通过
+build             通过
+```
+
+本轮未重新运行付费 `npm run smoke:memory`。另完成三个当前 build 定点复现：不同 revision 的 duplicate 双 committed、final epoch check 后 forget 仍被复活、range hash check 后 replacement 仍被 marker 认证并隐藏。
+
+## 第十二轮合并结论
+
+本轮修复补上了必要元数据，但仍把跨文件状态改变实现为多段 check-then-act。Revision、epoch 和 hash 只有在 publish/marker 与其共享不可分割的线性化协议时才能关闭竞态。三个 P0 修复前不建议合并或发布。
+
+# 第十三轮实施结论：当前工作区
+
+## 协议变更
+
+### 唯一 current-head transition
+
+每个 workspace 新增 `coordination.sqlite`，只保存 `revision` 与 forget `epoch` 两个单调整数，不保存知识正文。Commit、workspace append、Session Note append 和 forget 都在 SQLite `BEGIN IMMEDIATE` 的短事务内执行；跨进程只能有一个 writer，进程死亡由 SQLite 自动释放。一个同进程 promise queue 防止同步 SQLite waiter 阻塞持有事务的异步 continuation。
+
+Consolidation 从一个 coordinated snapshot 同时取得 canonical content/hash、revision 和 epoch。模型结果必须提交相同的 `expectedRevision/expectedHash/epoch`；第一个 winner 推进 revision，其他 caller 即使输出相同或选择其他 generation 名也只能 conflict。真实四进程回归结果为 1 committed / 3 conflict。
+
+### 完整且可恢复的 generation journal
+
+Generation record 包含 version、revision、parent revision、epoch、document、Note/appends targets、expected prefix identities、declined state 与 timestamp。Record 先写 unique temp、fsync，再通过 hard link 原子独占发布；canonical markdown、consumed markers 与 state 是该 journal 的 recoverable projections。
+
+任何 curated read、snapshot 或后续 workspace write 都会先恢复连续的完整 journal。Crash 后 canonical 处于 base 或 target 均可幂等完成；若用户在 journal publish 后手工修改 canonical，则保留手工修改、让输入 ranges 保持 pending、推进过该 aborted journal，避免覆盖或永久 wedge。旧版本留下的空/partial claim 被隔离后复用 revision。
+
+### Consumption identity
+
+Message builder 为 append 与每个 Note 计算 exact from/to、range hash，以及模型 snapshot 中 through-target 的完整 prefix hash。Commit 校验 range 后将 **expected prefix hash** 直接写入 marker；绝不在 marker write 时重新读取文件并认证新内容。因此 replacement 即使恰好落在校验和 marker rename 之间，marker 也会对新文件失效并令 offset 安全归零。Recovery journal 携带相同 identity。
+
+没有 prefix 的 legacy numeric marker 无法证明其文件世代，首次读取直接返回 0，不再 adoption 当前文件。
+
+### Forget boundary 与 Flush
+
+Forget 与所有受治理 workspace writer 使用同一 transaction：在事务中推进 epoch、重置 revision并删除 append、consolidated、generation、sessions、consumed、declined 和 state。非 ENOENT 删除错误不再被吞掉，因此命令不会在内容仍可读时宣称成功。
+
+Flush 在模型调用前捕获 epoch，并把它传给 Session Note append。跨越 forget 的旧输出会 conflict；Flush 同时清除旧 previous-note cache 并丢弃该次认领的消息 prefix，避免后台重试再次写回已清除内容。
+
+## 新增或加强的回归
+
+- 同进程 duplicate 必须 exactly one committed，而不是 `>= 1`；
+- 四个真实 OS 进程基于同一 snapshot 提交，结果必须 1 committed / 3 conflict；
+- identical-output generation 后仍可继续发布；
+- complete journal crash recovery同时恢复 document 与 consumed prefix；
+- journal publish 后的 manual canonical edit 被保留且不 wedge 下一代；
+- append replacement 在 range validation 前或后落下都不会被消费；
+- stale Session Note/真实 Flush 跨越 forget 后均被拒绝且不重试；
+- SIGKILL、并发 append、同 Session append 与约 8K record 完整性继续通过。
+
+## 验证
+
+```text
+git diff --check  通过
+npm run verify    通过
+13 个测试文件、146 个测试通过
+build             通过
+```
+
+本轮未运行付费 `npm run smoke:memory`。
+
+## 第十三轮合并结论
+
+此前反复失败的根因是试图用多个 filesystem check-then-act 序列模拟事务。本轮不再增加最终检查，而是把唯一 head、forget epoch 和受治理 writer 放进具备 crash-release 的同一个跨进程事务，并让完整 journal承担跨文件恢复。第十二轮三个 P0 及两个 P1 已关闭；从本次复审范围看可以合并。发布前仍需按既有决定确认 destructive 旧 SQLite migration 的用户数据前提。
 
 # 第三轮最终结论（历史）
 

@@ -205,6 +205,36 @@ describe("Flush extension", () => {
     expect(calls).toBe(1);
   });
 
+  it("does not retry or restore a flush that crossed forget", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const runner = { complete: async () => {
+      calls += 1;
+      await gate;
+      return { text: "## Old\n- must stay forgotten", usage: EMPTY_USAGE };
+    } };
+    const handlers: Handlers = {};
+    createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers) as never);
+    handlers.input?.({ text: "old conversation" });
+    const compact = () => handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [message("old conversation")], turnPrefixMessages: [] }, signal: undefined,
+    });
+
+    const inFlight = compact();
+    await new Promise((resolve) => setImmediate(resolve));
+    await store.forget("workspace");
+    release();
+    await inFlight;
+
+    expect(await store.listSessionNotes()).toHaveLength(0);
+    await compact();
+    expect(calls).toBe(1);
+  });
+
   it("stores nothing when the model declines to persist", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
@@ -1059,11 +1089,16 @@ describe("Consolidation commit atomicity", () => {
     await store.writeMemory("workspace", "## Base\n- original knowledge");
     const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
     const pending = (await store.listSessionNotes())[0]!;
+    const snapshot = await store.consolidatedSnapshot();
+    const appends = await store.readPendingAppends();
     return {
       store,
       stem,
-      baseHash: await store.consolidatedHash(),
-      appendedLength: await store.appendedLength(),
+      baseHash: snapshot.hash,
+      baseRevision: snapshot.revision,
+      appendedLength: appends.from + appends.content.length,
+      appendFrom: appends.from,
+      appendHash: contentHash(appends.content),
       noteHash: pending.hash,
       noteFrom: pending.consumedThrough,
       noteTo: pending.consumedThrough + pending.content.length,
@@ -1071,13 +1106,13 @@ describe("Consolidation commit atomicity", () => {
   }
 
   it("keeps a note appended to during the model call, consuming only what was read", async () => {
-    const { store, stem, baseHash, noteHash, noteFrom, noteTo } = await seeded();
+    const { store, stem, baseHash, baseRevision, noteHash, noteFrom, noteTo } = await seeded();
     // The session keeps working while consolidation waits on the model.
     await store.writeSessionNote("s1", "## Notes\n- appended during the model call");
 
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      memory: { content: "## Merged\n- model output", expectedHash: baseHash, expectedRevision: baseRevision },
       expectedNoteHashes: { [stem]: noteHash },
       consumedFrom: { [stem]: noteFrom },
       consumedTo: { [stem]: noteTo },
@@ -1093,13 +1128,16 @@ describe("Consolidation commit atomicity", () => {
   });
 
   it("keeps memory appended during the model call alongside the merged document", async () => {
-    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
+    const { store, stem, baseHash, baseRevision, appendedLength, appendFrom, appendHash,
+      noteHash, noteFrom, noteTo } = await seeded();
     await store.appendMemory("workspace", "## Explicit\n- remembered by the user");
 
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      memory: { content: "## Merged\n- model output", expectedHash: baseHash, expectedRevision: baseRevision },
+      foldedAppendsFrom: appendFrom,
       foldedAppendsThrough: appendedLength,
+      foldedAppendsHash: appendHash,
       expectedNoteHashes: { [stem]: noteHash },
       consumedFrom: { [stem]: noteFrom },
       consumedTo: { [stem]: noteTo },
@@ -1114,12 +1152,15 @@ describe("Consolidation commit atomicity", () => {
   });
 
   it("keeps content that races the commit itself", async () => {
-    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
+    const { store, stem, baseHash, baseRevision, appendedLength, appendFrom, appendHash,
+      noteHash, noteFrom, noteTo } = await seeded();
 
     const commit = store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      memory: { content: "## Merged\n- model output", expectedHash: baseHash, expectedRevision: baseRevision },
+      foldedAppendsFrom: appendFrom,
       foldedAppendsThrough: appendedLength,
+      foldedAppendsHash: appendHash,
       expectedNoteHashes: { [stem]: noteHash },
       consumedFrom: { [stem]: noteFrom },
       consumedTo: { [stem]: noteTo },
@@ -1160,12 +1201,15 @@ describe("Consolidation commit atomicity", () => {
   });
 
   it("commits normally when nothing changed underneath", async () => {
-    const { store, stem, baseHash, appendedLength, noteHash, noteFrom, noteTo } = await seeded();
+    const { store, stem, baseHash, baseRevision, appendedLength, appendFrom, appendHash,
+      noteHash, noteFrom, noteTo } = await seeded();
 
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- model output", expectedHash: baseHash },
+      memory: { content: "## Merged\n- model output", expectedHash: baseHash, expectedRevision: baseRevision },
+      foldedAppendsFrom: appendFrom,
       foldedAppendsThrough: appendedLength,
+      foldedAppendsHash: appendHash,
       expectedNoteHashes: { [stem]: noteHash },
       consumedFrom: { [stem]: noteFrom },
       consumedTo: { [stem]: noteTo },
@@ -1186,16 +1230,20 @@ describe("Curated memory write separation", () => {
     await store.appendMemory("workspace", "## Base\n- original");
 
     // What consolidation captures before its model call.
-    const expectedHash = await store.consolidatedHash();
-    const foldedAppendsThrough = await store.appendedLength();
+    const snapshot = await store.consolidatedSnapshot();
+    const expectedHash = snapshot.hash;
+    const pendingAppends = await store.readPendingAppends();
+    const foldedAppendsThrough = pendingAppends.from + pendingAppends.content.length;
 
     // The user records something explicitly while the model is running.
     await store.appendMemory("workspace", "## Explicit\n- remembered by the user");
 
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- model output", expectedHash },
+      memory: { content: "## Merged\n- model output", expectedHash, expectedRevision: snapshot.revision },
+      foldedAppendsFrom: pendingAppends.from,
       foldedAppendsThrough,
+      foldedAppendsHash: contentHash(pendingAppends.content),
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1213,11 +1261,12 @@ describe("Curated memory write separation", () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
-    const stale = await store.consolidatedHash();
+    const staleSnapshot = await store.consolidatedSnapshot();
+    const stale = staleSnapshot.hash;
 
     await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## First\n- one", expectedHash: stale },
+      memory: { content: "## First\n- one", expectedHash: stale, expectedRevision: staleSnapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1225,7 +1274,7 @@ describe("Curated memory write separation", () => {
     // A second commit built on the pre-first-run view must not clobber the newer document.
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Second\n- two", expectedHash: stale },
+      memory: { content: "## Second\n- two", expectedHash: stale, expectedRevision: staleSnapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1355,27 +1404,30 @@ describe("Consolidation generations", () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
-    const expectedHash = await store.consolidatedHash();
+    const snapshot = await store.consolidatedSnapshot();
+    const expectedHash = snapshot.hash;
 
     // The advisory lock permits duplicates, so the commit itself must decide the winner. Both runs
     // are held at the point where they claim a revision, so the race is exercised rather than
     // depending on how the two calls happen to interleave.
     const commit = (content: string) => store.commitConsolidation({
-      now: Date.now(), memory: { content, expectedHash },
+      now: Date.now(), memory: { content, expectedHash, expectedRevision: snapshot.revision },
       expectedNoteHashes: {}, recordConsolidation: true,
     });
     const [first, second] = await Promise.all([commit("## A\n- from A"), commit("## B\n- from B")]);
 
     // Exactly one publishes; the other must not also replace the document.
-    expect([first, second].filter((result) => result === "committed").length).toBeGreaterThanOrEqual(1);
+    expect([first, second].filter((result) => result === "committed")).toHaveLength(1);
+    expect([first, second].filter((result) => result === "conflict")).toHaveLength(1);
     const published = await store.readConsolidated();
     const both = published.includes("from A") && published.includes("from B");
     expect(both).toBe(false);
 
     // And a later consolidation built on whatever won must still be able to publish.
+    const next = await store.consolidatedSnapshot();
     expect(await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## C\n- next", expectedHash: await store.consolidatedHash() },
+      memory: { content: "## C\n- next", expectedHash: next.hash, expectedRevision: next.revision },
       expectedNoteHashes: {}, recordConsolidation: true,
     })).toBe("committed");
   });
@@ -1388,10 +1440,15 @@ describe("Forgetting memory", () => {
     await store.ensureScaffold();
     await store.appendMemory("workspace", "## Folded\n- old knowledge");
     await store.writeSessionNote("s1", "## Notes\n- pending too");
+    const snapshot = await store.consolidatedSnapshot();
+    const appends = await store.readPendingAppends();
     await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Folded\n- old knowledge", expectedHash: await store.consolidatedHash() },
-      foldedAppendsThrough: await store.appendedLength(),
+      memory: { content: "## Folded\n- old knowledge", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
+      foldedAppendsFrom: appends.from,
+      foldedAppendsThrough: appends.from + appends.content.length,
+      foldedAppendsHash: contentHash(appends.content),
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1403,6 +1460,21 @@ describe("Forgetting memory", () => {
     expect(await store.listSessionNotes()).toHaveLength(0);
     await store.appendMemory("workspace", "## New\n- written after forgetting");
     expect(await store.readCurated("workspace")).toContain("written after forgetting");
+  });
+
+  it("rejects flush output derived before forget", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const oldEpoch = await store.readEpoch();
+
+    await store.forget("workspace");
+
+    await expect(store.writeSessionNote("old-session", "## Old\n- must not return", oldEpoch))
+      .rejects.toBeInstanceOf(MemoryConflictError);
+    expect(await store.listSessionNotes()).toHaveLength(0);
+    await store.writeSessionNote("new-session", "## New\n- after forget", await store.readEpoch());
+    expect((await store.listSessionNotes())[0]!.content).toContain("after forget");
   });
 });
 
@@ -1430,9 +1502,11 @@ describe("Consumption offset validity", () => {
     const old = new Date(Date.now() - 7 * 86_400_000);
     await utimes(store.memoryFile("workspace"), old, old);
 
+    const snapshot = await store.consolidatedSnapshot();
     await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- consolidated just now", expectedHash: await store.consolidatedHash() },
+      memory: { content: "## Merged\n- consolidated just now", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1452,9 +1526,11 @@ describe("Generation recovery and fencing", () => {
     // A run that claimed a revision and died before publishing.
     await writeFile(path.join(store.generationsDir, "000000001.json"), "");
 
+    const snapshot = await store.consolidatedSnapshot();
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## A\n- recovered", expectedHash: await store.consolidatedHash() },
+      memory: { content: "## A\n- recovered", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
@@ -1463,16 +1539,51 @@ describe("Generation recovery and fencing", () => {
     expect(await store.readConsolidated()).toContain("recovered");
   });
 
+  it("preserves a manual edit that lands after journal publication without wedging the head", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    const snapshot = await store.consolidatedSnapshot();
+    const originalRead = store.readConsolidated.bind(store);
+    let reads = 0;
+    store.readConsolidated = async () => {
+      reads += 1;
+      if (reads === 2) await writeFile(store.consolidatedFile, "## Manual\n- keep this\n");
+      return originalRead();
+    };
+
+    const result = await store.commitConsolidation({
+      now: Date.now(), epoch: snapshot.epoch,
+      memory: { content: "## Model\n- stale", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
+      expectedNoteHashes: {}, recordConsolidation: true,
+    });
+    store.readConsolidated = originalRead;
+
+    expect(result).toBe("conflict");
+    expect(await store.readConsolidated()).toContain("keep this");
+    const next = await store.consolidatedSnapshot();
+    expect(await store.commitConsolidation({
+      now: Date.now(), epoch: next.epoch,
+      memory: { content: "## Next\n- succeeds", expectedHash: next.hash,
+        expectedRevision: next.revision },
+      expectedNoteHashes: {}, recordConsolidation: true,
+    })).toBe("committed");
+  });
+
   it("can publish again after a run produced identical text", async () => {
     const root = await temporary();
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
-    const publish = async (content: string) => store.commitConsolidation({
-      now: Date.now(),
-      memory: { content, expectedHash: await store.consolidatedHash() },
-      expectedNoteHashes: {},
-      recordConsolidation: true,
-    });
+    const publish = async (content: string) => {
+      const snapshot = await store.consolidatedSnapshot();
+      return store.commitConsolidation({
+        now: Date.now(),
+        memory: { content, expectedHash: snapshot.hash, expectedRevision: snapshot.revision },
+        expectedNoteHashes: {},
+        recordConsolidation: true,
+      });
+    };
 
     expect(await publish("## A\n- a")).toBe("committed");
     // Keying a generation on the predecessor's content would wedge here, with no crash involved.
@@ -1488,12 +1599,19 @@ describe("Generation recovery and fencing", () => {
     const stem = await store.writeSessionNote("s1", "## Notes\n- a fact");
     const pending = (await store.listSessionNotes())[0]!;
     await mkdir(store.generationsDir, { recursive: true });
-    // What a process writes just before dying.
+    // What a process publishes atomically just before dying.
+    const snapshot = await store.consolidatedSnapshot();
+    const to = pending.consumedThrough + pending.content.length;
     await writeFile(path.join(store.generationsDir, "000000001.json"), `${JSON.stringify({
+      version: 1,
       revision: 1,
-      baseHash: await store.consolidatedHash(),
+      parentRevision: 0,
+      epoch: snapshot.epoch,
+      baseHash: snapshot.hash,
       content: "## Recovered\n- from the record",
-      consumedTo: { [stem]: pending.consumedThrough + pending.content.length },
+      consumedTo: { [stem]: to },
+      consumedPrefixHashes: { [stem]: contentHash(`${pending.prefix ?? ""}${pending.content}`) },
+      declineStems: [],
       recordConsolidation: true,
       now: Date.now(),
     })}\n`);
@@ -1509,29 +1627,19 @@ describe("Generation recovery and fencing", () => {
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
     await store.appendMemory("workspace", "## Old\n- old knowledge");
-    const expectedHash = await store.consolidatedHash();
-    const epoch = await store.readEpoch();
+    const snapshot = await store.consolidatedSnapshot();
 
-    // Forget lands while the commit is between claiming its revision and publishing. Hooking the
-    // read that precedes publication makes that ordering exact rather than a matter of timing.
-    let forgotten = false;
-    const readConsolidated = store.readConsolidated.bind(store);
-    store.readConsolidated = async () => {
-      const value = await readConsolidated();
-      if (!forgotten) { forgotten = true; await store.forget("workspace"); }
-      return value;
-    };
-
-    // Consolidation cannot be recalled once running, so the commit must be fenced instead.
+    // Forget commits in the shared coordination transaction before this stale model result arrives.
+    await store.forget("workspace");
     const result = await store.commitConsolidation({
       now: Date.now(),
-      epoch,
-      memory: { content: "## Old\n- old knowledge", expectedHash },
+      epoch: snapshot.epoch,
+      memory: { content: "## Old\n- old knowledge", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     });
 
-    expect(forgotten).toBe(true);
     expect(result).toBe("conflict");
     expect(await store.readCurated("workspace")).toBe("");
   });
@@ -1549,9 +1657,11 @@ describe("Append range identity", () => {
     // The user rewrites the file while the model is running.
     await writeFile(store.memoryFile("workspace"), `## New manual edit\n- ${"y".repeat(3_000)}\n`);
 
+    const snapshot = await store.consolidatedSnapshot();
     const result = await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Merged\n- out", expectedHash: await store.consolidatedHash() },
+      memory: { content: "## Merged\n- out", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
       foldedAppendsFrom: pending.from,
       foldedAppendsThrough: pending.from + 500,
       foldedAppendsHash: contentHash(read),
@@ -1559,10 +1669,46 @@ describe("Append range identity", () => {
       recordConsolidation: true,
     });
 
-    expect(result).toBe("committed");
+    expect(result).toBe("conflict");
     // The offset must not be applied to text the model never read.
     expect(await store.readConsumed("__appends__")).toBe(0);
     expect(await store.readCurated("workspace")).toContain("New manual edit");
+  });
+
+  it("keeps a replacement visible when it lands after range validation", async () => {
+    const root = await temporary();
+    const store = new MemoryStore(root, "/project");
+    await store.ensureScaffold();
+    await store.appendMemory("workspace", "x".repeat(2_000));
+    const pending = await store.readPendingAppends();
+    const snapshot = await store.consolidatedSnapshot();
+    const originalRead = store.readMemory.bind(store);
+    let replacement: Promise<void> | undefined;
+    store.readMemory = async (scope) => {
+      const value = await originalRead(scope);
+      if (scope === "workspace" && !replacement) {
+        replacement = writeFile(store.memoryFile("workspace"), `## New after validation\n${"z".repeat(2_000)}\n`);
+      }
+      return value;
+    };
+
+    const result = await store.commitConsolidation({
+      now: Date.now(), epoch: snapshot.epoch,
+      memory: { content: "## Merged\n- old", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
+      foldedAppendsFrom: pending.from,
+      foldedAppendsThrough: pending.from + 500,
+      foldedAppendsHash: contentHash(pending.content.slice(0, 500)),
+      expectedNoteHashes: {}, recordConsolidation: true,
+    });
+    await replacement;
+    store.readMemory = originalRead;
+
+    expect(result).toBe("committed");
+    // The marker stores the old expected prefix. It therefore invalidates against the replacement
+    // rather than authenticating and hiding text that the model never observed.
+    expect(await store.readConsumed("__appends__")).toBe(0);
+    expect(await store.readCurated("workspace")).toContain("New after validation");
   });
 
   it("resets an unverifiable legacy offset once its file changes", async () => {
@@ -1574,7 +1720,8 @@ describe("Append range identity", () => {
     // A marker from before offsets carried an identity.
     await writeFile(path.join(store.consumedDir, `${stem}.json`), JSON.stringify({ stem, through: 10 }));
 
-    expect(await store.readConsumed(stem)).toBe(10);
+    // An unverifiable marker is never adopted, even if replacement happened before first read.
+    expect(await store.readConsumed(stem)).toBe(0);
     await writeFile(path.join(store.sessionsDir, `${stem}.md`), "## Totally different now\n");
     expect(await store.readConsumed(stem)).toBe(0);
   });

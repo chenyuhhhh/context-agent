@@ -2,7 +2,7 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { UsageSummary } from "../agent-runtime/results.js";
 import { buildFlushSystemPrompt, DEFAULT_FLUSH_CONFIG, processFlushResponse, shouldFlush, type FlushConfig } from "./flush.js";
-import type { MemoryStore } from "./memory-store.js";
+import { MemoryConflictError, type MemoryStore } from "./memory-store.js";
 import { MemoryRunnerCancelledError, MemoryRunnerError, type MemoryRunner } from "./memory-runner.js";
 import { redactSecrets } from "./redaction.js";
 
@@ -121,6 +121,9 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
       const userMessage = `<conversation>\n${redactedInput.content}\n</conversation>`;
 
       try {
+        // Bind model output to the workspace epoch it was derived from. A forget while the model is
+        // running makes the eventual append conflict instead of restoring erased conversation data.
+        const memoryEpoch = await options.store.readEpoch();
         if (!previousFlushLoaded) {
           previousFlush = await options.store.readSessionNote(options.sessionId);
           previousFlushLoaded = true;
@@ -134,7 +137,7 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
         const rules = [...new Set([...redactedInput.matched, ...redactedOutput.matched])];
 
         if (outcome.status === "accepted") {
-          await options.store.writeSessionNote(options.sessionId, outcome.content);
+          await options.store.writeSessionNote(options.sessionId, outcome.content, memoryEpoch);
           previousFlush = previousFlush ? `${previousFlush}\n\n${outcome.content}` : outcome.content;
         }
         if (outcome.status === "accepted" || outcome.status === "nothing-to-store") {
@@ -150,6 +153,14 @@ export function createFlushExtension(options: FlushExtensionOptions): ExtensionF
           ...(rules.length > 0 ? { redacted: rules } : {}),
         });
       } catch (error) {
+        // A forget-epoch conflict is intentional erasure, not a retryable extraction failure. Drop
+        // the old prefix and its cached previous note so a later flush cannot reintroduce it.
+        if (error instanceof MemoryConflictError) {
+          previousFlush = undefined;
+          previousFlushLoaded = false;
+          flushedRevision = claimedRevision;
+          if (!messages) turnMessages = turnMessages.slice(claimedCount);
+        }
         // Cancellation is not a verdict: the messages this flush claimed stay pending so a later
         // flush can still extract them.
         const cancelled = error instanceof MemoryRunnerCancelledError;

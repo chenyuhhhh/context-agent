@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 22 第十一轮复审）
+> 最后更新：2026-09-01（阶段 24 第十二轮复审修复）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–21 已完成，阶段 22 复审重开**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Append budget、正常 duplicate winner、顺序 forget、freshness 和 prefix marker 可保留，但 orphan generation 封死 base、append replacement 被错误消费、在途 commit 复活 forgotten content 三个 P0 修复前不合并发布。
+**阶段 1–24 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory current-head、forget、append/note consumption 已共享 crash-release coordination transaction，完整 generation journal 可恢复 projection，当前已知数据丢失与遗忘复活 P0 均关闭。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -30,7 +30,9 @@
 | 19 | 第七轮复审修复：claim-before-consume、Trust/declined marker | ✅ 已被阶段 20 取代 |
 | 20 | 第八轮复审修复：Session Note consumed offset | ✅ 已被阶段 21 取代 |
 | 21 | 第九轮复审修复：append/consolidated 拆分与 absolute offset | ✅ 已被阶段 22 取代 |
-| 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ⚠️ 第十一轮复审重开 |
+| 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ✅ 已被阶段 23 取代 |
+| 23 | 第十一轮复审修复：revision、range identity 与 forget epoch | ✅ 已被阶段 24 取代 |
+| 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -860,7 +862,9 @@ npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 
 ## 阶段 23：第十一轮复审修复
 
-**状态：已完成**
+**状态：第十二轮复审重开**
+
+第十二轮确认 revision/range/epoch 元数据已接线，但 A 创建 revision 1 后 B 可选择 revision 2，二者仍同时通过 canonical hash check；forget 可落在 final epoch read 与 rename 之间；range 校验后 `markConsumed()` 重新读取文件并认证 replacement。完整证据见 [`docs/memory-system-review.md`](./docs/memory-system-review.md) 第十二轮复审。
 
 三个 P0 与三个 P1 均已在当前 build 上复现。
 
@@ -884,6 +888,28 @@ npm run build         通过
 npm run verify        通过（连续 4 次）
 npm run smoke:memory  通过（gpt-5.6-luna 实测 15 项检查）
 定点复现              六项均已复现并验证修复
+```
+
+## 阶段 24：第十二轮复审修复
+
+**状态：已完成**
+
+- 以 per-workspace `coordination.sqlite` 的 `BEGIN IMMEDIATE` 串行化 current-head、workspace append/session note、forget 与 consumption publish；SQLite 只保存 revision/epoch，不保存知识正文；进程死亡由 SQLite 自动释放事务；
+- 增加同进程 promise queue，避免同步 SQLite waiter 阻塞持有事务的异步 continuation；跨进程真实测试确认四个 duplicate Consolidation 只有一个 committed；
+- Consolidation 必须携带同一 snapshot 的 `expectedRevision/expectedHash/epoch`，不同 caller 不能通过选择不同 revision 绕开 winner；identical-output 仍推进 revision；
+- Generation 先完整写 unique temp + fsync，再 hard-link 独占发布；record 保存 parent revision、epoch、document、Note/appends target 与 expected prefix identity。任何读取、snapshot 或新写入都会先恢复未完成 projection；invalid legacy claim 被隔离；
+- Marker 直接写模型观察到的 expected prefix hash，不再在 range check 后重新读取文件计算 identity；外部 replacement 即使落在校验后也令 marker 失效并从 offset 0 重读；
+- Forget 在同一事务中推进 epoch、重置 revision 并清除所有内容来源；删除错误不再静默吞掉。Flush 在模型调用前捕获 epoch，跨越 forget 的输出被拒绝且不会再次提交旧 prefix/cache；
+- Legacy numeric consumed marker 无法证明 identity，迁移时安全归零，不再 adoption 当前未知文件；
+- 新增确定性/真实多进程回归：exactly-one current head、identical output、manual canonical edit 不 wedge、generation recovery、append replacement after validation、stale Flush/Session Note after forget、跨进程 SIGKILL 与 8K records。
+
+验证记录：
+
+```text
+npm run verify        通过
+13 个测试文件、146 个测试通过
+跨进程 duplicate      1 committed / 3 conflict
+付费 smoke            本轮未运行
 ```
 
 ## 下一步

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 /** Raised when a memory file changed between the read a caller based its work on and the write. */
 export class MemoryConflictError extends Error {
@@ -12,6 +13,24 @@ export class MemoryConflictError extends Error {
 
 export function contentHash(content: string): string {
   return createHash("sha256").update(content.normalize("NFKC")).digest("hex");
+}
+
+/** In-process queue: a synchronous SQLite wait must never block the holder's promise continuation. */
+const coordinationQueues = new Map<string, Promise<void>>();
+
+async function withLocalQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const previous = coordinationQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => current);
+  coordinationQueues.set(key, tail);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (coordinationQueues.get(key) === tail) coordinationQueues.delete(key);
+  }
 }
 
 export type MemoryScope = "global" | "workspace";
@@ -48,12 +67,13 @@ export interface ConsolidationCommit {
   now: number;
   /** Epoch observed when this consolidation began; a forget since then invalidates it. */
   epoch?: number;
-  /** New curated document, guarded by the hash observed before the model call. */
-  memory?: { content: string; expectedHash: string };
+  /** New curated document, guarded by the exact head observed before the model call. */
+  memory?: { content: string; expectedHash: string; expectedRevision: number };
   /** Absolute range of the append log this consolidation read, and a hash of exactly that text. */
   foldedAppendsThrough?: number;
   foldedAppendsFrom?: number;
   foldedAppendsHash?: string;
+  foldedAppendsPrefixHash?: string;
   /** Hash of each note's pending region as the model read it, by stem. */
   expectedNoteHashes: Record<string, string>;
   /**
@@ -64,6 +84,8 @@ export interface ConsolidationCommit {
    */
   consumedFrom?: Record<string, number>;
   consumedTo?: Record<string, number>;
+  /** Hash of each note's complete prefix through consumedTo, as observed before the model call. */
+  consumedPrefixHashes?: Record<string, string>;
   /** Notes the model judged not worth keeping. */
   declineStems?: string[];
   recordConsolidation: boolean;
@@ -102,11 +124,17 @@ async function writeFileAtomic(file: string, content: string): Promise<void> {
 
 /** Everything needed to finish a commit whose process died after publishing its revision. */
 interface GenerationRecord {
+  version: 1;
   revision: number;
+  parentRevision: number;
+  epoch: number;
   baseHash: string;
   content: string;
   consumedTo: Record<string, number>;
+  consumedPrefixHashes: Record<string, string>;
+  declineStems: string[];
   appendsTo?: number;
+  appendsPrefixHash?: string;
   recordConsolidation: boolean;
   now: number;
 }
@@ -123,6 +151,15 @@ export interface SessionNote {
   hash: string;
   /** Byte offset already consumed by an earlier consolidation. */
   consumedThrough: number;
+  /** Exact file prefix before content; used to bind a partial target to the file the model read. */
+  prefix?: string;
+}
+
+export interface ConsolidatedSnapshot {
+  content: string;
+  hash: string;
+  revision: number;
+  epoch: number;
 }
 
 /**
@@ -151,62 +188,161 @@ export class MemoryStore {
   /** Where consolidation writes. Only ever replaced, never appended to. */
   get consolidatedFile(): string { return path.join(this.workspaceDir, "CONSOLIDATED.md"); }
 
-  /**
-   * Published consolidation generations, each named for the document it succeeds.
-   *
-   * Creating one exclusively is what decides a race between duplicate runs, and a loser's output is
-   * kept here rather than discarded, so no work disappears without a trace.
-   */
+  /** Durable consolidation journals. A complete record is published before any projection changes. */
   get generationsDir(): string { return path.join(this.workspaceDir, "generations"); }
+  get coordinationFile(): string { return path.join(this.workspaceDir, "coordination.sqlite"); }
+  get globalCoordinationFile(): string { return path.join(this.globalDir, ".global-coordination.sqlite"); }
 
   #generationFile(revision: number): string {
     return path.join(this.generationsDir, `${String(revision).padStart(9, "0")}.json`);
   }
 
-  async #latestRevision(): Promise<number> {
-    try {
-      const entries = await readdir(this.generationsDir);
-      let latest = 0;
-      for (const entry of entries) {
-        if (!entry.endsWith(".json")) continue;
-        const value = Number.parseInt(entry.slice(0, -5), 10);
-        if (Number.isInteger(value) && value > latest) latest = value;
+  async #withCoordination<T>(operation: (database: DatabaseSync) => Promise<T>): Promise<T> {
+    await mkdir(this.workspaceDir, { recursive: true });
+    return withLocalQueue(this.coordinationFile, async () => {
+      const database = new DatabaseSync(this.coordinationFile);
+      // Coordination uses one short writer transaction and does not need WAL. Changing journal mode
+      // on every concurrent opener itself requires an exclusive lock and can fail before the busy
+      // handler runs, so leave the database's stable mode alone.
+      database.exec("PRAGMA busy_timeout=30000;");
+      database.exec("CREATE TABLE IF NOT EXISTS memory_coordination (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;");
+      database.exec("INSERT OR IGNORE INTO memory_coordination(key,value) VALUES ('epoch',0),('revision',0);");
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const result = await operation(database);
+        database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch { /* process-level failure already wins */ }
+        throw error;
+      } finally {
+        database.close();
       }
-      return latest;
-    } catch {
-      return 0;
-    }
+    });
+  }
+
+  async #withGlobalCoordination<T>(operation: () => Promise<T>): Promise<T> {
+    await mkdir(this.globalDir, { recursive: true });
+    return withLocalQueue(this.globalCoordinationFile, async () => {
+      const database = new DatabaseSync(this.globalCoordinationFile);
+      database.exec("PRAGMA busy_timeout=30000; BEGIN IMMEDIATE;");
+      try {
+        const result = await operation();
+        database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch { /* process-level failure already wins */ }
+        throw error;
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  #meta(database: DatabaseSync, key: "epoch" | "revision"): number {
+    const row = database.prepare("SELECT value FROM memory_coordination WHERE key=?").get(key) as { value?: number } | undefined;
+    return typeof row?.value === "number" ? row.value : 0;
+  }
+
+  #setMeta(database: DatabaseSync, key: "epoch" | "revision", value: number): void {
+    database.prepare("UPDATE memory_coordination SET value=? WHERE key=?").run(value, key);
   }
 
   async #readGeneration(revision: number): Promise<GenerationRecord | undefined> {
     try {
-      return JSON.parse(await readFile(this.#generationFile(revision), "utf8")) as GenerationRecord;
+      const parsed = JSON.parse(await readFile(this.#generationFile(revision), "utf8")) as Partial<GenerationRecord>;
+      if (parsed.version !== 1 || parsed.revision !== revision || typeof parsed.content !== "string"
+        || typeof parsed.parentRevision !== "number" || typeof parsed.epoch !== "number"
+        || typeof parsed.baseHash !== "string" || typeof parsed.consumedTo !== "object"
+        || typeof parsed.consumedPrefixHashes !== "object" || !Array.isArray(parsed.declineStems)) return undefined;
+      return parsed as GenerationRecord;
     } catch {
       return undefined;
     }
   }
 
-  /**
-   * Finish a commit that was interrupted after its generation was published.
-   *
-   * The record carries everything the rest of the commit needs, so a run that died between claiming
-   * a revision and replacing the canonical document can be completed rather than leaving memory a
-   * revision behind forever.
-   */
-  async recoverGenerations(): Promise<number> {
-    const latest = await this.#latestRevision();
-    if (latest === 0) return 0;
-    const record = await this.#readGeneration(latest);
-    if (!record) return 0;
-    if (contentHash(await this.readConsolidated()) !== record.baseHash) return 0;
-
-    await writeFileAtomic(this.consolidatedFile, `${record.content}\n`);
-    if (record.appendsTo !== undefined) await this.markConsumed(APPENDS_STEM, record.appendsTo);
-    for (const [stem, to] of Object.entries(record.consumedTo)) {
-      if (await this.readConsumed(stem) < to) await this.markConsumed(stem, to);
+  async #publishGeneration(record: GenerationRecord): Promise<void> {
+    await mkdir(this.generationsDir, { recursive: true });
+    const target = this.#generationFile(record.revision);
+    const temporary = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+    await writeFileAtomic(temporary, `${JSON.stringify(record)}\n`);
+    try {
+      await link(temporary, target);
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
     }
+  }
+
+  async #applyGeneration(record: GenerationRecord, database: DatabaseSync): Promise<boolean> {
+    const epoch = this.#meta(database, "epoch");
+    const revision = this.#meta(database, "revision");
+    if (record.epoch !== epoch || record.parentRevision !== revision || record.revision !== revision + 1) {
+      throw new MemoryConflictError(this.#generationFile(record.revision));
+    }
+
+    const current = await this.readConsolidated();
+    const targetHash = contentHash(record.content);
+    if (contentHash(current) === record.baseHash) {
+      await writeFileAtomic(this.consolidatedFile, `${record.content.trim()}\n`);
+    } else if (contentHash(current) !== targetHash) {
+      // A manual edit landed after the journal was published. Preserve it and leave all source
+      // ranges pending, but advance past this journal so it cannot wedge every later recovery.
+      this.#setMeta(database, "revision", record.revision);
+      return false;
+    }
+
+    if (record.appendsTo !== undefined && record.appendsPrefixHash) {
+      await this.#markConsumedExpected(APPENDS_STEM, record.appendsTo, record.appendsPrefixHash);
+    }
+    for (const [stem, to] of Object.entries(record.consumedTo)) {
+      const prefixHash = record.consumedPrefixHashes[stem];
+      if (prefixHash) await this.#markConsumedExpected(stem, to, prefixHash);
+    }
+    await this.clearDeclined(Object.keys(record.consumedTo));
+    await this.markDeclined(record.declineStems, record.now);
     if (record.recordConsolidation) await this.writeLastConsolidation(record.now);
-    return latest;
+    this.#setMeta(database, "revision", record.revision);
+    return true;
+  }
+
+  async #recoverGenerationsLocked(database: DatabaseSync): Promise<number> {
+    let revision = this.#meta(database, "revision");
+    while (true) {
+      const next = revision + 1;
+      const file = this.#generationFile(next);
+      const record = await this.#readGeneration(next);
+      if (!record) {
+        // A pre-atomic-publish build could leave an empty/partial claim. It can never become valid
+        // after this process owns the coordination transaction, so quarantine it rather than wedge.
+        try {
+          await stat(file);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return revision;
+          throw error;
+        }
+        // An existing invalid record must either be quarantined or surface an error. Silently
+        // treating EACCES/EROFS as absence would turn every later publish into an opaque conflict.
+        await rename(file, `${file}.corrupt-${randomBytes(4).toString("hex")}`);
+        continue;
+      }
+      await this.#applyGeneration(record, database);
+      revision = next;
+    }
+  }
+
+  /** Finish any complete generation whose process died before all projections were updated. */
+  async recoverGenerations(): Promise<number> {
+    return this.#withCoordination((database) => this.#recoverGenerationsLocked(database));
+  }
+
+  /** Curated content and the exact logical head/forget epoch observed together. */
+  async consolidatedSnapshot(): Promise<ConsolidatedSnapshot> {
+    return this.#withCoordination(async (database) => {
+      await this.#recoverGenerationsLocked(database);
+      const content = await this.readConsolidated();
+      return { content, hash: contentHash(content), revision: this.#meta(database, "revision"),
+        epoch: this.#meta(database, "epoch") };
+    });
   }
 
   /** Create the directories memory lives in. Documents appear when something is first written. */
@@ -231,6 +367,7 @@ export class MemoryStore {
    * combining them on read is what lets each keep the write pattern that makes it safe.
    */
   async readCurated(scope: MemoryScope): Promise<string> {
+    if (scope === "workspace") await this.recoverGenerations();
     const appended = (await this.readMemory(scope)).trim();
     if (scope === "global") return appended;
     const consolidated = (await readFile(this.consolidatedFile, "utf8").catch(() => "")).trim();
@@ -249,10 +386,10 @@ export class MemoryStore {
   }
 
   /** Append-log text not yet folded into the consolidated document, with its absolute start. */
-  async readPendingAppends(): Promise<{ content: string; from: number }> {
+  async readPendingAppends(): Promise<{ content: string; from: number; prefix: string }> {
     const raw = await this.readMemory("workspace");
     const from = await this.readConsumed(APPENDS_STEM);
-    return { content: raw.slice(from), from };
+    return { content: raw.slice(from), from, prefix: raw.slice(0, from) };
   }
 
   /** Length of the append log, so a commit can record how much of it it folded in. */
@@ -324,28 +461,41 @@ export class MemoryStore {
    * user-visible forget has to remove every place the content can come back from.
    */
   async forget(scope: MemoryScope): Promise<void> {
-    // Bump the epoch first. A consolidation already running cannot be called back, so instead its
-    // commit checks the epoch it started under and refuses to publish into a newer one — otherwise
-    // work in flight republishes exactly the content the user asked to erase.
-    if (scope === "workspace") await this.#bumpEpoch();
-    await rm(this.memoryFile(scope), { force: true }).catch(() => {});
-    if (scope === "global") return;
-    await rm(this.consolidatedFile, { force: true }).catch(() => {});
-    await rm(this.generationsDir, { recursive: true, force: true }).catch(() => {});
-    await rm(this.sessionsDir, { recursive: true, force: true }).catch(() => {});
-    await rm(this.consumedDir, { recursive: true, force: true }).catch(() => {});
-    await rm(this.declinedDir, { recursive: true, force: true }).catch(() => {});
-    await rm(this.statePath, { force: true }).catch(() => {});
+    if (scope === "global") {
+      await this.#withGlobalCoordination(() => rm(this.memoryFile(scope), { force: true }));
+      return;
+    }
+    await this.#withCoordination(async (database) => {
+      await this.#recoverGenerationsLocked(database);
+      // The same SQLite write transaction serializes this increment and every workspace writer.
+      // Process death releases it; no check-then-rename window exists outside the transaction.
+      this.#setMeta(database, "epoch", this.#meta(database, "epoch") + 1);
+      this.#setMeta(database, "revision", 0);
+      // force handles absence; every other error must reach the command instead of reporting a
+      // successful erase while readable content remains.
+      await rm(this.memoryFile(scope), { force: true });
+      await rm(this.consolidatedFile, { force: true });
+      await rm(this.generationsDir, { recursive: true, force: true });
+      await rm(this.sessionsDir, { recursive: true, force: true });
+      await rm(this.consumedDir, { recursive: true, force: true });
+      await rm(this.declinedDir, { recursive: true, force: true });
+      await rm(this.statePath, { force: true });
+    });
   }
 
   async appendMemory(scope: MemoryScope, content: string): Promise<void> {
     const file = this.memoryFile(scope);
-    await mkdir(path.dirname(file), { recursive: true });
     const body = content.trim();
     if (!body) return;
-
-    const existing = await this.readMemory(scope);
-    await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
+    const append = async (): Promise<void> => {
+      await mkdir(path.dirname(file), { recursive: true });
+      const existing = await this.readMemory(scope);
+      await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
+    };
+    // Appends participate in the same per-scope linear order as forget. O_APPEND still provides
+    // record integrity; the transaction supplies only the erase boundary.
+    if (scope === "workspace") await this.#withCoordination(async () => append());
+    else await this.#withGlobalCoordination(append);
   }
 
   /** Where a note's consumed-through marker lives. */
@@ -379,23 +529,25 @@ export class MemoryStore {
     // content and hide all of it, so it resets instead.
     const raw = await this.#rawForStem(stem);
     if (raw === undefined || raw.length < through) return 0;
-    // A marker written before offsets carried an identity cannot be verified, and an unverifiable
-    // offset that silently hides content is worse than re-reading it, so it is adopted once against
-    // the current file and thereafter checked like any other.
-    if (recordedPrefix === undefined) {
-      await this.markConsumed(stem, through);
-      return through;
-    }
+    // A legacy numeric marker cannot prove that the current file is the one it measured. Adopting
+    // it would authenticate a replacement and hide its prefix, so fail safe by re-reading from zero.
+    if (recordedPrefix === undefined) return 0;
     if (contentHash(raw.slice(0, through)) !== recordedPrefix) return 0;
     return through;
   }
 
-  async markConsumed(stem: string, through: number): Promise<void> {
+  async #markConsumedExpected(stem: string, through: number, expectedPrefix: string): Promise<void> {
     await mkdir(this.consumedDir, { recursive: true });
-    const raw = await this.#rawForStem(stem);
-    const prefix = raw === undefined ? undefined : contentHash(raw.slice(0, through));
+    // Persist what the model observed, not a fresh identity derived after validation. If a manual
+    // replacement races this write, readConsumed sees the mismatch and safely returns zero.
     await writeFileAtomic(this.#consumedMarker(stem),
-      `${JSON.stringify({ stem, through, ...(prefix ? { prefix } : {}) })}\n`);
+      `${JSON.stringify({ stem, through, prefix: expectedPrefix })}\n`);
+  }
+
+  async markConsumed(stem: string, through: number): Promise<void> {
+    const raw = await this.#rawForStem(stem);
+    if (raw === undefined || raw.length < through) return;
+    await this.#markConsumedExpected(stem, through, contentHash(raw.slice(0, through)));
   }
 
   /** The file an offset for `stem` is measured against. */
@@ -404,23 +556,29 @@ export class MemoryStore {
     return readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8").catch(() => undefined);
   }
 
-  async writeSessionNote(sessionId: string, content: string): Promise<string> {
-    await mkdir(this.sessionsDir, { recursive: true });
+  async writeSessionNote(sessionId: string, content: string, expectedEpoch?: number): Promise<string> {
     const stem = this.sessionStem(sessionId);
-    const file = path.join(this.sessionsDir, `${stem}.md`);
-    const body = content.trim();
-    if (body) {
-      let existing = "";
-      try {
-        existing = await readFile(file, "utf8");
-      } catch {
-        existing = "";
+    return this.#withCoordination(async (database) => {
+      await this.#recoverGenerationsLocked(database);
+      if (expectedEpoch !== undefined && expectedEpoch !== this.#meta(database, "epoch")) {
+        throw new MemoryConflictError(this.epochPath);
       }
-      await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
-    }
-    // New content means a previous "not worth keeping" verdict no longer covers this note.
-    await this.clearDeclined([stem]);
-    return stem;
+      await mkdir(this.sessionsDir, { recursive: true });
+      const file = path.join(this.sessionsDir, `${stem}.md`);
+      const body = content.trim();
+      if (body) {
+        let existing = "";
+        try {
+          existing = await readFile(file, "utf8");
+        } catch {
+          existing = "";
+        }
+        await appendFile(file, existing.trim() ? `\n\n${body}\n` : `${body}\n`, { mode: 0o600 });
+      }
+      // New content means a previous "not worth keeping" verdict no longer covers this note.
+      await this.clearDeclined([stem]);
+      return stem;
+    });
   }
 
   /**
@@ -458,99 +616,83 @@ export class MemoryStore {
    * along with the part the model actually read.
    */
   async commitConsolidation(commit: ConsolidationCommit): Promise<"committed" | "conflict"> {
-    // Refuse to publish across a forget: this work was derived from content the user has erased.
-    if (commit.epoch !== undefined && commit.epoch !== await this.readEpoch()) return "conflict";
+    try {
+      return await this.#withCoordination(async (database) => {
+        await this.#recoverGenerationsLocked(database);
+        const epoch = this.#meta(database, "epoch");
+        const revision = this.#meta(database, "revision");
+        if (commit.epoch !== undefined && commit.epoch !== epoch) return "conflict";
+        if (commit.memory && commit.memory.expectedRevision !== revision) return "conflict";
+        if (commit.memory && contentHash(await this.readConsolidated()) !== commit.memory.expectedHash) return "conflict";
 
-    // Nothing here renames, truncates, or deletes a file a writer might be appending to. Consumption
-    // is recorded as an offset per note, and curated memory is replaced only if its content is still
-    // exactly what the model read. A crash between steps leaves every file where it was, and an
-    // append that lands mid-commit simply falls beyond the recorded offset and is consumed next time.
-    for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
-      const raw = await readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8").catch(() => undefined);
-      if (raw === undefined) return "conflict";
-      const from = commit.consumedFrom?.[stem] ?? 0;
-      const to = commit.consumedTo?.[stem] ?? raw.length;
-      const current = await this.readConsumed(stem);
-      // Already past this region: a duplicate run of the same work, which is a no-op rather than a
-      // failure — but it must not advance the offset again.
-      if (current >= to) continue;
-      // The caller may start past the stored offset because separator whitespace between records is
-      // skipped rather than consumed. Starting before it would mean re-reading consumed content.
-      if (from < current) return "conflict";
-      // The exact region the model read must still be exactly what it read.
-      if (contentHash(raw.slice(from, to)) !== expected) return "conflict";
+        const prefixHashes: Record<string, string> = {};
+        for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
+          const raw = await readFile(path.join(this.sessionsDir, `${stem}.md`), "utf8").catch(() => undefined);
+          if (raw === undefined) return "conflict";
+          const from = commit.consumedFrom?.[stem] ?? 0;
+          const to = commit.consumedTo?.[stem] ?? raw.length;
+          const current = await this.readConsumed(stem);
+          if (current >= to) {
+            const supplied = commit.consumedPrefixHashes?.[stem];
+            if (supplied) prefixHashes[stem] = supplied;
+            continue;
+          }
+          if (from < current || to < from || to > raw.length) return "conflict";
+          if (contentHash(raw.slice(from, to)) !== expected) return "conflict";
+          const prefixHash = contentHash(raw.slice(0, to));
+          if (commit.consumedPrefixHashes?.[stem]
+            && commit.consumedPrefixHashes[stem] !== prefixHash) return "conflict";
+          prefixHashes[stem] = prefixHash;
+        }
+
+        let appendsPrefixHash: string | undefined;
+        if (commit.foldedAppendsThrough !== undefined) {
+          if (commit.foldedAppendsFrom === undefined || commit.foldedAppendsHash === undefined) return "conflict";
+          const raw = await this.readMemory("workspace");
+          const from = commit.foldedAppendsFrom;
+          const to = commit.foldedAppendsThrough;
+          const current = await this.readConsumed(APPENDS_STEM);
+          if (from < current || to < from || to > raw.length) return "conflict";
+          if (contentHash(raw.slice(from, to)) !== commit.foldedAppendsHash) return "conflict";
+          appendsPrefixHash = contentHash(raw.slice(0, to));
+          if (commit.foldedAppendsPrefixHash && commit.foldedAppendsPrefixHash !== appendsPrefixHash) return "conflict";
+        }
+
+        if (commit.memory) {
+          const record: GenerationRecord = {
+            version: 1,
+            revision: revision + 1,
+            parentRevision: revision,
+            epoch,
+            baseHash: commit.memory.expectedHash,
+            content: commit.memory.content.trim(),
+            consumedTo: commit.consumedTo ?? {},
+            consumedPrefixHashes: prefixHashes,
+            declineStems: commit.declineStems ?? [],
+            appendsTo: commit.foldedAppendsThrough,
+            appendsPrefixHash,
+            recordConsolidation: commit.recordConsolidation,
+            now: commit.now,
+          };
+          await this.#publishGeneration(record);
+          if (!await this.#applyGeneration(record, database)) return "conflict";
+        } else {
+          for (const [stem, to] of Object.entries(commit.consumedTo ?? {})) {
+            const prefixHash = prefixHashes[stem];
+            if (prefixHash && await this.readConsumed(stem) < to) {
+              await this.#markConsumedExpected(stem, to, prefixHash);
+            }
+          }
+          await this.clearDeclined(Object.keys(commit.consumedTo ?? {}));
+          await this.markDeclined(commit.declineStems ?? [], commit.now);
+          if (commit.recordConsolidation) await this.writeLastConsolidation(commit.now);
+        }
+        return "committed";
+      });
+    } catch (error) {
+      if (error instanceof MemoryConflictError || (error as NodeJS.ErrnoException).code === "EEXIST") return "conflict";
+      throw error;
     }
-
-    if (commit.memory) {
-      // Curated memory is written to its own file, never to the one appends go to. Replacing a file
-      // that is simultaneously an append target cannot be made safe: a hash check followed by a
-      // rename is not a compare-and-swap, so an append landing between them is silently discarded.
-      // Splitting the two means consolidation replaces only what it owns, and appends are never in
-      // the path it overwrites.
-      //
-      // Two consolidations replacing it still need an actual compare-and-swap: the advisory lock
-      // permits duplicates, and check-then-rename lets both commit. The winner is decided by
-      // exclusively creating the next revision number — monotonic rather than keyed on the
-      // predecessor's content, which would wedge the base forever if a run published identical text
-      // or died before replacing the canonical file.
-      await mkdir(this.generationsDir, { recursive: true });
-      const revision = (await this.#latestRevision()) + 1;
-      const record: GenerationRecord = {
-        revision,
-        baseHash: commit.memory.expectedHash,
-        content: commit.memory.content.trim(),
-        consumedTo: commit.consumedTo ?? {},
-        appendsTo: commit.foldedAppendsThrough,
-        recordConsolidation: commit.recordConsolidation,
-        now: commit.now,
-      };
-      // Exclusive create claims the revision; the record is complete before anyone can read it,
-      // because no other writer can open this path.
-      const target = this.#generationFile(revision);
-      const handle = await open(target, "wx", 0o600).catch(() => undefined);
-      if (!handle) return "conflict";
-      try {
-        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      const file = this.consolidatedFile;
-      await mkdir(path.dirname(file), { recursive: true });
-      const current = await this.readConsolidated();
-      if (contentHash(current) !== commit.memory.expectedHash) {
-        // Another revision published first; this record stays as the durable trace of the attempt.
-        return "conflict";
-      }
-      // Re-check the epoch here, not only on entry: writing the record can take long enough for a
-      // forget to happen in between, and publishing then would restore what the user just erased.
-      if (commit.epoch !== undefined && commit.epoch !== await this.readEpoch()) return "conflict";
-      await writeFileAtomic(file, `${commit.memory.content.trim()}\n`);
-      // Only the exact text the model read may be retired. Without checking it, a log the user
-      // replaced during the model call would have the offset applied to unrelated content, hiding
-      // the replacement.
-      if (commit.foldedAppendsThrough !== undefined) {
-        const raw = await this.readMemory("workspace");
-        const from = commit.foldedAppendsFrom ?? 0;
-        const observed = raw.slice(from, commit.foldedAppendsThrough);
-        const matches = commit.foldedAppendsHash === undefined
-          || contentHash(observed) === commit.foldedAppendsHash;
-        if (matches) await this.markConsumed(APPENDS_STEM, commit.foldedAppendsThrough);
-      }
-    }
-
-    // Record how far each note has been folded in, as the absolute offset the model read to.
-    // Re-deriving it from the current offset would let a duplicate run add the same length twice.
-    for (const stem of Object.keys(commit.expectedNoteHashes)) {
-      const to = commit.consumedTo?.[stem];
-      if (to === undefined) continue;
-      if (await this.readConsumed(stem) < to) await this.markConsumed(stem, to);
-    }
-
-    await this.clearDeclined(Object.keys(commit.consumedTo ?? {}));
-    await this.markDeclined(commit.declineStems ?? [], commit.now);
-    if (commit.recordConsolidation) await this.writeLastConsolidation(commit.now);
-    return "committed";
   }
 
   /**
@@ -589,7 +731,8 @@ export class MemoryStore {
         const consumed = recorded + leading;
         const content = raw.slice(consumed);
         if (!content.trim()) continue;
-        notes.push({ stem, content, mtimeMs: info.mtimeMs, hash: contentHash(content), consumedThrough: consumed });
+        notes.push({ stem, content, mtimeMs: info.mtimeMs, hash: contentHash(content),
+          consumedThrough: consumed, prefix: raw.slice(0, consumed) });
       } catch {
         continue;
       }
@@ -649,27 +792,12 @@ export class MemoryStore {
     }
   }
 
-  get epochPath(): string { return path.join(this.workspaceDir, "epoch.json"); }
+  /** Kept as a diagnostic label in conflict errors; authoritative epoch lives in coordination.sqlite. */
+  get epochPath(): string { return `${this.coordinationFile}#epoch`; }
 
-  /**
-   * Monotonic counter incremented whenever workspace memory is erased.
-   *
-   * A commit records the epoch it began under and is refused if that has moved, which is what makes
-   * "forget" a boundary rather than a race against whatever happens to be running.
-   */
+  /** Monotonic forget epoch, read under the same cross-process transaction used by writers. */
   async readEpoch(): Promise<number> {
-    try {
-      const parsed = JSON.parse(await readFile(this.epochPath, "utf8")) as { epoch?: number };
-      return typeof parsed?.epoch === "number" ? parsed.epoch : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  async #bumpEpoch(): Promise<void> {
-    const next = (await this.readEpoch()) + 1;
-    await mkdir(this.workspaceDir, { recursive: true });
-    await writeFileAtomic(this.epochPath, `${JSON.stringify({ epoch: next })}\n`);
+    return this.#withCoordination(async (database) => this.#meta(database, "epoch"));
   }
 
   /** Advisory lock file for consolidation; its mtime records the last successful run. */

@@ -5,17 +5,16 @@ import path from "node:path";
 /**
  * Best-effort coordination for background memory consolidation.
  *
- * This is deliberately not a mutual-exclusion primitive. Ordinary memory writes are appends, which
- * the filesystem already serializes, so nothing about them needs a lock. Only consolidation rewrites
- * a whole document, and it is idempotent: two processes folding the same session notes produce
- * equivalent output, and the commit re-checks content hashes anyway. The lock exists to stop two
- * processes paying for the same model call, not to make a rare double run unsafe.
+ * This is deliberately not the primitive that makes consolidation safe. Ordinary memory writes are
+ * appends, which the filesystem already serializes, and the commit itself is serialized by the
+ * coordination transaction in `memory-store`: exactly one revision can succeed, whatever this lock
+ * decides. Duplicate model output is not assumed to be equivalent — that is precisely what the
+ * transaction exists to arbitrate.
  *
- * Acquisition is therefore write-then-verify. It narrows the race rather than closing it: two
- * callers can occasionally both believe they won, and callers must tolerate that. Chasing true
- * exclusivity here means a heartbeat protocol, atomic claim files and token-checked release, and
- * every read-then-act step in that machinery is another chance to get exclusion subtly wrong — a
- * worse failure than an occasional duplicate consolidation.
+ * What this lock buys is cost: it stops two processes paying for the same model call. Acquisition is
+ * therefore write-then-verify, which narrows the race rather than closing it. Two callers can
+ * occasionally both believe they won, and that is acceptable here only because the loser's commit is
+ * refused later rather than corrupting anything.
  *
  * The lock file doubles as the record of when consolidation last ran: its mtime is the timestamp.
  */

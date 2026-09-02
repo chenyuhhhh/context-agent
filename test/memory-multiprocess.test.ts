@@ -143,6 +143,36 @@ describe("memory concurrency across processes", () => {
     }
   }, 120_000);
 
+  it("publishes exactly one duplicate consolidation across processes", async () => {
+    await requireBuild();
+    const root = await temporary();
+    const memoryDir = path.join(root, "memory");
+    const store = new MemoryStore(memoryDir, "/project");
+    await store.ensureScaffold();
+    const snapshot = await store.consolidatedSnapshot();
+
+    const script = `
+      import { MemoryStore } from ${JSON.stringify(distStore)};
+      const [dir, index, hash, revision, epoch, startAt] = process.argv.slice(2);
+      const wait = Number(startAt) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      const store = new MemoryStore(dir, "/project");
+      const result = await store.commitConsolidation({
+        now: Date.now(), epoch: Number(epoch),
+        memory: { content: "## Winner\\n- " + index, expectedHash: hash,
+          expectedRevision: Number(revision) },
+        expectedNoteHashes: {}, recordConsolidation: true,
+      });
+      console.log(result);
+    `;
+
+    const startAt = Date.now() + 500;
+    const results = await Promise.all(Array.from({ length: 4 }, (_, index) => child(script, root,
+      [memoryDir, String(index), snapshot.hash, String(snapshot.revision), String(snapshot.epoch), String(startAt)])));
+    expect(results.filter((result) => result === "committed")).toHaveLength(1);
+    expect(results.filter((result) => result === "conflict")).toHaveLength(3);
+  }, 120_000);
+
   it("lets only one process start a consolidation at a time", async () => {
     await requireBuild();
     const root = await temporary();
@@ -181,6 +211,7 @@ describe("memory concurrency across processes", () => {
       import { MemoryStore } from ${JSON.stringify(distStore)};
       const [dir, stem, hash, from, to] = process.argv.slice(2);
       const store = new MemoryStore(dir, "/project");
+      const snapshot = await store.consolidatedSnapshot();
       setTimeout(() => process.kill(process.pid, "SIGKILL"), 40);
       await store.commitConsolidation({
         now: Date.now(),
@@ -188,7 +219,8 @@ describe("memory concurrency across processes", () => {
         expectedNoteHashes: { [stem]: hash },
         consumedFrom: { [stem]: Number(from) },
         consumedTo: { [stem]: Number(to) },
-        memory: { content: "## M\\n- " + "z".repeat(40000000), expectedHash: await store.consolidatedHash() },
+        memory: { content: "## M\\n- " + "z".repeat(40000000), expectedHash: snapshot.hash,
+          expectedRevision: snapshot.revision },
         recordConsolidation: true,
       });
     `;
@@ -201,9 +233,11 @@ describe("memory concurrency across processes", () => {
     // A crash after the revision was claimed must be completable, not a permanently wedged base.
     await store.recoverGenerations();
     const afterRecovery = await store.readCurated("workspace");
+    const snapshot = await store.consolidatedSnapshot();
     expect(await store.commitConsolidation({
       now: Date.now(),
-      memory: { content: "## Next\n- published later", expectedHash: await store.consolidatedHash() },
+      memory: { content: "## Next\n- published later", expectedHash: snapshot.hash,
+        expectedRevision: snapshot.revision },
       expectedNoteHashes: {},
       recordConsolidation: true,
     })).toBe("committed");
