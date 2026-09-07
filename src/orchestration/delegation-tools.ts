@@ -9,10 +9,10 @@ export interface DelegationToolContext {
   projectId: string;
   taskId: () => string | undefined;
   /** The active Task Plan, so the scheduler can enforce step ownership rather than trusting the prompt. */
-  plan?: () => TaskPlan | undefined;
+  plan: () => TaskPlan | undefined;
   contextPacket: () => { id?: string; rendered?: string } | undefined;
-  onDispatch?: (role: "research" | "execution", exchange: { task: string; stepId?: string; contextPacketId?: string; context?: string }) => void | Promise<void>;
-  onRun?: (role: "research" | "execution", result: ManagedRunResult) => void | Promise<void>;
+  onDispatch?: (role: "research" | "execution", exchange: { task: string; taskId: string; stepId: string; contextPacketId?: string; context?: string }) => void | Promise<void>;
+  onRun?: (role: "research" | "execution", result: ManagedRunResult, taskId: string) => void | Promise<void>;
 }
 
 /**
@@ -28,7 +28,7 @@ const READ_ONLY_EXECUTION_ADVISORY =
 
 const parameters = Type.Object({
   task: Type.String({ minLength: 1, description: "A bounded assignment with an explicit expected result." }),
-  stepId: Type.Optional(Type.String({ description: "Accepted Task Plan step identifier, when available." })),
+  stepId: Type.String({ minLength: 1, description: "Required running step in the approved Task Plan. Owner must match the delegated role and dependencies must be completed." }),
 });
 
 function resultText(role: string, result: ManagedRunResult): string {
@@ -55,21 +55,24 @@ export function createDelegationTools(context: DelegationToolContext) {
       ? "Reach for delegate_research whenever answering a question means reading or searching more than a couple of files; that is what it is for and several can run at once. Keep command-dependent deliverables out of the assignment: ask it for what the files say, and run any command yourself or through Execution. If a question is partly static and partly runtime, send it the static half rather than dropping it."
       : "Use delegate_execution for cross-file, dependency, persistence, security, permission, installation, generation, or other non-trivial mutation work, and include validation in that same mutation assignment. It holds the exclusive mutation lease, so prefer your own bash for verification you can run yourself; when only a run environment can answer, delegating the check is still better than leaving it unverified."],
     parameters,
-    executionMode: "sequential",
+    executionMode: role === "research" ? "parallel" : "sequential",
     async execute(_toolCallId, params, signal) {
       const taskId = context.taskId();
       if (!taskId) throw new Error("No active Task exists for delegation");
+      const plan = context.plan();
+      if (!plan) throw new Error("Delegation requires a Task Plan; call record_task_plan and approve_task_plan first");
+      if (!params.stepId?.trim()) throw new Error("Delegation requires a stepId");
       const readOnlyAdvisory = role === "execution" && LIKELY_READ_ONLY_EXECUTION.test(params.task);
       const packet = context.contextPacket();
-      await context.onDispatch?.(role, { task: params.task, stepId: params.stepId,
+      await context.onDispatch?.(role, { task: params.task, taskId, stepId: params.stepId,
         contextPacketId: packet?.id, context: packet?.rendered });
       const result = await context.scheduler.schedule({
         role, requestedBy: "orchestrator", task: params.task,
         projectId: context.projectId, taskId, stepId: params.stepId,
-        plan: context.plan?.(),
+        plan,
         contextPacketId: packet?.id, context: packet?.rendered, signal,
       });
-      await context.onRun?.(role, result);
+      await context.onRun?.(role, result, taskId);
       const text = readOnlyAdvisory
         ? `${READ_ONLY_EXECUTION_ADVISORY}\n${resultText(role, result)}`
         : resultText(role, result);

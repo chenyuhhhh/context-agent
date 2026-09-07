@@ -37,6 +37,8 @@ import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
 import { ExecutionLease } from "../orchestration/execution-lease.js";
 import { PlanRegistry } from "../orchestration/plan-registry.js";
 import { createPlanTools } from "../orchestration/plan-tools.js";
+import { createTaskLifecycleExtension } from "../orchestration/task-lifecycle-extension.js";
+import { createPlanSettlementExtension } from "../orchestration/plan-settlement-extension.js";
 import { DockerIsolatedBackend, type DockerIsolatedBackendOptions } from "../sandbox/docker-backend.js";
 import { createIsolatedToolDefinitions } from "../sandbox/isolated-tools.js";
 import { createCompletionReviewExtension } from "../shadow/completion-extension.js";
@@ -60,6 +62,8 @@ export interface CreateProductRuntimeOptions {
   signal?: AbortSignal;
   debug?: boolean;
   headless?: boolean;
+  /** Explicit host authorization for plan approval without a user dialog. */
+  autoApprove?: boolean;
   safetyMode?: "guarded" | "isolated" | "external-isolated";
   sandbox?: Omit<DockerIsolatedBackendOptions, "projectRoot">;
   model?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
@@ -144,6 +148,8 @@ export async function createProductRuntime(
       sandboxStatus: sandbox
         ? `Docker: running; image=${sandbox.image}; network=${sandbox.networkEnabled ? "enabled by explicit opt-in" : "disabled"}`
         : safetyMode === "external-isolated" ? "Harbor task container: externally managed Docker boundary" : undefined };
+    const directBudget = new DirectOperationBudget();
+    const plans = new PlanRegistry({ onChange: (plan) => { uiState.plan = plan; } });
     const bindings = createEvaluationBindings(options.evaluation?.models
       ?? (options.evaluation ? OPENAI_CODEX_EVALUATION_MODELS : OPENAI_CODEX_PRODUCT_MODELS));
     const runManager = new RunManager({
@@ -172,6 +178,7 @@ export async function createProductRuntime(
       memoryStore,
       includeMemory: runtimeFeatures.memory,
       state: uiState,
+      currentTask: () => uiState,
       onPacket: (packet) => { void eventLog.append({ category: "packet", type: "packet_built", projectId: effectiveCwd,
         sessionId: sessionManager.getSessionId(), taskId: packet.taskId,
         data: { packetId: packet.id, selectedCount: Object.values(packet.sections).flat().length,
@@ -194,11 +201,13 @@ export async function createProductRuntime(
       modelRuntime, binding: options.memoryModel ?? memoryModels.memory,
       cwd: effectiveCwd, agentDir: paths.configDir,
     });
-    // Declared before the extension factories that read it: the registry is the authoritative owner
-    // of the active Task Plan, and publishing to uiState is what finally gives `/plan` and the plan
-    // widget something to render.
-    const plans = new PlanRegistry({ onChange: (plan) => { uiState.plan = plan; } });
     const extensionFactories = [
+      { name: "context-agent-task-lifecycle", hidden: true, factory: createTaskLifecycleExtension({
+        sessionId: sessionManager.getSessionId(), state: uiState, plans, directBudget,
+      }) },
+      ...(runtimeFeatures.delegation ? [{ name: "context-agent-plan-settlement", hidden: true,
+        factory: createPlanSettlementExtension({ projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
+          plan: () => plans.snapshot(), eventLog }) }] : []),
       ...(runtimeFeatures.gssc === false ? [] : [{ name: "context-agent-gssc", factory: contextExtension, hidden: true }]),
       ...(runtimeFeatures.memory ? [{ name: "context-agent-memory-flush", hidden: true,
         factory: createFlushExtension({
@@ -234,7 +243,7 @@ export async function createProductRuntime(
         resourceLoaderOptions: productResourceOptions(extensionFactories, runtimeFeatures.delegation
           ? [
               "You are the Orchestrator for context-agent. You alone communicate with the user and own task acceptance.",
-              "Record a Task Plan with record_task_plan before the first delegation of a non-trivial task, giving each step the role that will perform it. Step ownership is enforced at dispatch, so a step you mean to delegate to Execution must be marked execution-owned. Keep step status current with update_task_step.",
+              "Before any delegation, call record_task_plan, then approve_task_plan. Give every step its actual owner. Mark steps running with update_task_step before dispatch, supply stepId, and complete dependencies first. Independent Research calls can share a parallel tool batch; keep plan updates and Execution in separate batches. Verify results before completing steps, then explicitly accept or stop the task with update_task_status. Retries and advisory follow-ups retain the same plan and budget.",
               "For non-trivial mutation work, call delegate_execution with a bounded assignment instead of editing directly, and include build/test validation in that same mutation run. Execution holds the exclusive mutation lease, so prefer your own bash for verification you can run yourself.",
               "Use delegate_research whenever answering a question means reading or searching more than a couple of files: it runs in parallel, needs no mutation lease, and keeps bulk reading out of your own context. It works only by reading and searching files, so keep command-dependent deliverables out of its assignment and run those yourself or through Execution; if a question is partly static, send it the static half rather than dropping it. Inspect typed Run Results and continue until the user task is actually verified.",
               "Shadow reports are read-only advisory evidence, never decisions. Only you may judge task state, remediation, blocking, acceptance, and completion; involve the user for material choices and risk trade-offs.",
@@ -253,13 +262,10 @@ export async function createProductRuntime(
       if (sandbox) { await sandbox.stop(true); activeSandboxes.delete(sandbox); }
       throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
     }
-    const directBudget = new DirectOperationBudget();
-    let taskSequence = 0;
-    let activeTaskId: string | undefined;
     const policyContext = {
       role: "orchestrator" as const,
       projectRoot: effectiveCwd,
-      taskId: () => activeTaskId,
+      taskId: () => uiState.taskId,
       directBudget,
       isolated: safetyMode === "external-isolated",
       acquireMutationLease: async () => {
@@ -273,17 +279,17 @@ export async function createProductRuntime(
       : createGuardedToolDefinitions(policyContext);
     const delegationTools = runtimeFeatures.delegation ? createDelegationTools({
       scheduler, projectId: effectiveCwd,
-      taskId: () => activeTaskId,
+      taskId: () => uiState.taskId,
       plan: () => plans.snapshot(),
       contextPacket: () => uiState.packet ? { id: uiState.packet.id, rendered: uiState.packet.rendered } : undefined,
       onDispatch: async (role, exchange) => {
         await eventLog.append({ category: "run", type: "delegation_requested", projectId: effectiveCwd,
-          sessionId: sessionManager.getSessionId(), taskId: activeTaskId, role,
+          sessionId: sessionManager.getSessionId(), taskId: exchange.taskId, role,
           data: { contextPacketId: exchange.contextPacketId, stepId: exchange.stepId, content: exchange } });
       },
-      onRun: async (role, result) => {
+      onRun: async (role, result, taskId) => {
         await eventLog.append({ category: "run", type: "delegated_run_settled", projectId: effectiveCwd,
-          sessionId: sessionManager.getSessionId(), taskId: activeTaskId, runId: result.runId,
+          sessionId: sessionManager.getSessionId(), taskId, runId: result.runId,
           role, status: result.status, usage: { inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
             cacheReadTokens: result.usage.cacheReadTokens, cacheWriteTokens: result.usage.cacheWriteTokens,
             cost: result.usage.cost, modelCalls: result.usage.modelCalls }, data: { content: result } });
@@ -293,10 +299,10 @@ export async function createProductRuntime(
       store: memoryStore, projectId: effectiveCwd, sessionId: sessionManager.getSessionId(),
     }) : [];
     const planTools = runtimeFeatures.delegation ? createPlanTools({
-      plans,
+      plans, autoApprove: options.autoApprove,
       onPlan: async (plan) => {
         await eventLog.append({ category: "run", type: "task_plan_recorded", projectId: effectiveCwd,
-          sessionId: sessionManager.getSessionId(), taskId: activeTaskId, role: "orchestrator",
+          sessionId: sessionManager.getSessionId(), taskId: plan.id, role: "orchestrator",
           data: { status: plan.status, revision: plan.revision, steps: plan.steps.map((step) => ({
             id: step.id, owner: step.owner, status: step.status })) } });
       },
@@ -351,16 +357,6 @@ export async function createProductRuntime(
     }
 
     created.session.subscribe((event) => {
-      // One user task per agent turn. The id must be renewed on every turn: the direct-operation
-      // budget is keyed by task id, so a session-lifetime id would spend the single atomic direct
-      // mutation once and deny every later direct edit for the rest of the session.
-      if (event.type === "agent_start") {
-        activeTaskId = `${created.session.sessionId}:${++taskSequence}`;
-        directBudget.beginTask(activeTaskId);
-        plans.begin(activeTaskId);
-      }
-      // A retried turn is still the same user task, so the id is only cleared once it truly settles.
-      if (event.type === "agent_end" && !event.willRetry) activeTaskId = undefined;
       if (event.type !== "message_end" || event.message.role !== "assistant") return;
       const usage = event.message.usage;
       const exchange: Array<Record<string, unknown>> = [];
@@ -369,7 +365,7 @@ export async function createProductRuntime(
         else if (part.type === "toolCall") exchange.push({ type: "toolCall", name: part.name, arguments: part.arguments });
       }
       void eventLog.append({ category: "run", type: "orchestrator_model_call", projectId: effectiveCwd,
-        sessionId: sessionManager.getSessionId(), taskId: activeTaskId, role: "orchestrator", status: event.message.stopReason,
+        sessionId: sessionManager.getSessionId(), taskId: uiState.taskId, role: "orchestrator", status: event.message.stopReason,
         usage: { inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead,
           cacheWriteTokens: usage.cacheWrite, cost: usage.cost.total, modelCalls: 1 },
         data: { messageTimestamp: event.message.timestamp, content: exchange } });

@@ -75,6 +75,9 @@ describe("stage 9 evaluation", () => {
     const exchanges: unknown[] = [];
     const tools = createDelegationTools({
       projectId: "/project", taskId: () => "task-1", contextPacket: () => ({ id: "packet-1", rendered: "context" }),
+      plan: () => ({ id: "task-1", goal: "change", status: "running", revision: 1, risks: [],
+        acceptanceCriteria: [{ id: "a", description: "verified" }],
+        steps: [{ id: "s", description: "change", status: "running", owner: "execution", dependsOn: [], affectedFiles: [] }] }),
       onDispatch: async (role, exchange) => { exchanges.push({ role, ...exchange }); },
       scheduler: { schedule: async (request) => {
         requests.push(request);
@@ -89,13 +92,13 @@ describe("stage 9 evaluation", () => {
     expect(research.promptGuidelines?.join(" ")).toContain("Reach for delegate_research");
     expect(getRoleContract("research").systemPrompt).toContain("Deliver the parts that files can answer");
     const execution = tools.find((tool) => tool.name === "delegate_execution")!;
-    const output = await execution.execute("call", { task: "change files" }, undefined, undefined, {} as never);
+    const output = await execution.execute("call", { task: "change files", stepId: "s" }, undefined, undefined, {} as never);
     expect(requests[0]).toMatchObject({ role: "execution", requestedBy: "orchestrator", taskId: "task-1", contextPacketId: "packet-1" });
     expect(exchanges[0]).toMatchObject({ role: "execution", task: "change files", contextPacketId: "packet-1", context: "context" });
     expect(JSON.stringify(output)).toContain("execution run run-1: completed");
     // A read-only sounding Execution assignment is advised against, not refused: the wording-based
     // refusal would have rejected two runs the four-task pilot recorded as correct.
-    const verify = await execution.execute("verify-call", { task: "Perform a final read-only runtime verification" }, undefined, undefined, {} as never);
+    const verify = await execution.execute("verify-call", { task: "Perform a final read-only runtime verification", stepId: "s" }, undefined, undefined, {} as never);
     expect(JSON.stringify(verify)).toContain("Advisory: this assignment reads as read-only");
     expect(requests).toHaveLength(2);
   });

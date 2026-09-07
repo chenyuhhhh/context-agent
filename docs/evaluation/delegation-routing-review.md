@@ -1,5 +1,7 @@
 # 多 Agent 交接与任务分配审查
 
+> 下文保留首轮审查记录。其“每个 agent turn renew”“ownership 已强制执行”及 completion gate 接线结论存在缺口；后续实现与验证以 [调度闭环修复](delegation-routing-follow-up.md) 为准。
+
 审查对象：`main` @ `5e231a5` 的 Orchestrator / Research / Execution / Shadow 协同路径。方法为静态阅读加针对性验证，未运行付费模型；结论中凡涉及运行时行为的部分均以既有 `benchmark-results/` 数据或临时测试佐证。
 
 ## 结论
@@ -71,7 +73,9 @@ npm run verify     通过
 
 新增测试覆盖：plan 送达 scheduler、research-owned 步骤委派给 Execution 被拒、plan 随任务切换丢弃、direct budget 逐任务续期、以及 `record_task_plan` / `update_task_step` / `delegate_*` 出现在真实装配的产品会话中（与"记忆静默禁用"同型的回归）。
 
-任务 id 续期本身引入一个需要确认的次生问题：清除时机若早于仍要读取该 id 的观察者，审计会丢失归属。实测事件顺序为 `agent_start → message_end → agent_end → agent_settled`，因此写在 `message_end` 的 orchestrator 审计条目仍持有 id；而 `agent_settled` 上的 completion Shadow 读的是 `uiState.taskId`（由 context 扩展维护），与 `activeTaskId` 无关。该顺序已固化为集成测试断言，而非仅凭阅读推断。
+任务 id 续期本身引入一个需要确认的次生问题：清除时机若早于仍要读取该 id 的观察者，审计会丢失归属。实测事件顺序为 `agent_start → message_end → agent_end → agent_settled`，因此写在 `message_end` 的 orchestrator 审计条目仍持有 id；而 `agent_settled` 上的 completion Shadow 读的是 `uiState.taskId`（由 context 扩展维护），与 `activeTaskId` 无关。
+
+> 该结论在第二轮被推翻的部分：按 `agent_start` 续期本身就是错的 —— 它把重试、压缩续跑与扩展 follow-up 都当作新用户任务。第二轮改由 `task-lifecycle-extension.ts` 只在新的空闲用户输入时开启任务，两条 id 也随之统一。详见[调度闭环修复](delegation-routing-follow-up.md)。
 
 `stage9.test.ts` 中一条断言旧措辞的用例改为断言新行为，其中只读委派由 `rejects.toThrow` 改为断言 advisory 且请求照常下发。
 

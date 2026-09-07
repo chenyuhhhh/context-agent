@@ -155,6 +155,7 @@ export class TaskPlanController {
 
   transitionStep(actor: PlanActor, stepId: string, status: StepStatus): TaskPlan {
     assertOrchestrator(actor);
+    if (this.#plan.status !== "running") throw new TaskPlanError("Task must be running before updating steps");
     const step = this.#plan.steps.find((candidate) => candidate.id === stepId);
     if (!step) throw new TaskPlanError(`Unknown step: ${stepId}`);
     if (!STEP_TRANSITIONS[step.status].includes(status)) {

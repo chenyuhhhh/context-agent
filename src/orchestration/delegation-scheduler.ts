@@ -28,8 +28,17 @@ class Semaphore {
     this.#available = capacity;
   }
 
-  async acquire(): Promise<() => void> {
-    if (this.#available === 0) await new Promise<void>((resolve) => this.#waiters.push(resolve));
+  async acquire(signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted();
+    if (this.#available === 0) await new Promise<void>((resolve, reject) => {
+      const ready = () => { signal?.removeEventListener("abort", abort); resolve(); };
+      const abort = () => {
+        this.#waiters.splice(this.#waiters.indexOf(ready), 1);
+        reject(signal!.reason);
+      };
+      this.#waiters.push(ready);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
     else this.#available -= 1;
     let released = false;
     return () => {
@@ -52,6 +61,7 @@ export class DelegationScheduler {
   #activeResearch = 0;
   #executionPending = 0;
   readonly #stateWaiters = new Set<() => void>();
+  readonly #activeSteps = new Set<string>();
 
   constructor(options: DelegationSchedulerOptions) {
     this.#runManager = options.runManager;
@@ -66,29 +76,36 @@ export class DelegationScheduler {
     }
     this.#validatePlan(request);
     const { requestedBy: _requestedBy, plan: _plan, ...runRequest } = request;
-    if (request.role === "research") return this.#runResearch(runRequest);
     if (request.role === "shadow") return this.#runLimited(this.#shadow, runRequest);
-    return this.#runExecution(runRequest);
+    const key = JSON.stringify([request.projectId, request.taskId, request.stepId]);
+    if (this.#activeSteps.has(key)) throw new DelegationPolicyError("Delegated step already has an active run");
+    this.#activeSteps.add(key);
+    try {
+      return await (request.role === "research" ? this.#runResearch(runRequest) : this.#runExecution(runRequest));
+    } finally {
+      this.#activeSteps.delete(key);
+    }
   }
 
   #validatePlan(request: ScheduledRunRequest): void {
-    if (!request.plan) return;
+    // Shadow is an observer, not a plan-step executor.
+    if (request.role === "shadow") return;
+    if (!request.plan) throw new DelegationPolicyError("Delegation requires a Task Plan");
     if (request.plan.id !== request.taskId) throw new DelegationPolicyError("Delegation Task does not match the Task Plan");
-    if (request.role === "execution" && request.plan.status !== "approved" && request.plan.status !== "running") {
-      throw new DelegationPolicyError("Execution requires an accepted Task Plan");
-    }
-    if (request.stepId) {
-      const step = request.plan.steps.find((candidate) => candidate.id === request.stepId);
-      if (!step) throw new DelegationPolicyError(`Unknown delegated step: ${request.stepId}`);
-      if (request.role === "execution" && step.owner !== "execution") {
-        throw new DelegationPolicyError("Only an Execution-owned step may be delegated to Execution");
-      }
-    }
+    if (request.plan.status !== "running") throw new DelegationPolicyError("Delegation requires a running, approved Task Plan");
+    if (!request.stepId?.trim()) throw new DelegationPolicyError("Delegation requires a stepId");
+    const step = request.plan.steps.find((candidate) => candidate.id === request.stepId);
+    if (!step) throw new DelegationPolicyError(`Unknown delegated step: ${request.stepId}`);
+    if (step.owner !== request.role) throw new DelegationPolicyError(`Only ${request.role}-owned steps may be delegated to ${request.role}`);
+    if (step.status !== "running") throw new DelegationPolicyError("Mark the delegated step running before dispatch");
+    const incomplete = step.dependsOn.filter((id) => request.plan!.steps.find((candidate) => candidate.id === id)?.status !== "completed");
+    if (incomplete.length) throw new DelegationPolicyError(`Step dependencies are incomplete: ${incomplete.join(", ")}`);
   }
 
   async #runLimited(semaphore: Semaphore, request: RunRequest): Promise<ManagedRunResult> {
-    const release = await semaphore.acquire();
+    const release = await semaphore.acquire(request.signal);
     try {
+      request.signal?.throwIfAborted();
       return await this.#runManager.run(request);
     } finally {
       release();
@@ -96,8 +113,8 @@ export class DelegationScheduler {
   }
 
   async #runResearch(request: RunRequest): Promise<ManagedRunResult> {
-    await this.#waitFor(() => this.#executionPending === 0);
-    const release = await this.#research.acquire();
+    await this.#waitFor(() => this.#executionPending === 0, request.signal);
+    const release = await this.#research.acquire(request.signal);
     // Recheck after queueing: an Execution request may have established its barrier.
     if (this.#executionPending > 0) {
       release();
@@ -105,6 +122,7 @@ export class DelegationScheduler {
     }
     this.#activeResearch += 1;
     try {
+      request.signal?.throwIfAborted();
       return await this.#runManager.run(request);
     } finally {
       this.#activeResearch -= 1;
@@ -116,15 +134,17 @@ export class DelegationScheduler {
   async #runExecution(request: RunRequest): Promise<ManagedRunResult> {
     this.#executionPending += 1;
     try {
-      await this.#waitFor(() => this.#activeResearch === 0);
-      const release = await this.#execution.acquire();
-      const lease = this.#createLease(request.projectId);
+      await this.#waitFor(() => this.#activeResearch === 0, request.signal);
+      const release = await this.#execution.acquire(request.signal);
+      let lease: ExecutionLease | undefined;
       try {
+        request.signal?.throwIfAborted();
+        lease = this.#createLease(request.projectId);
         await lease.acquire();
+        request.signal?.throwIfAborted();
         return await this.#runManager.run(request);
       } finally {
-        await lease.release();
-        release();
+        try { await lease?.release(); } finally { release(); }
       }
     } finally {
       this.#executionPending -= 1;
@@ -132,8 +152,16 @@ export class DelegationScheduler {
     }
   }
 
-  async #waitFor(predicate: () => boolean): Promise<void> {
-    while (!predicate()) await new Promise<void>((resolve) => this.#stateWaiters.add(resolve));
+  async #waitFor(predicate: () => boolean, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    while (!predicate()) await new Promise<void>((resolve, reject) => {
+      signal?.throwIfAborted();
+      const ready = () => { signal?.removeEventListener("abort", abort); resolve(); };
+      const abort = () => { this.#stateWaiters.delete(ready); reject(signal!.reason); };
+      this.#stateWaiters.add(ready);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+    signal?.throwIfAborted();
   }
 
   #notifyState(): void {

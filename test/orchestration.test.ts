@@ -155,13 +155,18 @@ describe("Delegation Scheduler", () => {
     })));
     const manager = new RunManager({ bindings, createSession: controlledFactory(events, releases) });
     const scheduler = new DelegationScheduler({ runManager: manager, lease: { directory: leaseDirectory }, maxResearch: 2 });
-    const base = { requestedBy: "orchestrator" as const, projectId: "project-1", taskId: "task-1" };
-    const r1 = scheduler.schedule({ ...base, role: "research", task: "r1" });
-    const r2 = scheduler.schedule({ ...base, role: "research", task: "r2" });
-    const r3 = scheduler.schedule({ ...base, role: "research", task: "r3" });
+    const base = { requestedBy: "orchestrator" as const, projectId: "project-1", taskId: "task-1", plan: {
+      ...plan(), status: "running" as const, steps: ["r1", "r2", "r3", "exec"].map((id) => ({
+        id, description: id, owner: id === "exec" ? "execution" as const : "research" as const,
+        status: "running" as const, dependsOn: [], affectedFiles: [],
+      })),
+    } };
+    const r1 = scheduler.schedule({ ...base, role: "research", task: "r1", stepId: "r1" });
+    const r2 = scheduler.schedule({ ...base, role: "research", task: "r2", stepId: "r2" });
+    const r3 = scheduler.schedule({ ...base, role: "research", task: "r3", stepId: "r3" });
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(events).toEqual(["start:r1", "start:r2"]);
-    const execution = scheduler.schedule({ ...base, role: "execution", task: "exec" });
+    const execution = scheduler.schedule({ ...base, role: "execution", task: "exec", stepId: "exec" });
     const shadow = scheduler.schedule({ ...base, role: "shadow", task: "shadow" });
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(events).toContain("start:shadow");
@@ -208,7 +213,7 @@ function planTooling() {
     contextPacket: () => undefined,
     scheduler: { schedule: async (request) => { scheduled.push(request as never); return completedRun; } },
   });
-  return { plans, scheduled, tools, planTools: createPlanTools({ plans }) };
+  return { plans, scheduled, tools, planTools: createPlanTools({ plans, autoApprove: true }) };
 }
 
 describe("Task Plan wiring", () => {
@@ -225,7 +230,9 @@ describe("Task Plan wiring", () => {
     }, undefined, undefined, {} as never);
 
     // The plan the model supplied is now real state, addressed by the active task id.
-    expect(plans.snapshot()).toMatchObject({ id: "task-1", status: "approved" });
+    expect(plans.snapshot()).toMatchObject({ id: "task-1", status: "proposed" });
+    await planTools.find((tool) => tool.name === "approve_task_plan")!.execute("approve", {}, undefined, undefined, {} as never);
+    await planTools.find((tool) => tool.name === "update_task_step")!.execute("start", { stepId: "change", status: "running" }, undefined, undefined, {} as never);
 
     const execution = tools.find((tool) => tool.name === "delegate_execution")!;
     await execution.execute("call", { task: "edit the file", stepId: "change" }, undefined, undefined, {} as never);
@@ -250,10 +257,10 @@ describe("Task Plan wiring", () => {
     await expect(scheduler.schedule({
       requestedBy: "orchestrator", role: "execution", task: "change it", projectId: "/project",
       taskId: "task-1", stepId: "inspect",
-      plan: { id: "task-1", goal: "investigate", status: "approved", revision: 2, risks: [],
+      plan: { id: "task-1", goal: "investigate", status: "running", revision: 2, risks: [],
         acceptanceCriteria: [{ id: "answer", description: "question answered" }],
         steps: [{ id: "inspect", description: "inspect", owner: "research", status: "pending", dependsOn: [], affectedFiles: [] }] },
-    })).rejects.toThrow(/Only an Execution-owned step/);
+    })).rejects.toThrow(/Only execution-owned steps/);
     expect(scheduled).toHaveLength(0);
   });
 

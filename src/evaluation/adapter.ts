@@ -50,7 +50,7 @@ export function createEvaluationCommand(
   const model = manifest.models.orchestrator;
   return {
     executable: options.productExecutable ?? "context-agent",
-    args: ["--print", task.instruction, "--no-session", "--isolated", "--debug", "--sandbox-image", manifest.image,
+    args: ["--print", task.instruction, "--no-session", "--auto-approve", "--isolated", "--debug", "--sandbox-image", manifest.image,
       "--provider", model.provider, "--model", model.modelId, "--thinking", model.thinkingLevel],
     env: commonEnv,
   };

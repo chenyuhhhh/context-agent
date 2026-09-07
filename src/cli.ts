@@ -22,6 +22,7 @@ Options:
       --mode MODE        Print output format: text or json
   -c, --continue         Continue the most recent project session
       --no-session       Do not persist the session
+      --auto-approve     Explicitly authorize Task Plans without confirmation (required for headless delegation)
       --debug            Save full debug events (retained seven days)
       --isolated         Route every file/process tool through fresh Docker
       --external-isolated
@@ -46,6 +47,7 @@ interface CliOptions {
   continueRecent: boolean;
   persistent: boolean;
   debug?: boolean;
+  autoApprove?: boolean;
   purgeDebug?: boolean;
   safetyMode?: "guarded" | "isolated" | "external-isolated";
   sandbox?: { image?: string; networkEnabled?: boolean };
@@ -68,6 +70,8 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       options.continueRecent = true;
     } else if (arg === "--no-session") {
       options.persistent = false;
+    } else if (arg === "--auto-approve") {
+      options.autoApprove = true;
     } else if (arg === "--debug") {
       options.debug = true;
     } else if (arg === "--mode") {

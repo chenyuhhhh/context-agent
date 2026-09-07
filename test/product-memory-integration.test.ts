@@ -85,7 +85,7 @@ async function runSession(context: Harness, responses: { assistant: string; flus
 }
 
 describe("product runtime task lifecycle", () => {
-  it("settles a turn after agent_end, so later observers cannot rely on the active task id", async () => {
+  it("emits agent_settled after low-level agent_end", async () => {
     const context = await harness();
     const { modelRuntime, model } = await fakeModelRuntime({ assistant: "acknowledged" });
     const runtime = await createProductRuntime({
@@ -102,13 +102,9 @@ describe("product runtime task lifecycle", () => {
     try {
       await runtime.session.prompt("first");
       await new Promise((resolve) => setTimeout(resolve, 100));
-      // agent_settled trails agent_end, so anything reading the active task id after a turn ends
-      // (the completion Shadow) must not depend on it still being set. Renewal per turn is asserted
-      // directly against the budget in test/orchestration.test.ts; a second scripted turn here would
-      // race the shared response queue.
+      // Task identity now survives both events; retry/follow-up continuity is exercised through
+      // real tool calls in delegation-integration.test.ts.
       expect(order).toContain("agent_start");
-      // The orchestrator audit entry is written on message_end and reads the active task id, so it
-      // must land before the turn ends and the id is cleared.
       expect(order.indexOf("message_end")).toBeLessThan(order.indexOf("agent_end"));
       expect(order.lastIndexOf("agent_settled")).toBeGreaterThan(order.lastIndexOf("agent_end"));
     } finally {
@@ -136,7 +132,9 @@ describe("product runtime memory integration", () => {
       // Same regression shape for planning: the Task Plan is only enforceable if the Orchestrator
       // can actually record one in the assembled product session.
       expect(tools).toContain("record_task_plan");
+      expect(tools).toContain("approve_task_plan");
       expect(tools).toContain("update_task_step");
+      expect(tools).toContain("update_task_status");
       expect(tools).toContain("delegate_research");
       expect(tools).toContain("delegate_execution");
     } finally {

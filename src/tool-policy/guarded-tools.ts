@@ -104,10 +104,6 @@ export class GuardedToolPolicy {
   }
 }
 
-function deny(reason: string) {
-  return { content: [{ type: "text" as const, text: `Tool policy denied this tool call: ${reason}` }], details: {}, isError: true };
-}
-
 function guarded(
   definition: ToolDefinition<any, any, any>,
   policy: GuardedToolPolicy,
@@ -115,9 +111,14 @@ function guarded(
 ): ToolDefinition<any, any, any> {
   return {
     ...definition,
+    // A Research batch must never overlap Main's direct mutation/build window. Pi serializes
+    // the entire batch if one member is sequential; the scheduler governs delegated runs only.
+    executionMode: policyContext.role === "orchestrator" && ["edit", "write", "bash"].includes(definition.name)
+      ? "sequential" : definition.executionMode,
     async execute(toolCallId, params, signal, onUpdate, context) {
       const decision = policy.authorize(definition.name, params as Record<string, unknown>);
-      if (!decision.allowed) return deny(decision.reason ?? "operation denied");
+      // Pi marks thrown tool errors as isError; an isError property on a returned value is ignored.
+      if (!decision.allowed) throw new Error(`Tool policy denied this tool call: ${decision.reason ?? "operation denied"}`);
       if ((definition.name === "edit" || definition.name === "write") && policyContext.acquireMutationLease) {
         const lease = await policyContext.acquireMutationLease();
         try {

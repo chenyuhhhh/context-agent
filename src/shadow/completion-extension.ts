@@ -1,8 +1,7 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import type { EventLog } from "../observability/event-log.js";
-import { evaluateCompletion, type CompletionGateDecision } from "../orchestration/completion-gate.js";
-import { isNonTrivialTask, type TaskPlan } from "../orchestration/task-plan.js";
+import type { TaskPlan } from "../orchestration/task-plan.js";
 import type { ShadowReport } from "./reporting.js";
 import { buildCurrentShadowContext } from "./trajectory.js";
 
@@ -20,34 +19,8 @@ export interface CompletionReviewExtensionOptions {
   timeoutMs?: number;
   maxInspectionCalls?: number;
   track?: <T>(promise: Promise<T>) => Promise<T>;
-  /** The active Task Plan, when the Orchestrator recorded one, so acceptance can be checked deterministically. */
+  /** Captured at dispatch to discard reviews of an obsolete plan revision. */
   plan?: () => TaskPlan | undefined;
-}
-
-/**
- * Deterministic acceptance check over the recorded plan.
- *
- * ADR-0028 keeps every observation advisory, so an unsatisfied gate is reported to the Orchestrator
- * rather than blocking the turn: only the Orchestrator judges task state. Evidence and validation
- * are not tracked per criterion outside a delegated run, so those inputs are supplied as recorded
- * and the gate is used for the part it can decide from plan state alone.
- */
-function gateAdvisory(plan: TaskPlan): { decision: CompletionGateDecision; text?: string } | undefined {
-  if (!isNonTrivialTask(plan)) return undefined;
-  const decision = evaluateCompletion({
-    plan, acceptanceEvidence: [], validation: [],
-    changesRecorded: true, validationRecorded: true,
-  });
-  const structural = decision.blockers.filter((blocker) => blocker.code === "unsettled_step");
-  if (structural.length === 0) return { decision };
-  return {
-    decision,
-    text: [
-      "The recorded Task Plan is not settled:",
-      ...structural.map((blocker) => `- ${blocker.message}${blocker.ids ? ` (${blocker.ids.join(", ")})` : ""}`),
-      "Either finish these steps, mark them skipped with update_task_step, or tell the user why the task stops here.",
-    ].join("\n"),
-  };
 }
 
 function advisory(report: ShadowReport): string {
@@ -84,24 +57,23 @@ export function createCompletionReviewExtension(options: CompletionReviewExtensi
       const runEpoch = epoch;
       const taskId = options.state.taskId ?? `task-${runEpoch}`;
       const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
+      const target = instruction;
+      const plan = options.plan?.();
+      const planId = plan?.id;
+      const planRevision = plan?.revision;
+      const isCurrent = () => {
+        const current = options.plan?.();
+        return runEpoch === epoch && !signal.aborted && (options.state.taskId ?? `task-${epoch}`) === taskId
+          && current?.id === planId && current?.revision === planRevision;
+      };
       const reviewContext = buildCurrentShadowContext(ctx, options.state.packet?.rendered);
       const work = options.reviewer.completionReview({
-        projectId: options.projectId, taskId, task: instruction,
+        projectId: options.projectId, taskId, task: target,
         context: reviewContext,
         contextPacketId: options.state.packet?.id, signal, timeoutMs: options.timeoutMs ?? 300_000,
         maxInspectionCalls: options.maxInspectionCalls,
       }).then(async (report) => {
-        const plan = options.plan?.();
-        const gate = plan ? gateAdvisory(plan) : undefined;
-        if (gate) {
-          await options.eventLog?.append({
-            category: "run", type: "completion_gate", projectId: options.projectId,
-            sessionId: options.sessionId, taskId, role: "orchestrator",
-            status: gate.decision.allowed ? "allowed" : "blocked",
-            data: { blockers: gate.decision.blockers.map((blocker) => blocker.code),
-              disposition: "advisory", authority: "orchestrator" },
-          });
-        }
+        const stale = !isCurrent();
         await options.eventLog?.append({
           category: "shadow", type: "completion_review", projectId: options.projectId,
           sessionId: options.sessionId, taskId, runId: report.runId, status: report.verdict,
@@ -110,16 +82,13 @@ export function createCompletionReviewExtension(options: CompletionReviewExtensi
             cost: report.usage.cost, modelCalls: report.usage.modelCalls },
           data: { issueCount: report.issues.length, unavailableReason: report.unavailableReason,
             activation: report.activation, kind: report.kind, disposition: "advisory", authority: "orchestrator",
-            content: { target: instruction, context: reviewContext, report,
-              delivery: report.verdict === "pass" ? "silent" : (ctx.isIdle() ? "followUp" : "steer") } },
+            stale, planRevision,
+            content: { target, context: reviewContext, report,
+              delivery: stale || report.verdict === "pass" ? "silent" : (ctx.isIdle() ? "followUp" : "steer") } },
         });
-        if (runEpoch !== epoch || signal.aborted) return;
-        if (report.verdict === "pass" && !gate?.text) return;
-        const content = [gate?.text, report.verdict === "pass" ? undefined : advisory(report)]
-          .filter((part): part is string => part !== undefined).join("\n\n");
-        pi.sendMessage({ customType: "context-agent/completion-advisory", content, display: true,
-          details: { reportId: report.id, verdict: report.verdict, issues: report.issues.length,
-            planBlockers: gate?.decision.blockers.map((blocker) => blocker.code) ?? [] } },
+        if (!isCurrent() || report.verdict === "pass") return;
+        pi.sendMessage({ customType: "context-agent/completion-advisory", content: advisory(report), display: true,
+          details: { reportId: report.id, verdict: report.verdict, issues: report.issues.length, taskId, planRevision } },
           { deliverAs: ctx.isIdle() ? "followUp" : "steer", triggerTurn: true });
       });
       void (options.track ? options.track(work) : work).catch(async (error) => {

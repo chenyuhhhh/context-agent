@@ -1,6 +1,6 @@
 # 项目构建进度
 
-> 最后更新：2026-09-07（阶段 25 委派路由接线修复）
+> 最后更新：2026-09-07（阶段 25 委派路由接线与调度闭环修复）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
@@ -33,7 +33,7 @@
 | 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ✅ 已被阶段 23 取代 |
 | 23 | 第十一轮复审修复：revision、range identity 与 forget epoch | ✅ 已被阶段 24 取代 |
 | 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
-| 25 | 委派路由接线修复：Task Plan 接入、任务 id 续期、角色能力表述与完成门 | ✅ 已完成 |
+| 25 | 委派路由接线修复：Task Plan 接入、任务生命周期、审批与派发校验闭环 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -976,19 +976,31 @@ npm run verify     通过（连续 2 次）
 - [`src/shadow/completion-extension.ts`](./src/shadow/completion-extension.ts)
 - [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
 
+### 第二轮：调度闭环修复
+
+首轮接线通过了单元测试，但闭环仍有缺口。第二轮据此收口，详见 [调度闭环修复](./docs/evaluation/delegation-routing-follow-up.md)：
+
+- **任务不等于 agent run。** 首轮按 `agent_start` 续期任务，把重试、压缩续跑与扩展 follow-up 都算作新任务。改为 [`task-lifecycle-extension.ts`](./src/orchestration/task-lifecycle-extension.ts)：仅新的空闲用户输入开启任务，Context、委派、Main 日志与 Shadow 共用同一 id；
+- **校验不再可选。** 首轮 plan 为可选参数，未传即跳过校验。现要求有效 plan、stepId、owner 匹配、步骤 running 且依赖 completed；Shadow 作为观察者豁免。同一步骤禁止并发重复派发，排队取消不再占用容量或残留 Execution 屏障；
+- **记录、授权、验收分离。** `record_task_plan` 只产生 proposed；新增 `approve_task_plan` 走既有审批策略，风险/跨文件计划需 UI 确认，非交互需主机显式 `--auto-approve`（评测适配器显式传入，不按评测模式暗中豁免）。模型无法通过工具参数自行开启自动批准。新增 `update_task_status` 作为收尾入口；
+- **结构检查不是证据验收。** 首轮用空 evidence 与伪造的 recorded 标志调用完整 completion gate。改为独立的 [`plan-settlement-extension.ts`](./src/orchestration/plan-settlement-extension.ts)，日志标记 `scope: plan_structure_only`，未收尾至多提醒一次；
+- **过期审查不串任务。** Completion Shadow 在派发时捕获任务 id 与计划 revision，过期结果保留用量审计但不投递给新任务；
+- **策略拒绝必须抛错。** 独立复核确认 `pi-agent-core/dist/agent-loop.js:470` 对正常返回值硬编码 `isError: false`，仅 throw 才置 true —— 原 `deny()` 返回带 `isError: true` 的对象，**被拒绝的修改一直被记为成功的工具调用**。已改为抛出错误；
+- **并行入口接通。** Research 工具改为 parallel，Main 的 edit/write/bash 与计划变更保持 sequential，避免同批 Research 与直接修改/构建重叠。
+
 验证记录：
 
 ```text
 npm run typecheck  通过
-npm test           13 个测试文件、149 个测试通过（阶段 24 为 144）
+npm test           16 个测试文件、180 个测试通过（阶段 24 为 144）
 npm run build      通过
 npm run verify     通过
 付费 trial         本轮未运行
 ```
 
-新增测试覆盖 plan 送达 scheduler、research-owned 步骤委派 Execution 被拒、plan 随任务切换丢弃、direct budget 逐任务续期，以及计划与委派工具出现在真实装配的产品会话中（与"记忆静默禁用"同型的回归）。`stage9.test.ts` 中一条断言旧措辞的用例改为断言新行为。
+新增三个回归测试文件：[`plan-policy.test.ts`](./test/plan-policy.test.ts)（缺 plan/stepId、角色错配、状态与依赖未满足、重复派发、排队取消、审批拒绝与过期、事务回滚）、[`completion-lifecycle.test.ts`](./test/completion-lifecycle.test.ts)（任务边界、压缩/重试/补充输入的连续性、结构检查与提醒去重、旧任务审查归属）、[`delegation-integration.test.ts`](./test/delegation-integration.test.ts)（真实产品会话中的重试、advisory follow-up、双 Research 并行与日志 id 一致）。全部使用脚本化 provider，不涉及付费模型或网络。
 
-**限制：** 路由塌缩是模型行为问题，工具描述改写能否把 Research 调度率拉回必须由真实 pilot 判定，本轮未运行。完成门目前只使用 `unsettled_step` 一类阻断，逐验收标准的证据与校验在委派运行之外尚未跟踪。计划为内存态、按任务丢弃，不跨会话持久化。
+**限制：** 路由塌缩是模型行为问题，工具描述改写能否把 Research 调度率拉回必须由真实 A/B trial 判定，本轮未运行；Research 调用次数本身不是成功指标。验收 explanation 是 Orchestrator 的判断，不是经工具证据交叉验证的事实，逐标准证据归集仍未实现。计划为内存态、按任务丢弃，不支持跨进程恢复。
 
 ## 下一步
 

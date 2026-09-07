@@ -83,6 +83,8 @@ export {
 export { createDelegationTools, type DelegationToolContext } from "./orchestration/delegation-tools.js";
 export { PlanRegistry } from "./orchestration/plan-registry.js";
 export { createPlanTools, type PlanToolContext } from "./orchestration/plan-tools.js";
+export { createTaskLifecycleExtension } from "./orchestration/task-lifecycle-extension.js";
+export { createPlanSettlementExtension, inspectPlanSettlement } from "./orchestration/plan-settlement-extension.js";
 export {
   ExecutionLease,
   ExecutionLeaseUnavailableError,

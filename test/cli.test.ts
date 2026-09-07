@@ -21,6 +21,11 @@ describe("parseArgs", () => {
     });
   });
 
+  it("requires an explicit host opt-in for automatic plan approval", () => {
+    expect(parseArgs(["--print", "task"])).not.toHaveProperty("autoApprove");
+    expect(parseArgs(["--auto-approve", "--print", "task"])).toMatchObject({ autoApprove: true });
+  });
+
   it("rejects unknown options", () => {
     expect(() => parseArgs(["--wat"])).toThrow("Unknown option");
   });

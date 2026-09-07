@@ -29,6 +29,8 @@ export interface ProductContextExtensionOptions {
    */
   trusted?: boolean | (() => boolean | Promise<boolean>);
   state?: ProductContextRuntimeState;
+  /** Product lifecycle owns task identity; standalone users may omit this. */
+  currentTask?: () => { taskId?: string; query?: string };
   onPacket?: (packet: ContextPacket) => void;
 }
 
@@ -86,7 +88,9 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     let instructionsLoaded = false;
 
     pi.on("input", async (event) => {
-      query = event.text;
+      if (event.source === "extension" || event.streamingBehavior) return;
+      const current = options.currentTask?.();
+      query = current?.query ?? event.text;
       const trusted = typeof options.trusted === "function" ? await options.trusted() : options.trusted === true;
       instructions = await loadProjectInstructions({
         root: options.root ?? options.projectId, projectId: options.projectId, trusted,
@@ -95,7 +99,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
         ? []
         : await loadCuratedMemory(options.memoryStore, options.projectId);
       instructionsLoaded = true;
-      taskId = `task-${++sequence}`;
+      taskId = current?.taskId ?? `task-${++sequence}`;
       if (options.state) { options.state.query = query; options.state.taskId = taskId; options.state.packet = undefined; }
       builder.invalidate();
     });

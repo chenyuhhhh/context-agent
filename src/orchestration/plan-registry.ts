@@ -43,7 +43,13 @@ export class PlanRegistry {
    */
   adopt(input: Omit<CreateTaskPlanInput, "id">): TaskPlan {
     if (!this.#taskId) throw new Error("No active Task exists for a Task Plan");
+    const previous = this.snapshot();
+    if (previous?.steps.some((step) => step.status === "running")) {
+      throw new Error("Settle running steps before replacing a Task Plan");
+    }
     const plan = createTaskPlan({ ...input, id: this.#taskId });
+    // Replanning invalidates approval and old review snapshots, never rewinds the revision.
+    plan.revision = (previous?.revision ?? 0) + 1;
     this.#controller = new TaskPlanController(plan);
     const snapshot = this.#controller.snapshot();
     this.#onChange?.(snapshot);
@@ -53,7 +59,10 @@ export class PlanRegistry {
   /** Applies an Orchestrator-owned transition and republishes the snapshot. */
   update(mutate: (controller: TaskPlanController) => TaskPlan): TaskPlan {
     if (!this.#controller) throw new Error("No active Task Plan exists");
-    const plan = mutate(this.#controller);
+    // A failed multi-transition update must not leave hidden, unpublished partial state.
+    const draft = new TaskPlanController(this.#controller.snapshot());
+    const plan = mutate(draft);
+    this.#controller = draft;
     this.#onChange?.(plan);
     return plan;
   }

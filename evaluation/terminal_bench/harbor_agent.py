@@ -113,7 +113,7 @@ class ContextAgentBench(Pi):
         command = (
             "set -o pipefail; . ~/.nvm/nvm.sh; mkdir -p /logs/agent/pi/sessions; "
             "context-agent --print " + shlex.quote(instruction) +
-            " --mode json --no-session --external-isolated --debug "
+            " --mode json --no-session --auto-approve --external-isolated --debug "
             f" --eval-variant {shlex.quote(self.variant)} --eval-seed {self.seed} "
             " --provider openai-codex --model gpt-5.6-sol --thinking high "
             "2>&1 </dev/null | grep -v '\"type\":\"message_update\"' | stdbuf -oL tee /logs/agent/pi.txt"
