@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 24 第十二轮复审修复）
+> 最后更新：2026-09-07（阶段 25 委派路由接线修复）
 > 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
 
 ## 总体状态
 
-**阶段 1–24 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory current-head、forget、append/note consumption 已共享 crash-release coordination transaction，完整 generation journal 可恢复 projection，当前已知数据丢失与遗忘复活 P0 均关闭。
+**阶段 1–25 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory current-head、forget、append/note consumption 已共享 crash-release coordination transaction，完整 generation journal 可恢复 projection，当前已知数据丢失与遗忘复活 P0 均关闭。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -33,6 +33,7 @@
 | 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ✅ 已被阶段 23 取代 |
 | 23 | 第十一轮复审修复：revision、range identity 与 forget epoch | ✅ 已被阶段 24 取代 |
 | 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
+| 25 | 委派路由接线修复：Task Plan 接入、任务 id 续期、角色能力表述与完成门 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -943,11 +944,58 @@ npm run build      通过
 npm run verify     通过（连续 2 次）
 ```
 
+## 阶段 25：委派路由接线修复
+
+**状态：已完成**
+
+对多 agent 交接与任务分配做专项审查。交接的机制层可靠 —— 角色工具表冻结、`ROLE_TOOLS` 二次校验、子会话拿不到 `delegate_*` 因而递归委派在结构上不可能、证据按 toolCallId 校验且自称通过会被观测到的工具失败推翻。问题集中在语义层与状态层。
+
+判断依据：
+
+- **ADR-0007 的 Task Plan 从未接线。** `DelegationScheduler.#validatePlan` 中"只有 execution-owned 步骤才能交给 Execution"是唯一能把路由变成不变量的规则，但 `delegation-tools.ts` 从不传 `plan`，该函数首行即返回 —— 对每一次真实委派都是空转。`uiState.plan` 全仓库无赋值，`/plan` 恒为空；`evaluateCompletion` 只在导出与单测中被调用。未接线部分的单元测试全部通过，因而长期不可见；
+- **路由已塌缩为单角色。** `benchmark-results/2026-08-22T09-12-39.232Z/` 四任务为 Research 0 / Execution 16，`build-cython-ext` 的 Research 由 9 降至 0 而成本由 $1.97 升至 $4.22。成因是工具描述不对称：Research 由一串禁令定义，Execution 由能力定义，叠加混合任务"立即 blocked"要求，委派 Research 的期望收益被压到最低，其并行与免锁优势闲置；
+- **只读硬拒会误杀正确路径。** `EXPLICIT_READ_ONLY_EXECUTION` 按措辞而非能力判断并抛错。用它匹配那次 4/4 成功的 pilot，命中 2 条真实委派，正是 `four-task-coordination.md` 记录为正确的两次（含响应 Shadow 证据缺口、随后通过外部 verifier 的那次）；
+- **`activeTaskId` 每会话只生成一次。** `!activeTaskId` 条件使 direct budget 的"一次原子单文件修改"在首个任务用尽后，整个会话的直接编辑永久被拒。
+
+已完成内容：
+
+- 新增 [`PlanRegistry`](./src/orchestration/plan-registry.ts) 作为活动 Task Plan 的权威持有者，并新增模型可调用的 [`record_task_plan` / `update_task_step`](./src/orchestration/plan-tools.ts)；plan id 强制取活动 task id，模型给出的 id 无法指向其他任务的计划；
+- `delegate_research` / `delegate_execution` 携带 plan 进入调度，`#validatePlan` 的 step ownership 校验首次真正生效；plan 变更发布到 `uiState.plan`，`/plan` 与计划 widget 有内容可渲染；
+- 每个 agent turn 续期 `activeTaskId`，`agent_end` 且 `willRetry` 为假时清除（重试仍属同一用户任务），direct budget 逐任务恢复额度；
+- 两个委派工具改为能力导向表述；Research 契约改为交付混合任务的静态部分并把其余标注为越界供 Orchestrator 路由，仅在无静态部分可答时 blocked；
+- 只读 Execution 委派由确定性拒绝改为附在结果上的 advisory；
+- 在 completion 扩展中运行 `evaluateCompletion`，未结步骤作为 advisory 随 Shadow 报告送达并记入 `completion_gate` 事件。依 ADR-0028 保持 advisory 而非硬阻断：只有 Orchestrator 判断任务状态；
+- 新增 [ADR-0033](./docs/adr/0033-enforce-delegation-routing-through-the-task-plan.md) 与审查记录 [`docs/evaluation/delegation-routing-review.md`](./docs/evaluation/delegation-routing-review.md)。
+
+主要文件：
+
+- [`src/orchestration/plan-registry.ts`](./src/orchestration/plan-registry.ts)
+- [`src/orchestration/plan-tools.ts`](./src/orchestration/plan-tools.ts)
+- [`src/orchestration/delegation-tools.ts`](./src/orchestration/delegation-tools.ts)
+- [`src/agent-runtime/contracts.ts`](./src/agent-runtime/contracts.ts)
+- [`src/shadow/completion-extension.ts`](./src/shadow/completion-extension.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           13 个测试文件、149 个测试通过（阶段 24 为 144）
+npm run build      通过
+npm run verify     通过
+付费 trial         本轮未运行
+```
+
+新增测试覆盖 plan 送达 scheduler、research-owned 步骤委派 Execution 被拒、plan 随任务切换丢弃、direct budget 逐任务续期，以及计划与委派工具出现在真实装配的产品会话中（与"记忆静默禁用"同型的回归）。`stage9.test.ts` 中一条断言旧措辞的用例改为断言新行为。
+
+**限制：** 路由塌缩是模型行为问题，工具描述改写能否把 Research 调度率拉回必须由真实 pilot 判定，本轮未运行。完成门目前只使用 `unsettled_step` 一类阻断，逐验收标准的证据与校验在委派运行之外尚未跟踪。计划为内存态、按任务丢弃，不跨会话持久化。
+
 ## 下一步
 
 - Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
 - 后续提供高度可定制的 Shadow registry：用户可读写的职责定义、按 Shadow 启用/禁用、Session 级 pause/resume、模型与工具白名单、概率、超时及调试策略；AI 修改持久配置前必须展示差异并取得用户确认。该能力当前只记录为 backlog，尚未实现。
 - 继续使用独立 Terminal-Bench trial 检查 Orchestrator、Research、Execution 与 Shadow 的实际协同；重点审阅 Shadow 参数调整后的及时性与建议价值，以及 Research 委派时机、任务边界、证据产出和是否发生不必要调度。
+- 阶段 25 的路由修复需要一次真实 pilot 判定：Research 调度率是否回升、是否出现 Orchestrator 记录 Task Plan 后仍绕过 step ownership 的情形，以及只读 advisory 是否足以替代原先的硬拒。阶段 25 前后的 trial 不混合汇总。
 - 新旧 Shadow 语义的 trial 不混合汇总。
 - 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
 - 记忆的跨会话专项评测（独立数据目录、first session / mutation / next session 三阶段）尚未以真实模型运行，目前只有确定性链路测试。

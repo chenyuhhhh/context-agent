@@ -83,17 +83,21 @@ describe("stage 9 evaluation", () => {
       } },
     });
     const research = tools.find((tool) => tool.name === "delegate_research")!;
-    expect(research.description).toContain("no shell, Python, git");
-    expect(research.promptGuidelines?.join(" ")).toContain("Never ask it to run or verify commands");
-    expect(getRoleContract("research").systemPrompt).toContain("immediately return blocked without attempting");
+    // Research is described by what it is for, not only by what it cannot do: a purely prohibitive
+    // affordance drove routing to collapse onto Execution.
+    expect(research.description).toContain("Delegate reading-heavy investigation");
+    expect(research.promptGuidelines?.join(" ")).toContain("Reach for delegate_research");
+    expect(getRoleContract("research").systemPrompt).toContain("Deliver the parts that files can answer");
     const execution = tools.find((tool) => tool.name === "delegate_execution")!;
     const output = await execution.execute("call", { task: "change files" }, undefined, undefined, {} as never);
     expect(requests[0]).toMatchObject({ role: "execution", requestedBy: "orchestrator", taskId: "task-1", contextPacketId: "packet-1" });
     expect(exchanges[0]).toMatchObject({ role: "execution", task: "change files", contextPacketId: "packet-1", context: "context" });
     expect(JSON.stringify(output)).toContain("execution run run-1: completed");
-    await expect(execution.execute("verify-call", { task: "Perform a final read-only runtime verification" }, undefined, undefined, {} as never))
-      .rejects.toThrow(/perform read-only verification with Orchestrator bash/);
-    expect(requests).toHaveLength(1);
+    // A read-only sounding Execution assignment is advised against, not refused: the wording-based
+    // refusal would have rejected two runs the four-task pilot recorded as correct.
+    const verify = await execution.execute("verify-call", { task: "Perform a final read-only runtime verification" }, undefined, undefined, {} as never);
+    expect(JSON.stringify(verify)).toContain("Advisory: this assignment reads as read-only");
+    expect(requests).toHaveLength(2);
   });
 
   it("writes user-requested memory and searches pending session notes", async () => {

@@ -2,17 +2,29 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ManagedRunResult } from "../agent-runtime/results.js";
 import type { DelegationScheduler } from "./delegation-scheduler.js";
+import type { TaskPlan } from "./task-plan.js";
 
 export interface DelegationToolContext {
   scheduler: Pick<DelegationScheduler, "schedule">;
   projectId: string;
   taskId: () => string | undefined;
+  /** The active Task Plan, so the scheduler can enforce step ownership rather than trusting the prompt. */
+  plan?: () => TaskPlan | undefined;
   contextPacket: () => { id?: string; rendered?: string } | undefined;
   onDispatch?: (role: "research" | "execution", exchange: { task: string; stepId?: string; contextPacketId?: string; context?: string }) => void | Promise<void>;
   onRun?: (role: "research" | "execution", result: ManagedRunResult) => void | Promise<void>;
 }
 
-const EXPLICIT_READ_ONLY_EXECUTION = /\b(?:strictly\s+|final\s+)?read[- ]only(?:[ /-]runtime)?\s+(?:verification|validation|audit|check)\b/i;
+/**
+ * A read-only Execution assignment is usually avoidable, but not always wrong: the Orchestrator's
+ * own bash is budget-limited and, under container isolation, cannot reach the run environment an
+ * Execution run can. Rejecting on wording alone punished the assignments that stated their intent
+ * plainly while letting vaguer ones through, and it would have rejected two runs that the four-task
+ * pilot recorded as correct. So this is now an advisory noted on the result, not a refusal.
+ */
+const LIKELY_READ_ONLY_EXECUTION = /\b(?:strictly\s+|final\s+)?read[- ]only(?:[ /-]runtime)?\s+(?:verification|validation|audit|check)\b/i;
+const READ_ONLY_EXECUTION_ADVISORY =
+  "Advisory: this assignment reads as read-only. Prefer your own bash for verification when it can reach what you need; Execution runs hold the mutation lease.";
 
 const parameters = Type.Object({
   task: Type.String({ minLength: 1, description: "A bounded assignment with an explicit expected result." }),
@@ -36,31 +48,33 @@ export function createDelegationTools(context: DelegationToolContext) {
     name: `delegate_${role}`,
     label: role === "research" ? "Delegate Research" : "Delegate Execution",
     description: role === "research"
-      ? "Delegate ONLY static repository investigation using read/grep/find/ls. Research has no shell, Python, git, package-manager, network, build, test, import, or runtime-environment capability. Never include process-dependent deliverables; split mixed audits and perform read-only commands as Orchestrator checks."
-      : "Delegate only work expected to mutate files, dependencies, installation, build artifacts, services, or persistent runtime state, and validate within that same mutation run. Never delegate a separate read-only verification run; perform read-only command checks directly as Orchestrator.",
-    promptSnippet: role === "research" ? "Delegate static file evidence collection; never commands or runtime checks" : "Delegate non-trivial file/process work",
+      ? "Delegate reading-heavy investigation of the repository's source, configuration, and documentation: tracing how something is implemented, finding every call site or definition, comparing files, and reporting attributed findings. Runs in parallel with other Research and costs no mutation lease, so prefer it over reading many files yourself. It works by reading and searching files, so anything needing a command — builds, tests, git, imports, installed packages, services, environment — must stay with you or go to Execution."
+      : "Delegate work expected to mutate files, dependencies, installation, build artifacts, services, or persistent runtime state, and validate within that same mutation run. It holds the exclusive mutation lease, so keep verification you can run yourself out of it.",
+    promptSnippet: role === "research" ? "Delegate reading-heavy file investigation" : "Delegate non-trivial file/process work",
     promptGuidelines: [role === "research"
-      ? "Use delegate_research only for substantial static source, configuration, or documentation inspection. Never ask it to run or verify commands, git state, Python imports, installed packages, builds, tests, services, or environment versions. Split mixed static/runtime assignments before delegation."
-      : "Use delegate_execution for cross-file, dependency, persistence, security, permission, installation, generation, or other non-trivial mutation work. Include validation in that mutation assignment; use Orchestrator bash instead of a second Execution run for read-only verification."],
+      ? "Reach for delegate_research whenever answering a question means reading or searching more than a couple of files; that is what it is for and several can run at once. Keep command-dependent deliverables out of the assignment: ask it for what the files say, and run any command yourself or through Execution. If a question is partly static and partly runtime, send it the static half rather than dropping it."
+      : "Use delegate_execution for cross-file, dependency, persistence, security, permission, installation, generation, or other non-trivial mutation work, and include validation in that same mutation assignment. It holds the exclusive mutation lease, so prefer your own bash for verification you can run yourself; when only a run environment can answer, delegating the check is still better than leaving it unverified."],
     parameters,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal) {
       const taskId = context.taskId();
       if (!taskId) throw new Error("No active Task exists for delegation");
-      if (role === "execution" && EXPLICIT_READ_ONLY_EXECUTION.test(params.task)) {
-        throw new Error("Execution delegation rejected: perform read-only verification with Orchestrator bash; reserve Execution for mutation work");
-      }
+      const readOnlyAdvisory = role === "execution" && LIKELY_READ_ONLY_EXECUTION.test(params.task);
       const packet = context.contextPacket();
       await context.onDispatch?.(role, { task: params.task, stepId: params.stepId,
         contextPacketId: packet?.id, context: packet?.rendered });
       const result = await context.scheduler.schedule({
         role, requestedBy: "orchestrator", task: params.task,
         projectId: context.projectId, taskId, stepId: params.stepId,
+        plan: context.plan?.(),
         contextPacketId: packet?.id, context: packet?.rendered, signal,
       });
       await context.onRun?.(role, result);
+      const text = readOnlyAdvisory
+        ? `${READ_ONLY_EXECUTION_ADVISORY}\n${resultText(role, result)}`
+        : resultText(role, result);
       return {
-        content: [{ type: "text" as const, text: resultText(role, result) }],
+        content: [{ type: "text" as const, text }],
         details: { role, result },
         usage: {
           input: result.usage.inputTokens,

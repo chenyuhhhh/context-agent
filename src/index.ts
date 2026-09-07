@@ -81,6 +81,8 @@ export {
   type TaskStep,
 } from "./orchestration/task-plan.js";
 export { createDelegationTools, type DelegationToolContext } from "./orchestration/delegation-tools.js";
+export { PlanRegistry } from "./orchestration/plan-registry.js";
+export { createPlanTools, type PlanToolContext } from "./orchestration/plan-tools.js";
 export {
   ExecutionLease,
   ExecutionLeaseUnavailableError,

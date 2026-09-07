@@ -7,12 +7,16 @@ import type { ManagedRunSession, RunSessionFactory } from "../src/agent-runtime/
 import { RunManager } from "../src/agent-runtime/run-manager.js";
 import type { RunSubmission, UsageSummary } from "../src/agent-runtime/results.js";
 import { DelegationScheduler } from "../src/orchestration/delegation-scheduler.js";
+import { createDelegationTools } from "../src/orchestration/delegation-tools.js";
+import { PlanRegistry } from "../src/orchestration/plan-registry.js";
+import { createPlanTools } from "../src/orchestration/plan-tools.js";
 import { ExecutionLease, ExecutionLeaseUnavailableError } from "../src/orchestration/execution-lease.js";
 import {
   createTaskPlan,
   isNonTrivialTask,
   requiresUserApproval,
   TaskPlanController,
+  type TaskPlan,
 } from "../src/orchestration/task-plan.js";
 import { DirectOperationBudget } from "../src/tool-policy/direct-operation-budget.js";
 import { GuardedToolPolicy } from "../src/tool-policy/guarded-tools.js";
@@ -64,6 +68,17 @@ describe("direct budget and Guarded policy", () => {
     expect(budget.authorizeBash("npm test").allowed).toBe(true);
     expect(budget.authorizeBash("npm install left-pad").allowed).toBe(false);
     expect(budget.authorizeBash("echo bad > src/a.ts").allowed).toBe(false);
+  });
+
+  it("renews the direct allowance for each user task", () => {
+    const budget = new DirectOperationBudget();
+    // Regression: activeTaskId was only ever assigned once per session, so the single atomic direct
+    // mutation was spent on the first task and every later direct edit was denied for the session.
+    budget.beginTask("session:1");
+    expect(budget.authorizeMutation("session:1", "edit", "a.md").allowed).toBe(true);
+    expect(budget.authorizeMutation("session:1", "edit", "b.md").allowed).toBe(false);
+    budget.beginTask("session:2");
+    expect(budget.authorizeMutation("session:2", "edit", "b.md").allowed).toBe(true);
   });
 
   it("enforces role, project path, sensitive path, and host-operation boundaries", () => {
@@ -173,5 +188,85 @@ describe("Delegation Scheduler", () => {
     await expect(scheduler.schedule({
       requestedBy: "research", role: "research", task: "nested", projectId: "p", taskId: "t",
     })).rejects.toThrow(/Only the Orchestrator/);
+  });
+});
+
+const completedRun = {
+  runId: "run-1", status: "completed" as const, summary: "done", evidence: [], validation: [],
+  changedFiles: [], workingNotes: [],
+  usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 1 },
+};
+
+function planTooling() {
+  const plans = new PlanRegistry();
+  plans.begin("task-1");
+  const scheduled: Array<Record<string, unknown>> = [];
+  const tools = createDelegationTools({
+    projectId: "/project",
+    taskId: () => "task-1",
+    plan: () => plans.snapshot(),
+    contextPacket: () => undefined,
+    scheduler: { schedule: async (request) => { scheduled.push(request as never); return completedRun; } },
+  });
+  return { plans, scheduled, tools, planTools: createPlanTools({ plans }) };
+}
+
+describe("Task Plan wiring", () => {
+  it("hands the active plan to the scheduler so step ownership is enforced at dispatch", async () => {
+    const { plans, scheduled, tools, planTools } = planTooling();
+    const record = planTools.find((tool) => tool.name === "record_task_plan")!;
+    await record.execute("call", {
+      goal: "make a verified change",
+      steps: [
+        { id: "inspect", description: "inspect", owner: "research" },
+        { id: "change", description: "change", owner: "execution", affectedFiles: ["src/a.ts"] },
+      ],
+      acceptanceCriteria: [{ id: "tests", description: "tests pass" }],
+    }, undefined, undefined, {} as never);
+
+    // The plan the model supplied is now real state, addressed by the active task id.
+    expect(plans.snapshot()).toMatchObject({ id: "task-1", status: "approved" });
+
+    const execution = tools.find((tool) => tool.name === "delegate_execution")!;
+    await execution.execute("call", { task: "edit the file", stepId: "change" }, undefined, undefined, {} as never);
+    // Previously the plan was never passed, so the scheduler's ownership check could not run at all.
+    expect(scheduled[0]).toMatchObject({ role: "execution", stepId: "change" });
+    expect((scheduled[0] as { plan?: TaskPlan }).plan).toMatchObject({ id: "task-1" });
+  });
+
+  it("refuses to delegate a research-owned step to Execution", async () => {
+    const { scheduled, tools, planTools } = planTooling();
+    const record = planTools.find((tool) => tool.name === "record_task_plan")!;
+    await record.execute("call", {
+      goal: "investigate",
+      steps: [{ id: "inspect", description: "inspect", owner: "research" }],
+      acceptanceCriteria: [{ id: "answer", description: "question answered" }],
+    }, undefined, undefined, {} as never);
+
+    const scheduler = new DelegationScheduler({
+      runManager: new RunManager({ bindings: new ModelBindingRegistry(), createSession: controlledFactory([], new Map()) }),
+      lease: { directory: os.tmpdir() },
+    });
+    await expect(scheduler.schedule({
+      requestedBy: "orchestrator", role: "execution", task: "change it", projectId: "/project",
+      taskId: "task-1", stepId: "inspect",
+      plan: { id: "task-1", goal: "investigate", status: "approved", revision: 2, risks: [],
+        acceptanceCriteria: [{ id: "answer", description: "question answered" }],
+        steps: [{ id: "inspect", description: "inspect", owner: "research", status: "pending", dependsOn: [], affectedFiles: [] }] },
+    })).rejects.toThrow(/Only an Execution-owned step/);
+    expect(scheduled).toHaveLength(0);
+  });
+
+  it("scopes a plan to its task and drops it when the next task begins", async () => {
+    const plans = new PlanRegistry();
+    plans.begin("task-1");
+    plans.adopt({
+      goal: "first", steps: [{ id: "s", description: "s", owner: "execution", dependsOn: [], affectedFiles: [] }],
+      acceptanceCriteria: [{ id: "a", description: "a" }],
+    });
+    expect(plans.snapshot()?.id).toBe("task-1");
+    plans.begin("task-2");
+    // A plan describes one user task; carrying it forward would be worse than having none.
+    expect(plans.snapshot()).toBeUndefined();
   });
 });

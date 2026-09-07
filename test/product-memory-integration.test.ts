@@ -84,6 +84,39 @@ async function runSession(context: Harness, responses: { assistant: string; flus
   }
 }
 
+describe("product runtime task lifecycle", () => {
+  it("settles a turn after agent_end, so later observers cannot rely on the active task id", async () => {
+    const context = await harness();
+    const { modelRuntime, model } = await fakeModelRuntime({ assistant: "acknowledged" });
+    const runtime = await createProductRuntime({
+      cwd: context.workspace, paths: context.paths, persistent: false, modelRuntime,
+      model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+    });
+    const order: string[] = [];
+    runtime.session.subscribe((event) => {
+      if (event.type === "agent_start" || event.type === "agent_end" || event.type === "agent_settled"
+        || (event.type === "message_end" && event.message.role === "assistant")) {
+        order.push(event.type);
+      }
+    });
+    try {
+      await runtime.session.prompt("first");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      // agent_settled trails agent_end, so anything reading the active task id after a turn ends
+      // (the completion Shadow) must not depend on it still being set. Renewal per turn is asserted
+      // directly against the budget in test/orchestration.test.ts; a second scripted turn here would
+      // race the shared response queue.
+      expect(order).toContain("agent_start");
+      // The orchestrator audit entry is written on message_end and reads the active task id, so it
+      // must land before the turn ends and the id is cleared.
+      expect(order.indexOf("message_end")).toBeLessThan(order.indexOf("agent_end"));
+      expect(order.lastIndexOf("agent_settled")).toBeGreaterThan(order.lastIndexOf("agent_end"));
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
 describe("product runtime memory integration", () => {
   it("enables memory in an ordinary product run", async () => {
     const context = await harness();
@@ -100,6 +133,12 @@ describe("product runtime memory integration", () => {
       // Regression for the release that shipped with memory silently disabled.
       expect(tools).toContain("remember");
       expect(tools).toContain("search_memory");
+      // Same regression shape for planning: the Task Plan is only enforceable if the Orchestrator
+      // can actually record one in the assembled product session.
+      expect(tools).toContain("record_task_plan");
+      expect(tools).toContain("update_task_step");
+      expect(tools).toContain("delegate_research");
+      expect(tools).toContain("delegate_execution");
     } finally {
       await runtime.dispose();
     }
