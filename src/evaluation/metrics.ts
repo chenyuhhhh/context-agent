@@ -22,12 +22,15 @@ export interface TrialResult {
   usage: EvaluationUsage;
   context?: { selectedRelevant: number; selectedTotal: number; relevantTotal: number; staleSelected: number };
   memory?: { relevantRecalled: number; recalledTotal: number; relevantTotal: number; crossProjectRecalled: number };
-  shadow?: { activations: number; reports: number; actedOn: number; falsePositives: number; timeouts: number };
-  completionReopens?: number;
   infrastructureReason?: string;
 }
 
-export interface RateMetric { numerator: number; denominator: number; rate?: number }
+export interface RateMetric {
+  numerator: number;
+  denominator: number;
+  rate?: number;
+}
+
 export interface VariantSummary {
   variant: EvaluationVariant;
   trials: number;
@@ -35,14 +38,13 @@ export interface VariantSummary {
   success: RateMetric;
   usage: EvaluationUsage;
   meanDurationMs?: number;
+  meanCost?: number;
   contextRecall?: number;
   contextPrecision?: number;
   staleExclusionRate?: number;
   memoryRecallAtK?: number;
   memoryFalseRecallRate?: number;
   crossProjectPollutionRate?: number;
-  shadowActedOnRate?: number;
-  completionReopens: number;
 }
 
 export interface PairedComparison {
@@ -58,19 +60,33 @@ export interface PairedComparison {
   meanDurationDifferenceMs: number;
 }
 
-const emptyUsage = (): EvaluationUsage => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0, modelCalls: 0, toolCalls: 0 });
-function addUsage(target: EvaluationUsage, value: EvaluationUsage): void { for (const key of Object.keys(target) as (keyof EvaluationUsage)[]) target[key] += value[key]; }
-function ratio(numerator: number, denominator: number): number | undefined { return denominator === 0 ? undefined : numerator / denominator; }
+const emptyUsage = (): EvaluationUsage => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  cost: 0,
+  modelCalls: 0,
+  toolCalls: 0,
+});
+
+function addUsage(target: EvaluationUsage, value: EvaluationUsage): void {
+  for (const key of Object.keys(target) as (keyof EvaluationUsage)[]) target[key] += value[key];
+}
+
+function ratio(numerator: number, denominator: number): number | undefined {
+  return denominator === 0 ? undefined : numerator / denominator;
+}
 
 export function summarizeVariant(variant: EvaluationVariant, trials: readonly TrialResult[]): VariantSummary {
   const selected = trials.filter((trial) => trial.variant === variant);
   const capability = selected.filter((trial) => trial.outcome !== "infrastructure_failure");
   const usage = emptyUsage();
   for (const trial of selected) addUsage(usage, trial.usage);
-  const contexts = capability.flatMap((trial) => trial.context ? [trial.context] : []);
-  const memories = capability.flatMap((trial) => trial.memory ? [trial.memory] : []);
-  const shadows = capability.flatMap((trial) => trial.shadow ? [trial.shadow] : []);
-  const sum = <T>(items: readonly T[], select: (item: T) => number): number => items.reduce((total, item) => total + select(item), 0);
+  const contexts = capability.flatMap((trial) => (trial.context ? [trial.context] : []));
+  const memories = capability.flatMap((trial) => (trial.memory ? [trial.memory] : []));
+  const sum = <T>(items: readonly T[], select: (item: T) => number): number =>
+    items.reduce((total, item) => total + select(item), 0);
   const contextRelevantSelected = sum(contexts, (item) => item.selectedRelevant);
   const contextSelected = sum(contexts, (item) => item.selectedTotal);
   const contextRelevant = sum(contexts, (item) => item.relevantTotal);
@@ -78,26 +94,38 @@ export function summarizeVariant(variant: EvaluationVariant, trials: readonly Tr
   const memoryRecalled = sum(memories, (item) => item.recalledTotal);
   const memoryRelevant = sum(memories, (item) => item.relevantTotal);
   return {
-    variant, trials: selected.length,
+    variant,
+    trials: selected.length,
     infrastructureFailures: selected.length - capability.length,
-    success: { numerator: capability.filter((trial) => trial.outcome === "success").length, denominator: capability.length,
-      rate: ratio(capability.filter((trial) => trial.outcome === "success").length, capability.length) },
+    success: {
+      numerator: capability.filter((trial) => trial.outcome === "success").length,
+      denominator: capability.length,
+      rate: ratio(
+        capability.filter((trial) => trial.outcome === "success").length,
+        capability.length,
+      ),
+    },
     usage,
     meanDurationMs: ratio(sum(capability, (trial) => trial.durationMs), capability.length),
+    meanCost: ratio(sum(capability, (trial) => trial.usage.cost), capability.length),
     contextRecall: ratio(contextRelevantSelected, contextRelevant),
     contextPrecision: ratio(contextRelevantSelected, contextSelected),
     staleExclusionRate: ratio(contexts.filter((item) => item.staleSelected === 0).length, contexts.length),
     memoryRecallAtK: ratio(memoryRelevantRecalled, memoryRelevant),
     memoryFalseRecallRate: ratio(memoryRecalled - memoryRelevantRecalled, memoryRecalled),
     crossProjectPollutionRate: ratio(sum(memories, (item) => item.crossProjectRecalled), memoryRecalled),
-    shadowActedOnRate: ratio(sum(shadows, (item) => item.actedOn), sum(shadows, (item) => item.reports)),
-    completionReopens: sum(capability, (trial) => trial.completionReopens ?? 0),
   };
 }
 
 function random(seed: number): () => number {
   let state = seed >>> 0;
-  return () => { state += 0x6d2b79f5; let value = state; value = Math.imul(value ^ value >>> 15, value | 1); value ^= value + Math.imul(value ^ value >>> 7, value | 61); return ((value ^ value >>> 14) >>> 0) / 4_294_967_296; };
+  return () => {
+    state += 0x6d2b79f5;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+  };
 }
 
 function quantile(sorted: readonly number[], value: number): number {
@@ -113,12 +141,15 @@ export function comparePaired(
 ): PairedComparison {
   const usable = trials.filter((trial) => trial.outcome !== "infrastructure_failure");
   const byKey = new Map(usable.map((trial) => [`${trial.variant}\0${trial.taskId}\0${trial.seed}`, trial]));
-  const pairs = usable.filter((trial) => trial.variant === baseline).flatMap((left) => {
-    const right = byKey.get(`${candidate}\0${left.taskId}\0${left.seed}`);
-    return right ? [{ left, right }] : [];
-  });
+  const pairs = usable
+    .filter((trial) => trial.variant === baseline)
+    .flatMap((left) => {
+      const right = byKey.get(`${candidate}\0${left.taskId}\0${left.seed}`);
+      return right ? [{ left, right }] : [];
+    });
   if (pairs.length === 0) throw new Error(`No complete ${baseline}/${candidate} trial pairs`);
-  const difference = (pair: typeof pairs[number]): number => Number(pair.right.outcome === "success") - Number(pair.left.outcome === "success");
+  const difference = (pair: (typeof pairs)[number]): number =>
+    Number(pair.right.outcome === "success") - Number(pair.left.outcome === "success");
   const mean = (values: readonly number[]): number => values.reduce((total, value) => total + value, 0) / values.length;
   const differences = pairs.map(difference);
   const rng = random(options.bootstrapSeed ?? 0x5eed_2026);
@@ -128,12 +159,23 @@ export function comparePaired(
     bootstrap.push(mean(values));
   }
   bootstrap.sort((left, right) => left - right);
-  const totalTokens = (trial: TrialResult) => trial.usage.inputTokens + trial.usage.outputTokens + trial.usage.cacheReadTokens + trial.usage.cacheWriteTokens;
+  const totalTokens = (trial: TrialResult) =>
+    trial.usage.inputTokens +
+    trial.usage.outputTokens +
+    trial.usage.cacheReadTokens +
+    trial.usage.cacheWriteTokens;
   return {
-    baseline, candidate, pairs: pairs.length, successRateDifference: mean(differences),
+    baseline,
+    candidate,
+    pairs: pairs.length,
+    successRateDifference: mean(differences),
     bootstrap95: [quantile(bootstrap, 0.025), quantile(bootstrap, 0.975)],
-    baselineOnlySuccesses: pairs.filter(({ left, right }) => left.outcome === "success" && right.outcome !== "success").map(({ left }) => `${left.taskId}:${left.seed}`),
-    candidateOnlySuccesses: pairs.filter(({ left, right }) => left.outcome !== "success" && right.outcome === "success").map(({ left }) => `${left.taskId}:${left.seed}`),
+    baselineOnlySuccesses: pairs
+      .filter(({ left, right }) => left.outcome === "success" && right.outcome !== "success")
+      .map(({ left }) => `${left.taskId}:${left.seed}`),
+    candidateOnlySuccesses: pairs
+      .filter(({ left, right }) => left.outcome !== "success" && right.outcome === "success")
+      .map(({ left }) => `${left.taskId}:${left.seed}`),
     meanCostDifference: mean(pairs.map(({ left, right }) => right.usage.cost - left.usage.cost)),
     meanTokenDifference: mean(pairs.map(({ left, right }) => totalTokens(right) - totalTokens(left))),
     meanDurationDifferenceMs: mean(pairs.map(({ left, right }) => right.durationMs - left.durationMs)),

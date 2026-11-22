@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-07（阶段 25 委派路由接线与调度闭环修复）
-> 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
+> 最后更新：2026-11-22（阶段 26 v0.2 架构收敛：Bubblewrap 内核沙箱、Git Worktree 并行委派与代码接地分层记忆）
+> 依据：[DESIGN.md](./DESIGN.md) v0.2 基线。
 
 ## 总体状态
 
-**阶段 1–25 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory current-head、forget、append/note consumption 已共享 crash-release coordination transaction，完整 generation journal 可恢复 projection，当前已知数据丢失与遗忘复活 P0 均关闭。
+**阶段 1–26 已完成**。v0.2 已完成做减法与核心能力升级：移除强制 6 步打卡 `TaskPlan` 状态机、随机概率 `Shadow` 旁路、正则命令拦截与笨重 Docker 容器后端；升级为 Linux `bubblewrap` (`bwrap`) 内核挂载/断网沙箱与 `.git/hooks` 写保护、基于独立 `git worktree` 的并行隔离委派原语、实时工作区路径/符号接地校准（Memory Grounding）、`CONSOLIDATED.md` + `topics/*.md` 分层溢出记忆与 SQLite FTS5 (`bm25` + 时间衰减 + MMR) 混合检索，并通过 `openai-codex/gpt-5.6-luna` 9/9 真模型跨会话基准。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -33,7 +33,8 @@
 | 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ✅ 已被阶段 23 取代 |
 | 23 | 第十一轮复审修复：revision、range identity 与 forget epoch | ✅ 已被阶段 24 取代 |
 | 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
-| 25 | 委派路由接线修复：Task Plan 接入、任务生命周期、审批与派发校验闭环 | ✅ 已完成 |
+| 25 | 委派路由接线修复：Task Plan 接入、任务生命周期、审批与派发校验闭环 | ⤳ 已被阶段 26 精简取代 |
+| 26 | v0.2 架构收敛：bwrap 内核沙箱、Git Worktree 并行委派、代码接地分层记忆与 9/9 实测 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -1002,15 +1003,29 @@ npm run verify     通过
 
 **限制：** 路由塌缩是模型行为问题，工具描述改写能否把 Research 调度率拉回必须由真实 A/B trial 判定，本轮未运行；Research 调用次数本身不是成功指标。验收 explanation 是 Orchestrator 的判断，不是经工具证据交叉验证的事实，逐标准证据归集仍未实现。计划为内存态、按任务丢弃，不支持跨进程恢复。
 
+## 阶段 26：v0.2 架构收敛与双主线深度升级
+
+**状态：已完成**
+
+做减法，并做深两个关键工程维度（详见 [ADR-0034](./docs/adr/0034-replace-plan-bureaucracy-and-probabilistic-shadows-with-worktree-delegation.md) 与 [ADR-0035](./docs/adr/0035-enforce-kernel-process-confinement-with-bubblewrap-and-code-grounded-memory.md)）：
+
+- **编排减法与 Git Worktree 并行隔离**：移除强制 6 步打卡 `TaskPlan` 审批状态机、单文件直接修改预算及占 Pilot 35%+ 成本的随机概率 `Shadow` 旁路；新增 [`WorktreeManager`](./src/orchestration/worktree-manager.ts)，支持 `delegate_execution(isolation="worktree")` 在独立临时检出中多路并发编码与测试，提取二进制安全补丁经 `apply_worktree_run` 原子落地；
+- **Bubblewrap 内核进程沙箱与钩子写保护**：新增 [`BubblewrapSandbox`](./src/sandbox/bwrap-sandbox.ts)，以毫秒级开销实施 `/` 只读、`--unshare-net` 断网、凭据/`.env` 遮蔽，并在 `lstat` 校验非软链且 `nlink === 1` 后对 `.git/hooks`、`.git/config`、`.husky` 叠加 `--ro-bind` 写保护；同时以内核只读 VFS 安全解锁 `Research` 子代理的只读 `bash`（`git log/diff`、`python3 -c`）；
+- **代码接地分层记忆与 SQLite FTS5 混合检索**：在保留多进程 `O_APPEND` + `coordination.sqlite` 纪元栅栏与 generation journal 崩溃恢复底座之上，新增 [`grounding.ts`](./src/memory/grounding.ts) 核验记忆引用的真实文件与符号、[`partitionConsolidatedTopics`](./src/memory/consolidate.ts) 自动拆出 `topics/*.md` 专题文件，以及 [`MemorySearchIndex`](./src/memory/memory-index.ts)（SQLite FTS5 `bm25` × 来源权重 × 14 天半衰期衰减 + MMR 重排）；
+- **配对评测对账修复与 9/9 真模型记忆基准**：修正 [`harbor_agent.py`](./evaluation/terminal_bench/harbor_agent.py) 中 `pi-baseline` 调用计数缺失与 Orchestrator 用量去重逻辑；新增 9 场景跨会话记忆基准并在 `openai-codex/gpt-5.6-luna` 实测达成 **9/9 (100.0%，9 calls，$0.002450)**（见 [`docs/evaluation/memory-live-benchmark.md`](./docs/evaluation/memory-live-benchmark.md)）。
+
+验证记录：
+
+```text
+npm run verify                             13 个测试文件、130 个测试通过
+npm run smoke:sandbox                      bubblewrap 0.9.0 冒烟通过
+node scripts/memory-eval.mjs --live --yes  9/9 (100.0%), $0.002450
+npm run benchmark:prepare && check         Harbor 0.21.0 打包与配对配置校验通过
+```
+
 ## 下一步
 
-- Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
-- 后续提供高度可定制的 Shadow registry：用户可读写的职责定义、按 Shadow 启用/禁用、Session 级 pause/resume、模型与工具白名单、概率、超时及调试策略；AI 修改持久配置前必须展示差异并取得用户确认。该能力当前只记录为 backlog，尚未实现。
-- 继续使用独立 Terminal-Bench trial 检查 Orchestrator、Research、Execution 与 Shadow 的实际协同；重点审阅 Shadow 参数调整后的及时性与建议价值，以及 Research 委派时机、任务边界、证据产出和是否发生不必要调度。
-- 阶段 25 的路由修复需要一次真实 pilot 判定：Research 调度率是否回升、是否出现 Orchestrator 记录 Task Plan 后仍绕过 step ownership 的情形，以及只读 advisory 是否足以替代原先的硬拒。阶段 25 前后的 trial 不混合汇总。
-- 新旧 Shadow 语义的 trial 不混合汇总。
-- 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
-- 记忆的跨会话专项评测（独立数据目录、first session / mutation / next session 三阶段）尚未以真实模型运行，目前只有确定性链路测试。
+- 运行最终 Terminal-Bench 2.1 配对实验（`pi-baseline` vs `single-agent` vs `full`，同 `gpt-5.6-sol` 与固定 seed），产出完整的成功率、Bootstrap 95% CI、耗时与成本对比表。
 
 ## 维护规则
 

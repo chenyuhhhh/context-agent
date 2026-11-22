@@ -141,9 +141,41 @@ class ContextAgentBench(Pi):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        # Note: Harbor's base `Pi.populate_context_post_run` already sums top-level `message_end`
+        # assistant messages from `pi.txt` into `context.n_*_tokens` and `context.cost_usd`,
+        # AND `createDelegationTools` attaches delegated subagent usage onto `toolResult` messages
+        # (not assistant messages). We therefore:
+        # 1) Populate symmetric `model_calls` and `tool_calls` even for `pi-baseline`.
+        # 2) Seed `seen_orchestrator_messages` from top-level `message_end` assistant events so
+        #    appended `orchestrator_model_call` JSONL audit lines never double-count `super()`,
+        #    while adding exact `delegated_run_settled` subagent token/cost usage once per `runId`.
         super().populate_context_post_run(context)
-        if self.variant == "pi-baseline":
+        output = self.logs_dir / self._OUTPUT_FILENAME
+        if not output.exists():
             return
+
+        lines = output.read_text().splitlines()
+        if self.variant == "pi-baseline":
+            baseline_model_calls = 0
+            baseline_tool_calls = 0
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "tool_execution_end":
+                    baseline_tool_calls += 1
+                elif event.get("type") == "message_end" and (event.get("message") or {}).get("role") == "assistant":
+                    baseline_model_calls += 1
+            context.metadata = {
+                **(context.metadata or {}),
+                "model_calls": baseline_model_calls,
+                "tool_calls": baseline_tool_calls,
+                "variant": self.variant,
+                "seed": self.seed,
+            }
+            return
+
         nested_input = nested_output = nested_cache = 0
         nested_cost = 0.0
         model_calls = tool_calls = 0
@@ -151,81 +183,111 @@ class ContextAgentBench(Pi):
         seen_delegated_runs: set[str] = set()
         seen_orchestrator_messages: set[int | str] = set()
         seen_tool_calls: set[str] = set()
-        output = self.logs_dir / self._OUTPUT_FILENAME
-        if output.exists():
-            for line in output.read_text().splitlines():
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("category") == "run" and event.get("type") == "orchestrator_model_call":
-                    timestamp = (event.get("data") or {}).get("messageTimestamp")
-                    if timestamp in seen_orchestrator_messages:
-                        continue
-                    if timestamp is not None:
-                        seen_orchestrator_messages.add(timestamp)
-                    usage = event.get("usage") or {}
-                    nested_input += int(usage.get("inputTokens", 0))
-                    nested_output += int(usage.get("outputTokens", 0))
-                    nested_cache += int(usage.get("cacheReadTokens", 0))
-                    nested_cost += float(usage.get("cost", 0.0))
-                    calls = int(usage.get("modelCalls", 0))
-                    model_calls += calls
+
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if event.get("type") == "tool_execution_end":
+                tc_id = event.get("toolCallId")
+                if tc_id not in seen_tool_calls:
+                    tool_calls += 1
+                    if tc_id:
+                        seen_tool_calls.add(tc_id)
+                continue
+
+            if event.get("type") == "message_end":
+                message = event.get("message") or {}
+                if message.get("role") == "assistant":
+                    ts = message.get("timestamp")
+                    if ts is not None:
+                        seen_orchestrator_messages.add(ts)
+                    model_calls += 1
+                    usage = message.get("usage") or {}
                     role = agent_calls.setdefault(
                         "orchestrator",
                         {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cost_usd": 0.0},
+                    )
+                    role["model_calls"] += 1
+                    role["input_tokens"] += int(usage.get("input", 0))
+                    role["output_tokens"] += int(usage.get("output", 0))
+                    role["cache_read_tokens"] += int(usage.get("cacheRead", 0))
+                    role["cost_usd"] += float((usage.get("cost") or {}).get("total", 0.0))
+                continue
+
+            if event.get("category") == "run" and event.get("type") == "orchestrator_model_call":
+                timestamp = (event.get("data") or {}).get("messageTimestamp")
+                if timestamp in seen_orchestrator_messages:
+                    continue
+                if timestamp is not None:
+                    seen_orchestrator_messages.add(timestamp)
+                usage = event.get("usage") or {}
+                nested_input += int(usage.get("inputTokens", 0))
+                nested_output += int(usage.get("outputTokens", 0))
+                nested_cache += int(usage.get("cacheReadTokens", 0))
+                nested_cost += float(usage.get("cost", 0.0))
+                calls = int(usage.get("modelCalls", 0))
+                model_calls += calls
+                role = agent_calls.setdefault(
+                    "orchestrator",
+                    {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cost_usd": 0.0},
+                )
+                role["model_calls"] += calls
+                role["input_tokens"] += int(usage.get("inputTokens", 0))
+                role["output_tokens"] += int(usage.get("outputTokens", 0))
+                role["cache_read_tokens"] += int(usage.get("cacheReadTokens", 0))
+                role["cost_usd"] += float(usage.get("cost", 0.0))
+                continue
+
+            if event.get("category") == "tool" and event.get("type") == "tool_end":
+                tool_call_id = (event.get("data") or {}).get("toolCallId")
+                if tool_call_id not in seen_tool_calls:
+                    tool_calls += 1
+                    if tool_call_id:
+                        seen_tool_calls.add(tool_call_id)
+                continue
+
+            if event.get("category") == "run" and event.get("type") == "delegated_run_settled":
+                run_id = event.get("runId")
+                if run_id in seen_delegated_runs:
+                    continue
+                if run_id:
+                    seen_delegated_runs.add(run_id)
+                delegated_role = event.get("role")
+                usage = event.get("usage") or {}
+                nested_input += int(usage.get("inputTokens", 0))
+                nested_output += int(usage.get("outputTokens", 0))
+                nested_cache += int(usage.get("cacheReadTokens", 0))
+                nested_cost += float(usage.get("cost", 0.0))
+                calls = int(usage.get("modelCalls", 0))
+                model_calls += calls
+                if delegated_role:
+                    role = agent_calls.setdefault(
+                        delegated_role,
+                        {
+                            "model_calls": 0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "cost_usd": 0.0,
+                            "runs": [],
+                        },
                     )
                     role["model_calls"] += calls
                     role["input_tokens"] += int(usage.get("inputTokens", 0))
                     role["output_tokens"] += int(usage.get("outputTokens", 0))
                     role["cache_read_tokens"] += int(usage.get("cacheReadTokens", 0))
                     role["cost_usd"] += float(usage.get("cost", 0.0))
-                    continue
-                if event.get("category") == "tool" and event.get("type") == "tool_end":
-                    tool_call_id = (event.get("data") or {}).get("toolCallId")
-                    if tool_call_id not in seen_tool_calls:
-                        tool_calls += 1
-                        if tool_call_id:
-                            seen_tool_calls.add(tool_call_id)
-                    continue
-                if event.get("category") == "run" and event.get("type") == "delegated_run_settled":
-                    run_id = event.get("runId")
-                    if run_id in seen_delegated_runs:
-                        continue
-                    if run_id:
-                        seen_delegated_runs.add(run_id)
-                    delegated_role = event.get("role")
-                    usage = event.get("usage") or {}
-                    nested_input += int(usage.get("inputTokens", 0))
-                    nested_output += int(usage.get("outputTokens", 0))
-                    nested_cache += int(usage.get("cacheReadTokens", 0))
-                    nested_cost += float(usage.get("cost", 0.0))
-                    calls = int(usage.get("modelCalls", 0))
-                    model_calls += calls
-                    if delegated_role:
-                        role = agent_calls.setdefault(
-                            delegated_role,
-                            {
-                                "model_calls": 0,
-                                "input_tokens": 0,
-                                "output_tokens": 0,
-                                "cache_read_tokens": 0,
-                                "cost_usd": 0.0,
-                                "runs": [],
-                            },
-                        )
-                        role["model_calls"] += calls
-                        role["input_tokens"] += int(usage.get("inputTokens", 0))
-                        role["output_tokens"] += int(usage.get("outputTokens", 0))
-                        role["cache_read_tokens"] += int(usage.get("cacheReadTokens", 0))
-                        role["cost_usd"] += float(usage.get("cost", 0.0))
-                        role["runs"].append({"run_id": run_id, "status": event.get("status")})
-                    continue
+                    role["runs"].append({"run_id": run_id, "status": event.get("status")})
+                continue
 
         context.n_input_tokens = (context.n_input_tokens or 0) + nested_input + nested_cache
         context.n_output_tokens = (context.n_output_tokens or 0) + nested_output
         context.n_cache_tokens = (context.n_cache_tokens or 0) + nested_cache
-        context.cost_usd = (context.cost_usd or 0.0) + nested_cost
+        total_cost = (context.cost_usd or 0.0) + nested_cost
+        context.cost_usd = total_cost if total_cost > 0 else None
         context.metadata = {
             **(context.metadata or {}),
             "model_calls": model_calls,

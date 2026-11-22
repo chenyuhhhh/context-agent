@@ -6,7 +6,19 @@ import type { RunMeasurement, RunRequest } from "./run-manager.js";
 interface FileState { size: number; mtimeMs: number }
 interface LocalSnapshot { roots: string[]; files: Map<string, FileState>; directories: Set<string>; truncated: boolean }
 
-const SKIP_DIRECTORIES = new Set([".git", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox"]);
+const SKIP_DIRECTORIES = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".tox",
+  "references",
+  ".benchmark",
+  "benchmark-results",
+  "dist",
+  "release",
+]);
 const MAX_ENTRIES = 50_000;
 const MAX_REPORTED_CHANGES = 2_000;
 const SENSITIVE = /(^|[\\/])(\.ssh|\.aws|\.gnupg|credentials?|auth\.json)([\\/]|$)/i;
