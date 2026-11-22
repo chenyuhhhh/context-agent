@@ -10,6 +10,7 @@ import {
   renderMemoryBenchmarkMarkdown,
   runCrossSessionMemoryBenchmark,
 } from "../src/evaluation/memory-eval.js";
+import { runGroundingAblationBenchmark } from "../src/evaluation/grounding-ablation.js";
 import { consolidateMemory, partitionConsolidatedTopics } from "../src/memory/consolidate.js";
 import { verifyMemoryGrounding } from "../src/memory/grounding.js";
 import { MemorySearchIndex } from "../src/memory/memory-index.js";
@@ -203,5 +204,13 @@ describe("Code-grounded memory, topic hierarchy, FTS5 BM25+decay+MMR, and cross-
     expect(report.total).toBe(9);
     expect(report.passed).toBe(9);
     expect(renderMemoryBenchmarkMarkdown(report)).toContain("9/9 (100.0%)");
+  });
+
+  it("isolates the causal effect of code grounding against blind consolidation in controlled ablation", async () => {
+    const ablation = await runGroundingAblationBenchmark({ trialsPerCase: 1 });
+    expect(ablation.blind.staleLeakRate).toBe(1);
+    expect(ablation.grounded.staleLeakRate).toBe(0);
+    expect(ablation.grounded.validRetentionRate).toBe(1);
+    expect(ablation.grounded.cleanPassRate).toBe(1);
   });
 });

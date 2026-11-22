@@ -33,6 +33,7 @@
     "smoke:sandbox": "npm run build && node scripts/sandbox-smoke.mjs",
     "smoke:memory": "npm run build && node scripts/memory-smoke.mjs",
     "eval:memory": "npm run build && node scripts/memory-eval.mjs",
+    "eval:grounding": "npm run build && node scripts/grounding-ablation.mjs",
     "test:evaluation": "vitest run test/stage9.test.ts",
     "benchmark:setup": "node scripts/benchmark.mjs setup",
     "benchmark:prepare": "node scripts/benchmark.mjs prepare",

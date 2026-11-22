@@ -231,3 +231,10 @@ export {
   type MemoryBenchmarkReport,
   type MemoryScenarioOutcome,
 } from "./evaluation/memory-eval.js";
+export {
+  runGroundingAblationBenchmark,
+  renderGroundingAblationMarkdown,
+  type GroundingAblationCaseResult,
+  type GroundingAblationReport,
+  type GroundingArmSummary,
+} from "./evaluation/grounding-ablation.js";

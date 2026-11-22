@@ -48,13 +48,19 @@ Every architectural simplification in `0.2.0` is backed by controlled failure re
 
 ## Evaluation Suites
 
-1. **Cross-Session Memory, Grounding & Security Suite** (9 scenarios: recall, MMR anti-pollution, cross-project isolation, codebase-mutation staleness pruning, contradiction resolution, noise filtering, `NO_REPLY` restraint, hierarchical topic overflow, and secret redaction / prompt-injection immunity):
+1. **Cross-Session Memory, Grounding & Security Suite** (9 scenarios: recall, MMR anti-pollution, cross-project isolation, codebase-mutation staleness pruning, contradiction resolution, noise filtering, `NO_REPLY` restraint, hierarchical topic overflow, and secret redaction / prompt-injection immunity — [**9/9 (100%) live benchmark report**](./docs/evaluation/memory-live-benchmark.md)):
    ```bash
    npm run eval:memory
    # Optional live-model run:
    node scripts/memory-eval.mjs --live --yes
    ```
-2. **Paired Terminal-Bench Ablation Harness** (`pi-baseline` vs `single-agent` vs `delegation` vs `full` with matched model, thinking level, and seed; paired bootstrap 95% CI):
+2. **Controlled Code-Grounding Ablation** (`blind` vs `code-grounded` consolidation across silent repository refactors — [**80.0% -> 0.0% stale-reference leak rate & -8.1% cost across N=20 paired live runs**](./docs/evaluation/memory-grounding-ablation.md)):
+   ```bash
+   npm run eval:grounding
+   # Optional live-model paired ablation:
+   node scripts/grounding-ablation.mjs --trials 5 --live --yes
+   ```
+3. **Paired Terminal-Bench Ablation Harness** (`pi-baseline` vs `single-agent` vs `delegation` vs `full` with matched model, thinking level, and seed; paired bootstrap 95% CI):
    ```bash
    npm run benchmark:setup
    npm run benchmark:prepare
