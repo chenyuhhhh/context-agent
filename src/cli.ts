@@ -2,16 +2,17 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { InteractiveMode, runPrintMode } from "@earendil-works/pi-coding-agent";
-import { EventLog } from "./observability/event-log.js";
+import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
 import { ensureProductDirectories } from "./app-shell/directories.js";
 import { resolveProductPaths } from "./app-shell/paths.js";
-import { createProductRuntime } from "./app-shell/runtime.js";
 import { importPiConfiguration } from "./app-shell/pi-config-import.js";
-import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
+import { createProductRuntime } from "./app-shell/runtime.js";
 import type { EvaluationVariant } from "./evaluation/config.js";
 import { parseProductEvaluationVariant } from "./evaluation/features.js";
+import { EventLog } from "./observability/event-log.js";
+import type { SafetyMode } from "./tool-policy/guarded-tools.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const HELP = `context-agent ${VERSION}
 
 Usage:
@@ -22,35 +23,33 @@ Options:
       --mode MODE        Print output format: text or json
   -c, --continue         Continue the most recent project session
       --no-session       Do not persist the session
-      --auto-approve     Explicitly authorize Task Plans without confirmation (required for headless delegation)
       --debug            Save full debug events (retained seven days)
-      --isolated         Route every file/process tool through fresh Docker
+      --sandbox          Require Linux bubblewrap (bwrap) kernel mount/network sandbox (fail-closed)
+      --sandbox-network  Allow child network access inside bwrap sandbox (explicit opt-in)
+      --no-sandbox       Run with host guarded path/credential policy without kernel namespace isolation
       --external-isolated
-                        Use an externally managed container boundary (benchmark adapters only)
-      --sandbox-image X  Use an installed fixed Docker image (default is digest-pinned Node 22.19)
-      --sandbox-network  Enable network for this isolated run (explicit opt-in)
+                         Use an externally managed container boundary (benchmark adapters only)
       --provider NAME    Select the main model provider
       --model ID         Select the main model (requires --provider)
       --thinking LEVEL   Set main thinking level
       --import-pi-provider NAME
-                        Explicitly import one provider from ~/.pi/agent and exit
+                         Explicitly import one provider from ~/.pi/agent and exit
       --eval-variant NAME
-                        Run a product ablation variant (delegation|context|shadow|full)
+                         Run a product ablation variant (single-agent|delegation|full)
       --eval-seed N      Set the reproducible uint32 evaluation seed
       --purge-debug      Delete all saved debug events and exit
   -h, --help             Show this help
   -v, --version          Show the version
 `;
 
-interface CliOptions {
+export interface CliOptions {
   message?: string;
   continueRecent: boolean;
   persistent: boolean;
   debug?: boolean;
-  autoApprove?: boolean;
   purgeDebug?: boolean;
-  safetyMode?: "guarded" | "isolated" | "external-isolated";
-  sandbox?: { image?: string; networkEnabled?: boolean };
+  safetyMode?: SafetyMode;
+  sandbox?: { networkEnabled?: boolean };
   model?: { provider?: string; modelId?: string; thinkingLevel?: ThinkingLevel };
   importPiProviders?: string[];
   evaluation?: { variant?: Exclude<EvaluationVariant, "pi-baseline">; seed?: number };
@@ -70,8 +69,6 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       options.continueRecent = true;
     } else if (arg === "--no-session") {
       options.persistent = false;
-    } else if (arg === "--auto-approve") {
-      options.autoApprove = true;
     } else if (arg === "--debug") {
       options.debug = true;
     } else if (arg === "--mode") {
@@ -98,32 +95,32 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       index += 1;
     } else if (arg === "--thinking") {
       const thinkingLevel = args[index + 1] as ThinkingLevel | undefined;
-      if (!thinkingLevel || !THINKING_LEVELS.has(thinkingLevel)) throw new Error("--thinking requires off|minimal|low|medium|high|xhigh|max");
+      if (!thinkingLevel || !THINKING_LEVELS.has(thinkingLevel)) {
+        throw new Error("--thinking requires off|minimal|low|medium|high|xhigh|max");
+      }
       options.model = { ...options.model, thinkingLevel };
       index += 1;
     } else if (arg === "--eval-variant") {
       const variant = parseProductEvaluationVariant(args[index + 1]);
-      if (!variant) throw new Error("--eval-variant requires delegation|context|shadow|full");
+      if (!variant) throw new Error("--eval-variant requires single-agent|delegation|full");
       options.evaluation = { ...options.evaluation, variant };
       index += 1;
     } else if (arg === "--eval-seed") {
       const seed = Number(args[index + 1]);
-      if (!Number.isSafeInteger(seed) || seed < 0 || seed > 0xffff_ffff) throw new Error("--eval-seed requires a uint32 integer");
+      if (!Number.isSafeInteger(seed) || seed < 0 || seed > 0xffff_ffff) {
+        throw new Error("--eval-seed requires a uint32 integer");
+      }
       options.evaluation = { ...options.evaluation, seed };
       index += 1;
-    } else if (arg === "--isolated") {
-      options.safetyMode = "isolated";
+    } else if (arg === "--sandbox" || arg === "--bwrap" || arg === "--isolated") {
+      options.safetyMode = "bwrap";
+    } else if (arg === "--no-sandbox" || arg === "--guarded") {
+      options.safetyMode = "guarded";
     } else if (arg === "--external-isolated") {
       options.safetyMode = "external-isolated";
     } else if (arg === "--sandbox-network") {
-      options.safetyMode = "isolated";
+      options.safetyMode = "bwrap";
       options.sandbox = { ...options.sandbox, networkEnabled: true };
-    } else if (arg === "--sandbox-image") {
-      const image = args[index + 1];
-      if (!image) throw new Error("--sandbox-image requires an image");
-      options.safetyMode = "isolated";
-      options.sandbox = { ...options.sandbox, image };
-      index += 1;
     } else if (arg === "-p" || arg === "--print") {
       const message = args[index + 1];
       if (!message) throw new Error(`${arg} requires a message`);
@@ -136,10 +133,14 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
     }
   }
   if (!options.message && positional.length > 0) options.message = positional.join(" ");
-  if (options.model && (!options.model.provider || !options.model.modelId)) throw new Error("--provider and --model must be supplied together");
+  if (options.model && (!options.model.provider || !options.model.modelId)) {
+    throw new Error("--provider and --model must be supplied together");
+  }
   if (options.model && !options.model.thinkingLevel) options.model.thinkingLevel = "high";
   if (options.evaluation?.variant && options.evaluation.seed === undefined) options.evaluation.seed = 0;
-  if (options.evaluation?.seed !== undefined && !options.evaluation.variant) throw new Error("--eval-seed requires --eval-variant");
+  if (options.evaluation?.seed !== undefined && !options.evaluation.variant) {
+    throw new Error("--eval-seed requires --eval-variant");
+  }
   return options;
 }
 
@@ -158,7 +159,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const paths = resolveProductPaths();
     await ensureProductDirectories(paths);
     const imported = await importPiConfiguration({ paths, providers: options.importPiProviders });
-    process.stdout.write(`Imported Pi providers: ${imported.providers.join(", ")} (credentials: ${imported.credentialsImported.join(", ") || "none"}; custom models: ${imported.modelDefinitionsImported.join(", ") || "none"}).\n`);
+    process.stdout.write(
+      `Imported Pi providers: ${imported.providers.join(", ")} (credentials: ${
+        imported.credentialsImported.join(", ") || "none"
+      }; custom models: ${imported.modelDefinitionsImported.join(", ") || "none"}).\n`,
+    );
     return;
   }
 
@@ -173,8 +178,12 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   process.env.AI_AGENT = "context-agent";
   process.env.PI_CODING_AGENT = "true";
   const environmentVariant = parseProductEvaluationVariant(process.env.CONTEXT_AGENT_EVAL_VARIANT);
-  const environmentSeed = process.env.CONTEXT_AGENT_EVAL_SEED === undefined ? undefined : Number(process.env.CONTEXT_AGENT_EVAL_SEED);
-  if (environmentSeed !== undefined && (!Number.isSafeInteger(environmentSeed) || environmentSeed < 0 || environmentSeed > 0xffff_ffff)) {
+  const environmentSeed =
+    process.env.CONTEXT_AGENT_EVAL_SEED === undefined ? undefined : Number(process.env.CONTEXT_AGENT_EVAL_SEED);
+  if (
+    environmentSeed !== undefined &&
+    (!Number.isSafeInteger(environmentSeed) || environmentSeed < 0 || environmentSeed > 0xffff_ffff)
+  ) {
     throw new Error("CONTEXT_AGENT_EVAL_SEED must be a uint32 integer");
   }
   const variant = options.evaluation?.variant ?? environmentVariant;
@@ -218,8 +227,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
 
 function isMainModule(): boolean {
   if (!process.argv[1]) return false;
-  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
-  catch { return import.meta.url === pathToFileURL(process.argv[1]).href; }
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
 }
 
 if (isMainModule()) {

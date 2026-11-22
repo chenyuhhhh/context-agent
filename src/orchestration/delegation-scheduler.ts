@@ -1,23 +1,32 @@
+import type { CognitiveRole } from "../agent-runtime/contracts.js";
 import type { ManagedRunResult } from "../agent-runtime/results.js";
 import type { RunManager, RunRequest } from "../agent-runtime/run-manager.js";
-import type { CognitiveRole } from "../agent-runtime/contracts.js";
 import { ExecutionLease, type ExecutionLeaseOptions } from "./execution-lease.js";
-import type { TaskPlan } from "./task-plan.js";
+import type { WorktreeManager, WorktreeRunArtifact } from "./worktree-manager.js";
+
+export type ExecutionIsolationMode = "worktree" | "shared";
 
 export interface ScheduledRunRequest extends RunRequest {
   requestedBy: CognitiveRole;
-  plan?: TaskPlan;
+  /** Execution isolation strategy. `worktree` runs concurrently in a detached checkout; `shared` takes the workspace lease. */
+  isolation?: ExecutionIsolationMode;
 }
 
 export interface DelegationSchedulerOptions {
   runManager: RunManager;
   lease: Omit<ExecutionLeaseOptions, "directory"> & { directory: string };
+  worktrees?: WorktreeManager;
   maxResearch?: number;
-  maxShadow?: number;
+  maxWorktreeExecution?: number;
   createLease?: (projectId: string) => ExecutionLease;
 }
 
-export class DelegationPolicyError extends Error {}
+export class DelegationPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DelegationPolicyError";
+  }
+}
 
 class Semaphore {
   #available: number;
@@ -30,16 +39,23 @@ class Semaphore {
 
   async acquire(signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted();
-    if (this.#available === 0) await new Promise<void>((resolve, reject) => {
-      const ready = () => { signal?.removeEventListener("abort", abort); resolve(); };
-      const abort = () => {
-        this.#waiters.splice(this.#waiters.indexOf(ready), 1);
-        reject(signal!.reason);
-      };
-      this.#waiters.push(ready);
-      signal?.addEventListener("abort", abort, { once: true });
-    });
-    else this.#available -= 1;
+    if (this.#available === 0) {
+      await new Promise<void>((resolve, reject) => {
+        const ready = (): void => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        };
+        const abort = (): void => {
+          const idx = this.#waiters.indexOf(ready);
+          if (idx >= 0) this.#waiters.splice(idx, 1);
+          reject(signal!.reason ?? new Error("Aborted while waiting for delegation slot"));
+        };
+        this.#waiters.push(ready);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    } else {
+      this.#available -= 1;
+    }
     let released = false;
     return () => {
       if (released) return;
@@ -51,72 +67,72 @@ class Semaphore {
   }
 }
 
-/** Applies deterministic concurrency and mutation ownership rules to Orchestrator delegation. */
+/**
+ * Concurrency and workspace-isolation scheduler for delegated subagent runs.
+ *
+ * - Only the Orchestrator may create delegated runs (non-recursive).
+ * - `research` runs execute in parallel (default max 4), blocked only while a `shared` Execution
+ *   holds the main workspace mutation barrier.
+ * - `execution` with `isolation: "worktree"` runs in its own detached Git worktree (default max 2
+ *   in parallel!) without blocking Research or taking the shared workspace lease.
+ * - `execution` with `isolation: "shared"` serializes against Research and acquires the cross-process
+ *   `ExecutionLease`.
+ */
 export class DelegationScheduler {
   readonly #runManager: RunManager;
+  readonly #worktrees?: WorktreeManager;
   readonly #research: Semaphore;
-  readonly #shadow: Semaphore;
-  readonly #execution = new Semaphore(1);
+  readonly #worktreeExecution: Semaphore;
+  readonly #sharedExecution = new Semaphore(1);
   readonly #createLease: (projectId: string) => ExecutionLease;
   #activeResearch = 0;
-  #executionPending = 0;
+  #sharedExecutionPending = 0;
   readonly #stateWaiters = new Set<() => void>();
-  readonly #activeSteps = new Set<string>();
 
   constructor(options: DelegationSchedulerOptions) {
     this.#runManager = options.runManager;
-    this.#research = new Semaphore(options.maxResearch ?? 2);
-    this.#shadow = new Semaphore(options.maxShadow ?? 2);
+    this.#worktrees = options.worktrees;
+    this.#research = new Semaphore(options.maxResearch ?? 4);
+    this.#worktreeExecution = new Semaphore(options.maxWorktreeExecution ?? 2);
     this.#createLease = options.createLease ?? ((projectId) => new ExecutionLease(projectId, options.lease));
+  }
+
+  get worktrees(): WorktreeManager | undefined {
+    return this.#worktrees;
   }
 
   async schedule(request: ScheduledRunRequest): Promise<ManagedRunResult> {
     if (request.requestedBy !== "orchestrator") {
       throw new DelegationPolicyError("Only the Orchestrator may create a Delegated Run");
     }
-    this.#validatePlan(request);
-    const { requestedBy: _requestedBy, plan: _plan, ...runRequest } = request;
-    if (request.role === "shadow") return this.#runLimited(this.#shadow, runRequest);
-    const key = JSON.stringify([request.projectId, request.taskId, request.stepId]);
-    if (this.#activeSteps.has(key)) throw new DelegationPolicyError("Delegated step already has an active run");
-    this.#activeSteps.add(key);
-    try {
-      return await (request.role === "research" ? this.#runResearch(runRequest) : this.#runExecution(runRequest));
-    } finally {
-      this.#activeSteps.delete(key);
+    const { requestedBy: _requestedBy, isolation, ...runRequest } = request;
+    if (request.role === "research") {
+      return this.#runResearch(runRequest);
     }
+    const effectiveIsolation = await this.#resolveIsolation(isolation);
+    if (effectiveIsolation === "worktree") {
+      return this.#runWorktreeExecution(runRequest);
+    }
+    return this.#runSharedExecution(runRequest);
   }
 
-  #validatePlan(request: ScheduledRunRequest): void {
-    // Shadow is an observer, not a plan-step executor.
-    if (request.role === "shadow") return;
-    if (!request.plan) throw new DelegationPolicyError("Delegation requires a Task Plan");
-    if (request.plan.id !== request.taskId) throw new DelegationPolicyError("Delegation Task does not match the Task Plan");
-    if (request.plan.status !== "running") throw new DelegationPolicyError("Delegation requires a running, approved Task Plan");
-    if (!request.stepId?.trim()) throw new DelegationPolicyError("Delegation requires a stepId");
-    const step = request.plan.steps.find((candidate) => candidate.id === request.stepId);
-    if (!step) throw new DelegationPolicyError(`Unknown delegated step: ${request.stepId}`);
-    if (step.owner !== request.role) throw new DelegationPolicyError(`Only ${request.role}-owned steps may be delegated to ${request.role}`);
-    if (step.status !== "running") throw new DelegationPolicyError("Mark the delegated step running before dispatch");
-    const incomplete = step.dependsOn.filter((id) => request.plan!.steps.find((candidate) => candidate.id === id)?.status !== "completed");
-    if (incomplete.length) throw new DelegationPolicyError(`Step dependencies are incomplete: ${incomplete.join(", ")}`);
-  }
-
-  async #runLimited(semaphore: Semaphore, request: RunRequest): Promise<ManagedRunResult> {
-    const release = await semaphore.acquire(request.signal);
-    try {
-      request.signal?.throwIfAborted();
-      return await this.#runManager.run(request);
-    } finally {
-      release();
+  async #resolveIsolation(requested?: ExecutionIsolationMode): Promise<ExecutionIsolationMode> {
+    if (requested === "shared") return "shared";
+    if (requested === "worktree") {
+      if (!this.#worktrees || !(await this.#worktrees.isSupported())) {
+        throw new DelegationPolicyError(
+          "Worktree isolation requires a Git repository with at least one commit; use isolation='shared' instead",
+        );
+      }
+      return "worktree";
     }
+    return "shared";
   }
 
   async #runResearch(request: RunRequest): Promise<ManagedRunResult> {
-    await this.#waitFor(() => this.#executionPending === 0, request.signal);
+    await this.#waitFor(() => this.#sharedExecutionPending === 0, request.signal);
     const release = await this.#research.acquire(request.signal);
-    // Recheck after queueing: an Execution request may have established its barrier.
-    if (this.#executionPending > 0) {
+    if (this.#sharedExecutionPending > 0) {
       release();
       return this.#runResearch(request);
     }
@@ -131,11 +147,47 @@ export class DelegationScheduler {
     }
   }
 
-  async #runExecution(request: RunRequest): Promise<ManagedRunResult> {
-    this.#executionPending += 1;
+  async #runWorktreeExecution(request: RunRequest): Promise<ManagedRunResult> {
+    const release = await this.#worktreeExecution.acquire(request.signal);
+    try {
+      request.signal?.throwIfAborted();
+      const handle = await this.#worktrees!.create();
+      let result: ManagedRunResult;
+      let artifact: WorktreeRunArtifact | undefined;
+      try {
+        result = await this.#runManager.run({
+          ...request,
+          runId: handle.runId,
+          cwd: handle.worktreePath,
+          extraWritablePaths: [handle.commonGitDir],
+        });
+      } catch (error) {
+        await handle.cleanup();
+        throw error;
+      }
+      artifact = await handle.finalize();
+      if (result.status === "terminated") return result;
+      return {
+        ...result,
+        changedFiles: artifact.changedFiles,
+        worktree: {
+          isolated: true,
+          baseCommit: artifact.baseCommit,
+          diffStat: artifact.diffStat,
+          hasChanges: artifact.hasChanges,
+          applied: false,
+        },
+      };
+    } finally {
+      release();
+    }
+  }
+
+  async #runSharedExecution(request: RunRequest): Promise<ManagedRunResult> {
+    this.#sharedExecutionPending += 1;
     try {
       await this.#waitFor(() => this.#activeResearch === 0, request.signal);
-      const release = await this.#execution.acquire(request.signal);
+      const release = await this.#sharedExecution.acquire(request.signal);
       let lease: ExecutionLease | undefined;
       try {
         request.signal?.throwIfAborted();
@@ -144,23 +196,62 @@ export class DelegationScheduler {
         request.signal?.throwIfAborted();
         return await this.#runManager.run(request);
       } finally {
-        try { await lease?.release(); } finally { release(); }
+        try {
+          await lease?.release();
+        } finally {
+          release();
+        }
       }
     } finally {
-      this.#executionPending -= 1;
+      this.#sharedExecutionPending -= 1;
+      this.#notifyState();
+    }
+  }
+
+  /** Apply a completed worktree Execution run's patch to the main workspace under `ExecutionLease`. */
+  async applyWorktreeRun(projectId: string, runId: string): Promise<WorktreeRunArtifact> {
+    if (!this.#worktrees) {
+      throw new DelegationPolicyError("Worktree manager is not configured");
+    }
+    this.#sharedExecutionPending += 1;
+    try {
+      await this.#waitFor(() => this.#activeResearch === 0);
+      const release = await this.#sharedExecution.acquire();
+      let lease: ExecutionLease | undefined;
+      try {
+        lease = this.#createLease(projectId);
+        await lease.acquire();
+        return await this.#worktrees.applyRunPatch(runId);
+      } finally {
+        try {
+          await lease?.release();
+        } finally {
+          release();
+        }
+      }
+    } finally {
+      this.#sharedExecutionPending -= 1;
       this.#notifyState();
     }
   }
 
   async #waitFor(predicate: () => boolean, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    while (!predicate()) await new Promise<void>((resolve, reject) => {
-      signal?.throwIfAborted();
-      const ready = () => { signal?.removeEventListener("abort", abort); resolve(); };
-      const abort = () => { this.#stateWaiters.delete(ready); reject(signal!.reason); };
-      this.#stateWaiters.add(ready);
-      signal?.addEventListener("abort", abort, { once: true });
-    });
+    while (!predicate()) {
+      await new Promise<void>((resolve, reject) => {
+        signal?.throwIfAborted();
+        const ready = (): void => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        };
+        const abort = (): void => {
+          this.#stateWaiters.delete(ready);
+          reject(signal!.reason ?? new Error("Aborted while waiting on workspace barrier"));
+        };
+        this.#stateWaiters.add(ready);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
     signal?.throwIfAborted();
   }
 

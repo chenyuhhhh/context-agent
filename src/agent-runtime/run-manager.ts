@@ -21,11 +21,15 @@ import { EMPTY_USAGE } from "./results.js";
 import { createRunSubmissionTool } from "./submission-tool.js";
 
 export interface RunRequest {
+  runId?: string;
   role: DelegatedRole;
   task: string;
   projectId: string;
   taskId: string;
-  stepId?: string;
+  /** Optional working directory override (used for detached Git worktree runs). */
+  cwd?: string;
+  /** Extra paths writable inside sandbox for worktree git metadata. */
+  extraWritablePaths?: readonly string[];
   contextPacketId?: string;
   context?: string;
   timeoutMs?: number;
@@ -44,7 +48,6 @@ export interface ManagedRunSession {
   dispose(): void | Promise<void>;
   usage(): UsageSummary;
   activity(): RunToolActivity;
-  /** Provider/model failure reported through Pi's message stream instead of a thrown prompt error. */
   failure?(): Error | undefined;
 }
 
@@ -108,21 +111,34 @@ function addUsage(left: UsageSummary, right: UsageSummary): UsageSummary {
   };
 }
 
-export function createLocalEvidenceVerifier(cwd: string, options: { allowOutsideProject?: boolean } = {}): EvidenceVerifier {
-  const root = path.resolve(cwd);
+export function createLocalEvidenceVerifier(defaultCwd: string, options: { allowOutsideProject?: boolean } = {}): EvidenceVerifier {
+  const defaultRoot = path.resolve(defaultCwd);
   const sensitive = /(^|[\\/])(\.ssh|\.aws|\.gnupg|credentials?|auth\.json)([\\/]|$)/i;
   return async (evidence, context) => {
+    const root = context.cwd ? path.resolve(context.cwd) : defaultRoot;
     if (evidence.kind === "tool" || evidence.kind === "run") {
       const direct = context.activity.calls.get(evidence.source);
-      const matched = direct ?? [...context.activity.calls.values()].find((call) => {
-        if (!call.args || typeof call.args !== "object") return false;
-        const args = call.args as Record<string, unknown>;
-        return [args.command, args.path, args.pattern].some((value) => value === evidence.source
-          || (typeof value === "string" && evidence.source.length >= 8 && value.includes(evidence.source)));
-      });
+      const matched =
+        direct ??
+        [...context.activity.calls.values()].find((call) => {
+          if (!call.args || typeof call.args !== "object") return false;
+          const args = call.args as Record<string, unknown>;
+          return [args.command, args.path, args.pattern, args.query].some(
+            (value) =>
+              value === evidence.source ||
+              (typeof value === "string" && evidence.source.length >= 8 && value.includes(evidence.source)),
+          );
+        });
       const verified = Boolean(matched) && matched?.isError !== true;
-      return { ...evidence, verified, issue: verified ? undefined
-        : matched?.isError ? "observed tool call failed" : `${evidence.kind} evidence was not observed in this run` };
+      return {
+        ...evidence,
+        verified,
+        issue: verified
+          ? undefined
+          : matched?.isError
+            ? "observed tool call failed"
+            : `${evidence.kind} evidence was not observed in this run`,
+      };
     }
     if (evidence.kind !== "file") {
       return { ...evidence, verified: false, issue: `${evidence.kind} evidence needs an external verifier` };
@@ -142,11 +158,18 @@ export function createLocalEvidenceVerifier(cwd: string, options: { allowOutside
   };
 }
 
-function validationStatus(claim: ValidationClaim, evidence: VerifiedEvidenceRef[], activity: RunToolActivity): ValidationResult["status"] {
+function validationStatus(
+  claim: ValidationClaim,
+  evidence: VerifiedEvidenceRef[],
+  activity: RunToolActivity,
+): ValidationResult["status"] {
   if (claim.status === "not_run") return "not_run";
-  const observedToolFailure = evidence.some(
-    (item) => item.kind === "tool" && activity.calls.get(item.source)?.isError === true,
-  );
+  const observedToolFailure = evidence.some((item) => {
+    if (item.kind !== "tool") return false;
+    const direct = activity.calls.get(item.source);
+    if (direct) return direct.isError === true;
+    return Boolean(item.issue === "observed tool call failed");
+  });
   if (claim.status === "failed" || observedToolFailure) return "new_failure";
   if (evidence.length === 0 || evidence.some((item) => !item.verified)) return "unavailable";
   return "passed";
@@ -157,7 +180,6 @@ function runPrompt(runId: string, request: RunRequest): string {
     `Delegated Run: ${runId}`,
     `Project: ${request.projectId}`,
     `Task: ${request.taskId}`,
-    request.stepId ? `Step: ${request.stepId}` : undefined,
     request.contextPacketId ? `Context Packet: ${request.contextPacketId}` : undefined,
     "",
     "## Delegated assignment",
@@ -181,6 +203,7 @@ export interface RunManagerOptions {
 export class RunManager {
   readonly #bindings: ModelBindingRegistry;
   readonly #createSession: RunSessionFactory;
+  readonly #defaultCwd: string;
   readonly #measurement: RunMeasurement;
   readonly #verifyEvidence: EvidenceVerifier;
   readonly #createRunId: () => string;
@@ -191,9 +214,9 @@ export class RunManager {
   constructor(options: RunManagerOptions) {
     this.#bindings = options.bindings;
     this.#createSession = options.createSession;
+    this.#defaultCwd = options.cwd ?? process.cwd();
     this.#measurement = options.measurement ?? noMeasurement;
-    const cwd = options.cwd ?? process.cwd();
-    this.#verifyEvidence = options.verifyEvidence ?? createLocalEvidenceVerifier(cwd);
+    this.#verifyEvidence = options.verifyEvidence ?? createLocalEvidenceVerifier(this.#defaultCwd);
     this.#createRunId = options.createRunId ?? (() => crypto.randomUUID());
     this.#now = options.now ?? (() => new Date());
   }
@@ -235,7 +258,7 @@ export class RunManager {
 
   async run(request: RunRequest): Promise<ManagedRunResult> {
     if (!request.task.trim()) throw new Error("Delegated Run task is required");
-    const runId = this.#createRunId();
+    const runId = request.runId ?? this.#createRunId();
     const contract = getRoleContract(request.role);
     const controller = new AbortController();
     const active: ActiveRun = { role: request.role, controller, attempt: 0 };
@@ -258,7 +281,9 @@ export class RunManager {
     else request.signal?.addEventListener("abort", externalAbort, { once: true });
 
     let usage: UsageSummary = { ...EMPTY_USAGE };
-    const measurementSnapshot = await this.#measurement.begin(runId, request);
+    const effectiveCwd = request.cwd ?? this.#defaultCwd;
+    const shouldSnapshotLocally = !request.cwd;
+    const measurementSnapshot = shouldSnapshotLocally ? await this.#measurement.begin(runId, request) : undefined;
     const maxAttempts = request.maxAttempts ?? (request.role === "research" ? 2 : 1);
 
     try {
@@ -267,7 +292,7 @@ export class RunManager {
         active.attempt = attempt;
         if (controller.signal.aborted) break;
         let submitted: RunSubmission | undefined;
-        const { tool, collector } = createRunSubmissionTool((value) => {
+        const { tool } = createRunSubmissionTool((value) => {
           submitted = value;
         });
         try {
@@ -296,7 +321,9 @@ export class RunManager {
             break;
           }
           if (!submitted) {
-            const changedFiles = await this.#measurement.changedFiles(measurementSnapshot, runId, request);
+            const changedFiles = shouldSnapshotLocally
+              ? await this.#measurement.changedFiles(measurementSnapshot, runId, request)
+              : [];
             return {
               runId,
               status: "incomplete",
@@ -307,7 +334,16 @@ export class RunManager {
               usage,
             };
           }
-          return await this.#buildResult(runId, request, submitted, activity, usage, measurementSnapshot);
+          return await this.#buildResult(
+            runId,
+            request,
+            effectiveCwd,
+            submitted,
+            activity,
+            usage,
+            shouldSnapshotLocally ? measurementSnapshot : undefined,
+            shouldSnapshotLocally,
+          );
         } catch (error) {
           lastError = error;
           if (active.session) {
@@ -349,28 +385,34 @@ export class RunManager {
     }
   }
 
-  async #verifyAll(items: readonly EvidenceRef[], activity: RunToolActivity): Promise<VerifiedEvidenceRef[]> {
-    return Promise.all(items.map((item) => this.#verifyEvidence(item, { cwd: process.cwd(), activity })));
+  async #verifyAll(items: readonly EvidenceRef[], cwd: string, activity: RunToolActivity): Promise<VerifiedEvidenceRef[]> {
+    return Promise.all(items.map((item) => this.#verifyEvidence(item, { cwd, activity })));
   }
 
   async #buildResult(
     runId: string,
     request: RunRequest,
+    effectiveCwd: string,
     submission: RunSubmission,
     activity: RunToolActivity,
     usage: UsageSummary,
     measurementSnapshot: unknown,
+    shouldSnapshotLocally: boolean,
   ): Promise<RunResult> {
-    const evidence = await this.#verifyAll(submission.evidence, activity);
+    const evidence = await this.#verifyAll(submission.evidence, effectiveCwd, activity);
     const validation: ValidationResult[] = [];
     for (const claim of submission.validation) {
-      const verified = await this.#verifyAll(claim.evidence, activity);
+      const verified = await this.#verifyAll(claim.evidence, effectiveCwd, activity);
       validation.push({ check: claim.check, status: validationStatus(claim, verified, activity), evidence: verified });
     }
-    const changedFiles = await this.#measurement.changedFiles(measurementSnapshot, runId, request);
+    const changedFiles = shouldSnapshotLocally
+      ? await this.#measurement.changedFiles(measurementSnapshot, runId, request)
+      : [];
     return {
       runId,
-      ...submission,
+      status: submission.status,
+      summary: submission.summary,
+      workingNotes: submission.workingNotes ?? [],
       evidence,
       validation,
       changedFiles,

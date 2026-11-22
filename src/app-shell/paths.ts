@@ -5,7 +5,6 @@ export interface ProductPaths {
   configDir: string;
   configFile: string;
   guidanceDir: string;
-  shadowsDir: string;
   dataDir: string;
   authFile: string;
   sessionsDir: string;
@@ -15,6 +14,7 @@ export interface ProductPaths {
   leasesDir: string;
   memoryDir: string;
   cacheDir: string;
+  worktreesDir: string;
   modelsFile: string;
   modelsStoreFile: string;
 }
@@ -58,7 +58,6 @@ export function resolveProductPaths(
     configDir,
     configFile: join(configDir, "config.json"),
     guidanceDir: join(configDir, "guidance"),
-    shadowsDir: join(configDir, "shadows"),
     dataDir,
     authFile: join(dataDir, "auth.json"),
     sessionsDir: join(dataDir, "sessions"),
@@ -68,6 +67,7 @@ export function resolveProductPaths(
     leasesDir: join(dataDir, "leases"),
     memoryDir: join(dataDir, "memory"),
     cacheDir,
+    worktreesDir: join(cacheDir, "worktrees"),
     modelsFile: join(configDir, "models.json"),
     modelsStoreFile: join(dataDir, "models-store.json"),
   };

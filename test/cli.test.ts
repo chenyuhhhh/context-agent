@@ -10,20 +10,29 @@ describe("parseArgs", () => {
     });
   });
 
-  it("parses explicit model selection and Pi provider import", () => {
-    expect(parseArgs(["--provider", "openai-codex", "--model", "gpt-5.6-sol", "--thinking", "high", "hello"])).toMatchObject({
-      model: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: "high" }, message: "hello",
+  it("parses explicit model selection, sandbox flags, and Pi provider import", () => {
+    expect(
+      parseArgs(["--provider", "openai-codex", "--model", "gpt-5.6-sol", "--thinking", "high", "hello"]),
+    ).toMatchObject({
+      model: { provider: "openai-codex", modelId: "gpt-5.6-sol", thinkingLevel: "high" },
+      message: "hello",
     });
-    expect(parseArgs(["--import-pi-provider", "openai-codex"])).toMatchObject({ importPiProviders: ["openai-codex"] });
+    expect(parseArgs(["--import-pi-provider", "openai-codex"])).toMatchObject({
+      importPiProviders: ["openai-codex"],
+    });
     expect(() => parseArgs(["--provider", "openai-codex"])).toThrow(/supplied together/);
     expect(parseArgs(["--eval-variant", "full", "--eval-seed", "42", "--external-isolated", "--mode", "json"])).toMatchObject({
-      evaluation: { variant: "full", seed: 42 }, safetyMode: "external-isolated", outputMode: "json",
+      evaluation: { variant: "full", seed: 42 },
+      safetyMode: "external-isolated",
+      outputMode: "json",
     });
-  });
-
-  it("requires an explicit host opt-in for automatic plan approval", () => {
-    expect(parseArgs(["--print", "task"])).not.toHaveProperty("autoApprove");
-    expect(parseArgs(["--auto-approve", "--print", "task"])).toMatchObject({ autoApprove: true });
+    expect(parseArgs(["--sandbox", "--sandbox-network", "--print", "task"])).toMatchObject({
+      safetyMode: "bwrap",
+      sandbox: { networkEnabled: true },
+    });
+    expect(parseArgs(["--no-sandbox", "--print", "task"])).toMatchObject({
+      safetyMode: "guarded",
+    });
   });
 
   it("rejects unknown options", () => {

@@ -576,7 +576,7 @@ describe("Cross-session recall", () => {
         }));
       }
       const packet = new ContextPacketBuilder().build({
-        projectId, taskId: "task-1", role: "orchestrator", query, candidates,
+        projectId, taskId: "task-1", role: "orchestrator", candidates,
         budget: { contextWindow: 128_000 },
       });
       return packet.rendered;

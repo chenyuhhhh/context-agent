@@ -1,0 +1,7 @@
+# Replace plan bureaucracy and probabilistic Shadows with worktree delegation
+
+Status: accepted (supersedes ADR-0003, ADR-0007, ADR-0008, ADR-0019, ADR-0028, ADR-0033)
+
+We remove the mandatory six-step `TaskPlan` state machine (`record_task_plan` → `approve_task_plan` → `update_task_step` → `delegate_*` → `update_task_status`), the one-file `DirectOperationBudget`, and probabilistic `Shadow` review runs (`1/3 × 0.3` heartbeat rolls), replacing them with direct Orchestrator semantic routing guided by an inline Orchestration Skill and lightweight parallel/worktree subagent primitives (`delegate_research`, `delegate_execution` with `isolation: "worktree" | "shared"`, and `apply_worktree_run`).
+
+Pilot benchmarks showed that encoding routing policy as rigid state-machine paperwork taxed every turn without improving success, while probabilistic Shadow runs consumed over 35% of total trial cost (`$7.23 / $20.32`), caused 34-minute drain timeouts on passing tasks, and introduced post-settlement regressions (`fix-code-vulnerability`). Moving *policy* (when to act inline vs offload context) to the frontier model while keeping *invariants* in the harness — non-recursive subagents, kernel read-only Research sandboxes, detached Git worktree isolation for parallel Execution runs, and runtime `toolCallId` / `git diff` verification — eliminates ceremony while enabling true parallel mutation without workspace contention.

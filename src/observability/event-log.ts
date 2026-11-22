@@ -1,7 +1,7 @@
 import { appendFile, mkdir, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
-export type ProductEventCategory = "task" | "packet" | "run" | "tool" | "shadow" | "memory" | "policy" | "lifecycle";
+export type ProductEventCategory = "task" | "packet" | "run" | "tool" | "memory" | "policy" | "lifecycle";
 
 export interface ProductEvent {
   id: string;

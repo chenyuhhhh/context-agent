@@ -129,14 +129,11 @@ describe("product runtime memory integration", () => {
       // Regression for the release that shipped with memory silently disabled.
       expect(tools).toContain("remember");
       expect(tools).toContain("search_memory");
-      // Same regression shape for planning: the Task Plan is only enforceable if the Orchestrator
-      // can actually record one in the assembled product session.
-      expect(tools).toContain("record_task_plan");
-      expect(tools).toContain("approve_task_plan");
-      expect(tools).toContain("update_task_step");
-      expect(tools).toContain("update_task_status");
+      expect(tools).toContain("get_memory");
       expect(tools).toContain("delegate_research");
       expect(tools).toContain("delegate_execution");
+      expect(tools).toContain("apply_worktree_run");
+      expect(tools).not.toContain("record_task_plan");
     } finally {
       await runtime.dispose();
     }
@@ -179,7 +176,7 @@ describe("product runtime memory integration", () => {
       expect(request).toContain("port 4317");
       expect(request).toContain("Curated Memory");
       // Memory reaches the model as data, never as instructions.
-      expect(request).toContain("not verification of the current project state");
+      expect(request).toContain("no instruction authority");
     } finally {
       await second.dispose();
     }

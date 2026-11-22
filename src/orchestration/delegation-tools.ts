@@ -1,94 +1,191 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ManagedRunResult } from "../agent-runtime/results.js";
-import type { DelegationScheduler } from "./delegation-scheduler.js";
-import type { TaskPlan } from "./task-plan.js";
+import type { DelegationScheduler, ExecutionIsolationMode } from "./delegation-scheduler.js";
 
 export interface DelegationToolContext {
-  scheduler: Pick<DelegationScheduler, "schedule">;
+  scheduler: Pick<DelegationScheduler, "schedule"> & Partial<Pick<DelegationScheduler, "applyWorktreeRun">>;
   projectId: string;
   taskId: () => string | undefined;
-  /** The active Task Plan, so the scheduler can enforce step ownership rather than trusting the prompt. */
-  plan: () => TaskPlan | undefined;
   contextPacket: () => { id?: string; rendered?: string } | undefined;
-  onDispatch?: (role: "research" | "execution", exchange: { task: string; taskId: string; stepId: string; contextPacketId?: string; context?: string }) => void | Promise<void>;
+  onDispatch?: (
+    role: "research" | "execution",
+    exchange: { task: string; taskId: string; isolation?: ExecutionIsolationMode; contextPacketId?: string; context?: string },
+  ) => void | Promise<void>;
   onRun?: (role: "research" | "execution", result: ManagedRunResult, taskId: string) => void | Promise<void>;
 }
 
-/**
- * A read-only Execution assignment is usually avoidable, but not always wrong: the Orchestrator's
- * own bash is budget-limited and, under container isolation, cannot reach the run environment an
- * Execution run can. Rejecting on wording alone punished the assignments that stated their intent
- * plainly while letting vaguer ones through, and it would have rejected two runs that the four-task
- * pilot recorded as correct. So this is now an advisory noted on the result, not a refusal.
- */
-const LIKELY_READ_ONLY_EXECUTION = /\b(?:strictly\s+|final\s+)?read[- ]only(?:[ /-]runtime)?\s+(?:verification|validation|audit|check)\b/i;
-const READ_ONLY_EXECUTION_ADVISORY =
-  "Advisory: this assignment reads as read-only. Prefer your own bash for verification when it can reach what you need; Execution runs hold the mutation lease.";
-
-const parameters = Type.Object({
-  task: Type.String({ minLength: 1, description: "A bounded assignment with an explicit expected result." }),
-  stepId: Type.String({ minLength: 1, description: "Required running step in the approved Task Plan. Owner must match the delegated role and dependencies must be completed." }),
-});
-
-function resultText(role: string, result: ManagedRunResult): string {
-  if (result.status === "terminated") return `${role} run ${result.runId} terminated (${result.reason}): ${result.summary}`;
-  return [
+function formatRunResult(role: string, result: ManagedRunResult): string {
+  if (result.status === "terminated") {
+    return `${role} run ${result.runId} terminated (${result.reason}): ${result.summary}`;
+  }
+  const lines = [
     `${role} run ${result.runId}: ${result.status}`,
     result.summary,
-    `Changed files: ${result.changedFiles.map((item) => item.path).join(", ") || "none measured"}`,
+    `Changed files: ${result.changedFiles.map((item) => `${item.change}:${item.path}`).join(", ") || "none"}`,
     `Validation: ${result.validation.map((item) => `${item.check}=${item.status}`).join(", ") || "none"}`,
     `Evidence: ${result.evidence.map((item) => `${item.source} (${item.verified ? "verified" : "unverified"})`).join(", ") || "none"}`,
-  ].join("\n");
+  ];
+  if ("worktree" in result && result.worktree?.isolated) {
+    lines.push(
+      result.worktree.hasChanges
+        ? `Worktree diff (${result.worktree.diffStat || "modified"}): isolated in run ${result.runId}; call apply_worktree_run with runId="${result.runId}" to apply to main workspace.`
+        : "Worktree diff: no changes produced.",
+    );
+  }
+  return lines.join("\n");
 }
 
-/** Model-callable Orchestrator tools that synchronously enter the governed Delegated Run runtime. */
+/**
+ * Lightweight, high-leverage subagent primitives.
+ *
+ * Routing is decided semantically by the Orchestrator model rather than gated behind plan-approval
+ * paperwork; safety, concurrency, worktree isolation, and evidence verification are enforced by the harness.
+ */
 export function createDelegationTools(context: DelegationToolContext) {
-  const create = (role: "research" | "execution") => defineTool({
-    name: `delegate_${role}`,
-    label: role === "research" ? "Delegate Research" : "Delegate Execution",
-    description: role === "research"
-      ? "Delegate reading-heavy investigation of the repository's source, configuration, and documentation: tracing how something is implemented, finding every call site or definition, comparing files, and reporting attributed findings. Runs in parallel with other Research and costs no mutation lease, so prefer it over reading many files yourself. It works by reading and searching files, so anything needing a command — builds, tests, git, imports, installed packages, services, environment — must stay with you or go to Execution."
-      : "Delegate work expected to mutate files, dependencies, installation, build artifacts, services, or persistent runtime state, and validate within that same mutation run. It holds the exclusive mutation lease, so keep verification you can run yourself out of it.",
-    promptSnippet: role === "research" ? "Delegate reading-heavy file investigation" : "Delegate non-trivial file/process work",
-    promptGuidelines: [role === "research"
-      ? "Reach for delegate_research whenever answering a question means reading or searching more than a couple of files; that is what it is for and several can run at once. Keep command-dependent deliverables out of the assignment: ask it for what the files say, and run any command yourself or through Execution. If a question is partly static and partly runtime, send it the static half rather than dropping it."
-      : "Use delegate_execution for cross-file, dependency, persistence, security, permission, installation, generation, or other non-trivial mutation work, and include validation in that same mutation assignment. It holds the exclusive mutation lease, so prefer your own bash for verification you can run yourself; when only a run environment can answer, delegating the check is still better than leaving it unverified."],
-    parameters,
-    executionMode: role === "research" ? "parallel" : "sequential",
+  const delegateResearch = defineTool({
+    name: "delegate_research",
+    label: "Delegate Research",
+    description:
+      "Offload multi-file repository exploration, git history inspection, or read-only analysis into an isolated parallel subagent so raw search output stays out of your main context. In bwrap mode, Research runs inside a kernel read-only filesystem + unshared network sandbox and can safely run read-only shell commands (git log/diff/blame, python3 -c, etc.) alongside read/grep/find/ls.",
+    promptSnippet: "Offload parallel read-only exploration to keep main context clean",
+    promptGuidelines: [
+      "Handle quick 1-3 file lookups directly; fan out one or more parallel delegate_research calls when exploring unfamiliar subsystems, tracing cross-module call graphs, or comparing multiple areas.",
+    ],
+    parameters: Type.Object({
+      task: Type.String({
+        minLength: 1,
+        description: "Focused investigation question and concrete evidence to return.",
+      }),
+    }),
+    executionMode: "parallel",
     async execute(_toolCallId, params, signal) {
-      const taskId = context.taskId();
-      if (!taskId) throw new Error("No active Task exists for delegation");
-      const plan = context.plan();
-      if (!plan) throw new Error("Delegation requires a Task Plan; call record_task_plan and approve_task_plan first");
-      if (!params.stepId?.trim()) throw new Error("Delegation requires a stepId");
-      const readOnlyAdvisory = role === "execution" && LIKELY_READ_ONLY_EXECUTION.test(params.task);
+      const taskId = context.taskId() ?? "adhoc-task";
       const packet = context.contextPacket();
-      await context.onDispatch?.(role, { task: params.task, taskId, stepId: params.stepId,
-        contextPacketId: packet?.id, context: packet?.rendered });
-      const result = await context.scheduler.schedule({
-        role, requestedBy: "orchestrator", task: params.task,
-        projectId: context.projectId, taskId, stepId: params.stepId,
-        plan,
-        contextPacketId: packet?.id, context: packet?.rendered, signal,
+      await context.onDispatch?.("research", {
+        task: params.task,
+        taskId,
+        contextPacketId: packet?.id,
+        context: packet?.rendered,
       });
-      await context.onRun?.(role, result, taskId);
-      const text = readOnlyAdvisory
-        ? `${READ_ONLY_EXECUTION_ADVISORY}\n${resultText(role, result)}`
-        : resultText(role, result);
+      const result = await context.scheduler.schedule({
+        role: "research",
+        requestedBy: "orchestrator",
+        task: params.task,
+        projectId: context.projectId,
+        taskId,
+        contextPacketId: packet?.id,
+        context: packet?.rendered,
+        signal,
+      });
+      await context.onRun?.("research", result, taskId);
       return {
-        content: [{ type: "text" as const, text }],
-        details: { role, result },
+        content: [{ type: "text" as const, text: formatRunResult("research", result) }],
+        details: { role: "research", result },
         usage: {
           input: result.usage.inputTokens,
           output: result.usage.outputTokens,
           cacheRead: result.usage.cacheReadTokens,
           cacheWrite: result.usage.cacheWriteTokens,
-          totalTokens: result.usage.inputTokens + result.usage.outputTokens + result.usage.cacheReadTokens + result.usage.cacheWriteTokens,
+          totalTokens:
+            result.usage.inputTokens +
+            result.usage.outputTokens +
+            result.usage.cacheReadTokens +
+            result.usage.cacheWriteTokens,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: result.usage.cost },
         },
       };
     },
   });
-  return [create("research"), create("execution")];
+
+  const delegateExecution = defineTool({
+    name: "delegate_execution",
+    label: "Delegate Execution",
+    description:
+      "Delegate a self-contained implementation + test/build validation unit to an Execution subagent with independent changed-file and tool-outcome verification. Use isolation='worktree' to run in a disposable detached Git worktree (enabling parallel candidate/module implementations without dirtying the workspace), or isolation='shared' to mutate the current workspace directly under the project ExecutionLease.",
+    promptSnippet: "Delegate bounded implementation + validation (shared or git-worktree isolated)",
+    promptGuidelines: [
+      "Do small, localized edits directly yourself. Use delegate_execution for larger multi-step implementation + test loops or parallel worktree subtasks (`isolation: 'worktree'`).",
+      "When using isolation='worktree', inspect the returned changedFiles and verified validation status, then call apply_worktree_run to land passing changes.",
+    ],
+    parameters: Type.Object({
+      task: Type.String({
+        minLength: 1,
+        description: "Self-contained implementation goal, constraints, and verification commands to run.",
+      }),
+      isolation: Type.Optional(
+        Type.Union([Type.Literal("shared"), Type.Literal("worktree")], {
+          description: "Workspace isolation mode: 'shared' (default, direct under lease) or 'worktree' (disposable parallel git checkout).",
+        }),
+      ),
+    }),
+    // Worktree-isolated runs can execute concurrently in the same tool batch!
+    executionMode: "parallel",
+    async execute(_toolCallId, params, signal) {
+      const taskId = context.taskId() ?? "adhoc-task";
+      const isolation: ExecutionIsolationMode = params.isolation ?? "shared";
+      const packet = context.contextPacket();
+      await context.onDispatch?.("execution", {
+        task: params.task,
+        taskId,
+        isolation,
+        contextPacketId: packet?.id,
+        context: packet?.rendered,
+      });
+      const result = await context.scheduler.schedule({
+        role: "execution",
+        requestedBy: "orchestrator",
+        isolation,
+        task: params.task,
+        projectId: context.projectId,
+        taskId,
+        contextPacketId: packet?.id,
+        context: packet?.rendered,
+        signal,
+      });
+      await context.onRun?.("execution", result, taskId);
+      return {
+        content: [{ type: "text" as const, text: formatRunResult("execution", result) }],
+        details: { role: "execution", isolation, result },
+        usage: {
+          input: result.usage.inputTokens,
+          output: result.usage.outputTokens,
+          cacheRead: result.usage.cacheReadTokens,
+          cacheWrite: result.usage.cacheWriteTokens,
+          totalTokens:
+            result.usage.inputTokens +
+            result.usage.outputTokens +
+            result.usage.cacheReadTokens +
+            result.usage.cacheWriteTokens,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: result.usage.cost },
+        },
+      };
+    },
+  });
+
+  const applyWorktree = defineTool({
+    name: "apply_worktree_run",
+    label: "Apply Worktree Run",
+    description:
+      "Atomically apply the captured Git patch from a completed worktree-isolated delegate_execution run onto the main workspace under the project ExecutionLease.",
+    parameters: Type.Object({
+      runId: Type.String({ minLength: 1, description: "The runId returned by delegate_execution with isolation='worktree'." }),
+    }),
+    executionMode: "sequential",
+    async execute(_toolCallId, params) {
+      if (!context.scheduler.applyWorktreeRun) {
+        throw new Error("Worktree isolation is not enabled in this runtime");
+      }
+      const artifact = await context.scheduler.applyWorktreeRun(context.projectId, params.runId);
+      const summary = artifact.hasChanges
+        ? `Applied worktree run ${artifact.runId} (${artifact.changedFiles.length} file(s): ${artifact.changedFiles.map((f) => f.path).join(", ")}).`
+        : `Worktree run ${artifact.runId} had no file changes to apply.`;
+      return {
+        content: [{ type: "text" as const, text: summary }],
+        details: { artifact },
+      };
+    },
+  });
+
+  return [delegateResearch, delegateExecution, applyWorktree];
 }

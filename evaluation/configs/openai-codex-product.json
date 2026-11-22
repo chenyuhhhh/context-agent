@@ -3,7 +3,5 @@
   "orchestrator": { "provider": "openai-codex", "modelId": "gpt-5.6-sol", "thinkingLevel": "high" },
   "research": { "provider": "openai-codex", "modelId": "gpt-5.6-luna", "thinkingLevel": "low" },
   "execution": { "provider": "openai-codex", "modelId": "gpt-5.6-sol", "thinkingLevel": "medium" },
-  "evidenceShadow": { "provider": "openai-codex", "modelId": "gpt-5.6-sol", "thinkingLevel": "low" },
-  "completionShadow": { "provider": "openai-codex", "modelId": "gpt-5.6-sol", "thinkingLevel": "low" },
   "memory": { "provider": "openai-codex", "modelId": "gpt-5.6-luna", "thinkingLevel": "low" }
 }

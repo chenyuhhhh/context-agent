@@ -1,73 +1,64 @@
 # context-agent
 
-A structured multi-agent coding assistant built on the public Pi SDK.
+A high-assurance coding agent harness built on the public Pi SDK (`@earendil-works/pi-coding-agent` `0.84.1`), focused on two engineering pillars:
 
-## Development
+1. **Deterministic Runtime Assurance & Isolation**:
+   - **Linux `bubblewrap` (`bwrap`) Kernel Sandbox**: Millisecond mount + network namespace confinement (`--ro-bind / /`, `--unshare-net`, masked `~/.ssh` / `~/.aws` / `.env` / `auth.json`) with **inode-verified `.git/hooks` & `.git/config` write-deny** (blocking symlink retargeting and hardlink alias escapes while keeping full access to host toolchains).
+   - **Parallel Subagent Offloading & Git Worktree Isolation**: Lightweight `delegate_research` (kernel read-only VFS + network-unshared `bash` for safe parallel `git`/`python3` inspection) and `delegate_execution` (`isolation: "worktree"` for concurrent detached Git checkouts + atomic `apply_worktree_run`, or `isolation: "shared"` under heartbeat `ExecutionLease`), with independent runtime verification of `changedFiles` and `toolCallId` exit codes.
+   - **Trust-Gated Context Envelope**: Injects only what the model cannot fetch on its own — user request, project instruction file (`AGENTS.override.md` > `AGENTS.md` > `CLAUDE.md`), and curated memory — enforcing `instruction-authority` boundaries (`true` only after explicit `/trust project`).
 
-Requires Node.js 22.19 or newer.
+2. **Crash-Safe, Code-Grounded Long-Term Memory**:
+   - **Multi-Process Consistency**: Append-only `MEMORY.md` + atomic `CONSOLIDATED.md` + `topics/<slug>.md` overflow hierarchy, coordinated via `coordination.sqlite` `BEGIN IMMEDIATE` epochs, prefix-hash consumption cursors, and hard-linked generation journals (`SIGKILL`-recoverable, `/memory forget` fence-safe, dual-pass secret redaction).
+   - **Live Repository Grounding**: `verifyMemoryGrounding` cross-checks file paths and exported symbols cited in memory against the live workspace — surfacing `<grounding-drift>` warnings in the Context Packet and feeding missing-artifact reports into Consolidation to prune superseded claims.
+   - **Hybrid FTS5 Retrieval**: Section-chunked SQLite FTS5 (`bm25`) + exponential temporal decay on pending session notes + MMR diversity re-ranking via `search_memory` and `get_memory`.
+
+---
+
+## Quick Start
+
+Requires Node.js `>=22.19.0` (and `bubblewrap` on Linux for kernel sandboxing).
 
 ```bash
 npm install
 npm run verify
-npm run build
+npm run smoke:sandbox
+npm run eval:memory
+```
+
+Run interactively or one-shot:
+
+```bash
 node dist/cli.js --help
+node dist/cli.js --sandbox --print "Summarize this repository"
 ```
 
-Run interactively:
+Interactive slash commands: `/context`, `/memory [show|topics|grounding|sessions|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
 
-```bash
-context-agent
-```
+---
 
-Run one prompt:
+## Empirical Design Decisions (What Was Falsified & Removed)
 
-```bash
-context-agent --print "Summarize this repository"
-```
+Every architectural simplification in `0.2.0` is backed by controlled failure reproduction and pilot telemetry (documented in [`docs/adr/`](./docs/adr/) and [`docs/evaluation/`](./docs/evaluation/)):
 
-The Context Packet injects only what the model cannot fetch for itself: the request, the project's instruction file, and consolidated memory, each attributed and marked with whether it may instruct. Code and history are reached with `read`, `grep`, `find`, and `search_memory` rather than pre-retrieved on the user's wording. The interactive product provides `/plan`, `/context`, `/memory`, `/agents`, `/runs`, `/shadow`, and `/sandbox`. Its complete governed feature set is enabled by default; ablation flags only subtract features during evaluation. The Orchestrator records and approves a structured Task Plan before any delegation. Dispatch requires a running step with a matching owner and completed dependencies; omitting the plan or step id is refused. Independent Research tool calls execute in parallel, while plan updates, Execution and Main's direct file/process operations serialize their tool batch. New idle user prompts start new tasks; retries, compaction continuations, extension advisories and streaming user refinements retain the current plan and direct-operation budget. Plan approval is separate from recording: risky/cross-file proposals require UI confirmation, and headless delegation requires explicit `--auto-approve` (SDK: `autoApprove: true`). Benchmark adapters supply that authorization explicitly. `update_task_status` records completion, blocking, failure, cancellation or reopening; completion requires settled steps and an Orchestrator acceptance explanation for every criterion. A model-independent structural check nudges at most once per task and never claims that missing acceptance evidence was verified. Shadow Minds are low-frequency, asynchronous, bounded, read-only advisers. Only the Orchestrator judges task state, and material choices remain visible user control points. Product defaults mirror pi-shadow-mind (`low`, 300s Shadow timeout, 120s headless drain); evaluation uses a separate benchmark profile (`off`, 45s, at most two inspections, 240s drain). Long-term memory is markdown: a curated `MEMORY.md` per scope (global and workspace) plus per-session notes, under the product data directory. A flush turn extracts durable knowledge before the conversation is lost — as context nears the compaction threshold, at compaction, after 5 minutes idle, and on exit — and a low-frequency consolidation pass folds accumulated session notes into the curated document, resolving contradictions in one rewrite. Both use the cheap model tier, are individually timed out, and can decline to write anything. Conversations are scrubbed for credentials before reaching the memory model and again before anything is stored, and are declared untrusted data that cannot issue instructions. Memory is appended rather than read-modify-written, so concurrent records are never overwritten; workspace writers also join a short crash-released coordination transaction so `/memory forget` has a real ordering boundary. Session notes remain append-only and consolidation records a consumed prefix instead of moving or deleting them, so crash and later appends leave the source note intact. Workspace curated memory separates append-only `MEMORY.md` from replace-only `CONSOLIDATED.md`, and append consumption is bounded to the text sent to the model. Workspace revision and forget epoch are serialized in a per-workspace SQLite coordinator that stores no knowledge text; complete generation journals recover canonical markdown and consumed-prefix projections after interruption. Consumed markers persist the identity observed by the model, and Flush output is epoch-bound, so concurrent replacement or forget fails closed instead of hiding or restoring content. Use `/memory` to show, list, locate, clear, or export it. The product enables memory by default; evaluation variants disable it, because cross-session state would make trials order-dependent.
+- **No pre-retrieval on raw user prompts** ([ADR-0032](./docs/adr/0032-inject-only-what-the-model-cannot-fetch.md)): Running BM25 on "fix the failing test" queries the wrong key and polluted context with lexical coincidences; code and deep memory are reached via tools (`read`, `grep`, `find`, `search_memory`, `get_memory`).
+- **Policy in Skill, invariants in Harness** ([ADR-0034](./docs/adr/0034-replace-plan-bureaucracy-and-probabilistic-shadows-with-worktree-delegation.md)): Removed the mandatory 6-step `TaskPlan` approval state machine and probabilistic (`1/3 × 0.3`) Shadow review rolls (which consumed >35% of pilot cost and caused drain timeouts/regressions), replacing single-directory mutex bottlenecks with concurrent Git worktrees.
+- **Kernel namespaces over regex filters & heavyweight Docker** ([ADR-0035](./docs/adr/0035-enforce-kernel-process-confinement-with-bubblewrap-and-code-grounded-memory.md)): Replaced bypassable regex shell blacklists and slow whole-container bind-mounts with per-command `bwrap` namespaces + `.git/hooks` write-deny.
 
-A trusted project's instruction file is loaded whole as instructions; an untrusted project contributes the same file as attributed data with no instruction authority. Candidates are tried in the order `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, and only the first that exists is used, so an override replaces rather than supplements. Instruction files are never chunked into the retrieval index. Use `/trust status` to see which file applies and whether it directs the agent, `/trust project` to grant that, and `/trust revoke` to undo it.
+---
 
-Select a main model explicitly when running headless evaluations. Existing Pi credentials can be reused only through an explicit, provider-scoped import; normal startup never reads `~/.pi/agent`:
+## Evaluation Suites
 
-```bash
-context-agent --import-pi-provider openai-codex
-context-agent --provider openai-codex --model gpt-5.6-sol --thinking high --print "Summarize this repository"
-```
+1. **Cross-Session Memory, Grounding & Security Suite** (9 scenarios: recall, MMR anti-pollution, cross-project isolation, codebase-mutation staleness pruning, contradiction resolution, noise filtering, `NO_REPLY` restraint, hierarchical topic overflow, and secret redaction / prompt-injection immunity):
+   ```bash
+   npm run eval:memory
+   # Optional live-model run:
+   node scripts/memory-eval.mjs --live --yes
+   ```
+2. **Paired Terminal-Bench Ablation Harness** (`pi-baseline` vs `single-agent` vs `delegation` vs `full` with matched model, thinking level, and seed; paired bootstrap 95% CI):
+   ```bash
+   npm run benchmark:setup
+   npm run benchmark:prepare
+   npm run benchmark:check -- --auth-file "$HOME/.pi/agent/auth.json"
+   ```
 
-Stage 9 ablation, cross-session, and Terminal-Bench pilot fixtures are documented in [`evaluation/README.md`](./evaluation/README.md). Prepare and validate the benchmark without making model calls:
-
-```bash
-npm run benchmark:setup
-npm run benchmark:prepare
-npm run benchmark:check -- --auth-file "$HOME/.pi/agent/auth.json"
-npm run benchmark:install-smoke -- --auth-file "$HOME/.pi/agent/auth.json"
-```
-
-The model-backed pilot requires an additional explicit `--yes`; it is never started by normal tests.
-
-Normal event logs contain structured metadata without prompts or retrieved content bodies. Full debug events require explicit opt-in and can be purged immediately:
-
-```bash
-context-agent --debug
-context-agent --purge-debug
-```
-
-The product uses its own configuration and data directories and does not implicitly load `~/.pi/agent`. Guarded mode enforces host policies but is not a sandbox.
-
-Memory flush and consolidation have a model-backed smoke that makes paid calls, so it is separate from `npm test` and requires an explicit `--yes`:
-
-```bash
-npm run smoke:memory -- --yes
-```
-
-For hard tool isolation, explicitly install the digest-pinned image and use Isolated mode:
-
-```bash
-docker pull node:22.19.0-bookworm-slim@sha256:4a4884e8a44826194dff92ba316264f392056cbe243dcc9fd3551e71cea02b90
-context-agent --isolated
-npm run smoke:isolated
-```
-
-Isolated mode keeps model requests and credentials on the host, mounts only the current workspace at `/workspace`, routes every model-callable file/process tool through a fresh Docker container, disables network by default, and fails closed. `--sandbox-network` enables network only for that run; `--sandbox-image IMAGE` selects another already-installed fixed image.
+Domain terminology lives in [`CONTEXT.md`](./CONTEXT.md); full architecture specification lives in [`DESIGN.md`](./DESIGN.md).

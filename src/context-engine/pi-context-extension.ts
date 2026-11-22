@@ -1,8 +1,14 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { formatGroundingNotice, verifyMemoryGrounding } from "../memory/grounding.js";
 import type { MemoryStore } from "../memory/memory-store.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import { gatherContext } from "./gather.js";
-import { ContextPacketBuilder, createContextCandidate, type ContextCandidate, type ContextPacket } from "./context-packet.js";
+import {
+  ContextPacketBuilder,
+  createContextCandidate,
+  type ContextCandidate,
+  type ContextPacket,
+} from "./context-packet.js";
 import { loadProjectInstructions } from "./project-instructions.js";
 
 export interface ProductContextRuntimeState {
@@ -13,113 +19,142 @@ export interface ProductContextRuntimeState {
 
 export interface ProductContextExtensionOptions {
   projectId: string;
-  /** Used only to persist packet audits. */
   store: RetrievalStore;
-  /** Curated memory documents injected verbatim; omit to disable memory in the packet. */
   memoryStore?: MemoryStore;
   contextWindow?: number;
   includeMemory?: boolean;
-  /** Workspace root used to load project instruction files. Defaults to `projectId`. */
   root?: string;
-  /**
-   * Whether the project's instruction file may direct the agent.
-   *
-   * Queried per turn rather than captured once, so granting or revoking trust applies to the running
-   * session instead of only the next one.
-   */
   trusted?: boolean | (() => boolean | Promise<boolean>);
   state?: ProductContextRuntimeState;
-  /** Product lifecycle owns task identity; standalone users may omit this. */
   currentTask?: () => { taskId?: string; query?: string };
   onPacket?: (packet: ContextPacket) => void;
 }
 
-/** Beyond this a document is summarized by section headings rather than injected whole. */
 const MAX_WHOLE_DOCUMENT_CHARS = 8_000;
-
-/**
- * Load curated memory documents.
- *
- * Curated memory is small and already consolidated, so it is normally injected whole: partial recall
- * of a merged document is more misleading than omitting it. A document that has outgrown the budget
- * is reduced to its section headings instead, which keeps per-turn cost bounded and tells the model
- * what exists so it can search for the rest.
- */
-async function loadCuratedMemory(store: MemoryStore, projectId: string): Promise<ContextCandidate[]> {
-  const candidates: ContextCandidate[] = [];
-  for (const scope of ["global", "workspace"] as const) {
-    const document = await store.readCuratedDocument(scope);
-    if (!document) continue;
-    const oversized = document.content.length > MAX_WHOLE_DOCUMENT_CHARS;
-    const content = oversized ? outline(document.content, store.memoryFile(scope)) : document.content;
-    candidates.push(createContextCandidate({
-      id: `memory:${scope}`, sourceType: "memory", sourceLocation: store.memoryFile(scope),
-      content, projectId, section: "Curated Memory", collectedAt: document.modifiedAt,
-    }));
-  }
-  return candidates;
-}
-
-/** A document with pathologically many headings must not defeat the size bound it triggered. */
 const MAX_OUTLINE_HEADINGS = 60;
 const MAX_OUTLINE_CHARS = 4_000;
 
-function outline(content: string, file: string): string {
+function outline(content: string, file: string, topics: readonly string[]): string {
   const all = content.split("\n").filter((line) => /^#{1,3}\s+/.test(line));
   const headings = all.slice(0, MAX_OUTLINE_HEADINGS).map((line) => line.slice(0, 120));
   const lines = [
-    `This memory document is too large to include in full. Its sections are listed below; read ${file} for the details.`,
+    `This memory document exceeds the inline budget. Its sections are listed below; call search_memory or get_memory (or read ${file}) for full details.`,
     ...headings,
   ];
-  if (all.length > headings.length) lines.push(`(${all.length - headings.length} further sections not listed.)`);
+  if (all.length > headings.length) {
+    lines.push(`(${all.length - headings.length} further sections not listed.)`);
+  }
+  if (topics.length > 0) {
+    lines.push(`Available topic files (use get_memory with topic): ${topics.join(", ")}`);
+  }
   const rendered = lines.join("\n");
   return rendered.length > MAX_OUTLINE_CHARS ? `${rendered.slice(0, MAX_OUTLINE_CHARS)}\n(outline truncated)` : rendered;
 }
 
-/** Product-owned Pi context hook. Packets are added to the request only and never appended to Session JSONL. */
+async function loadCuratedMemory(
+  store: MemoryStore,
+  projectId: string,
+  workspaceRoot: string,
+): Promise<ContextCandidate[]> {
+  const candidates: ContextCandidate[] = [];
+  const topics = (await store.listTopics()).map((item) => item.slug);
+  for (const scope of ["global", "workspace"] as const) {
+    const document = await store.readCuratedDocument(scope);
+    if (!document && (scope !== "workspace" || topics.length === 0)) continue;
+    const rawContent = document?.content ?? "";
+    const oversized = rawContent.length > MAX_WHOLE_DOCUMENT_CHARS;
+    let body = oversized ? outline(rawContent, store.memoryFile(scope), topics) : rawContent;
+    if (scope === "workspace" && topics.length > 0 && !oversized) {
+      body = body
+        ? `${body}\n\n<!-- Topic files available via search_memory / get_memory: ${topics.join(", ")} -->`
+        : `Topic files available via search_memory / get_memory: ${topics.join(", ")}`;
+    }
+    if (!body.trim()) continue;
+    const groundingWarning =
+      scope === "workspace" && rawContent.trim()
+        ? formatGroundingNotice(verifyMemoryGrounding(rawContent, workspaceRoot))
+        : undefined;
+    candidates.push(
+      createContextCandidate({
+        id: `memory:${scope}`,
+        sourceType: "memory",
+        sourceLocation: store.memoryFile(scope),
+        content: body,
+        projectId,
+        section: "Curated Memory",
+        collectedAt: document?.modifiedAt ?? new Date().toISOString(),
+        groundingWarning,
+      }),
+    );
+  }
+  return candidates;
+}
+
+/** Product-owned Pi context hook. Injects transient attributed Context Packets without bloating Session JSONL. */
 export function createProductContextExtension(options: ProductContextExtensionOptions): ExtensionFactory {
   return (pi) => {
     const builder = new ContextPacketBuilder(options.store);
+    const workspaceRoot = options.root ?? options.projectId;
     let query = "";
     let taskId = "";
     let sequence = 0;
     let instructions: ContextCandidate[] = [];
     let memories: ContextCandidate[] = [];
-    let instructionsLoaded = false;
+    let loaded = false;
+
+    const reloadSources = async (): Promise<void> => {
+      const trusted = typeof options.trusted === "function" ? await options.trusted() : options.trusted === true;
+      instructions = await loadProjectInstructions({
+        root: workspaceRoot,
+        projectId: options.projectId,
+        trusted,
+      });
+      memories =
+        options.includeMemory === false || !options.memoryStore
+          ? []
+          : await loadCuratedMemory(options.memoryStore, options.projectId, workspaceRoot);
+      loaded = true;
+    };
 
     pi.on("input", async (event) => {
       if (event.source === "extension" || event.streamingBehavior) return;
       const current = options.currentTask?.();
       query = current?.query ?? event.text;
-      const trusted = typeof options.trusted === "function" ? await options.trusted() : options.trusted === true;
-      instructions = await loadProjectInstructions({
-        root: options.root ?? options.projectId, projectId: options.projectId, trusted,
-      });
-      memories = options.includeMemory === false || !options.memoryStore
-        ? []
-        : await loadCuratedMemory(options.memoryStore, options.projectId);
-      instructionsLoaded = true;
       taskId = current?.taskId ?? `task-${++sequence}`;
-      if (options.state) { options.state.query = query; options.state.taskId = taskId; options.state.packet = undefined; }
+      await reloadSources();
+      if (options.state) {
+        options.state.query = query;
+        options.state.taskId = taskId;
+        options.state.packet = undefined;
+      }
       builder.invalidate();
     });
 
     pi.on("tool_execution_end", (event) => {
-      // The packet holds no retrieved code, so a workspace change only invalidates the cached packet
-      // rather than requiring an index rebuild.
-      if (!["edit", "write", "bash"].includes(event.toolName)) return;
+      if (!["edit", "write", "bash", "remember", "apply_worktree_run"].includes(event.toolName)) return;
+      // Workspace or memory changed: re-verify grounding on the next model turn.
+      loaded = false;
       builder.invalidate();
     });
 
-    pi.on("context", (event) => {
-      if (!query || !taskId || !instructionsLoaded) return;
+    pi.on("context", async (event) => {
+      if (!query || !taskId) return;
+      if (!loaded) await reloadSources();
       const task = createContextCandidate({
-        id: `${taskId}:user`, sourceType: "current-user", sourceLocation: "current user request",
-        content: query, projectId: options.projectId, taskId, section: "Task",
+        id: `${taskId}:user`,
+        sourceType: "current-user",
+        sourceLocation: "current user request",
+        content: query,
+        projectId: options.projectId,
+        taskId,
+        section: "Task",
       });
       const candidates = gatherContext({ current: [task, ...instructions, ...memories] });
       const packet = builder.build({
-        projectId: options.projectId, taskId, role: "orchestrator", query, candidates,
+        projectId: options.projectId,
+        taskId,
+        role: "orchestrator",
+        candidates,
         budget: { contextWindow: options.contextWindow ?? 128_000 },
       });
       if (options.state) options.state.packet = packet;

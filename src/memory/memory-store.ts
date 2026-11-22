@@ -62,6 +62,26 @@ function sessionStemFor(sessionId: string): string {
   return `${readable}-${digest}`;
 }
 
+export interface TopicDocument {
+  slug: string;
+  file: string;
+  content: string;
+  mtimeMs: number;
+}
+
+function sanitizeTopicSlug(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (!slug || slug === "." || slug === "..") {
+    throw new Error(`Invalid memory topic slug: ${raw}`);
+  }
+  return slug;
+}
+
 /** One atomic consolidation outcome: what to write, what to keep, and what to drop. */
 export interface ConsolidationCommit {
   now: number;
@@ -69,6 +89,8 @@ export interface ConsolidationCommit {
   epoch?: number;
   /** New curated document, guarded by the exact head observed before the model call. */
   memory?: { content: string; expectedHash: string; expectedRevision: number };
+  /** Optional hierarchical topic files (`topics/<slug>.md`) published atomically with `memory`. */
+  topics?: Record<string, string>;
   /** Absolute range of the append log this consolidation read, and a hash of exactly that text. */
   foldedAppendsThrough?: number;
   foldedAppendsFrom?: number;
@@ -130,6 +152,7 @@ interface GenerationRecord {
   epoch: number;
   baseHash: string;
   content: string;
+  topics?: Record<string, string>;
   consumedTo: Record<string, number>;
   consumedPrefixHashes: Record<string, string>;
   declineStems: string[];
@@ -179,6 +202,8 @@ export class MemoryStore {
   get globalDir(): string { return this.#root; }
   get workspaceDir(): string { return path.join(this.#root, workspaceKey(this.projectId)); }
   get sessionsDir(): string { return path.join(this.workspaceDir, "sessions"); }
+  get topicsDir(): string { return path.join(this.workspaceDir, "topics"); }
+  get searchIndexFile(): string { return path.join(this.workspaceDir, "memory-search.sqlite"); }
 
   /** Where appends land. Only ever appended to, never replaced. */
   memoryFile(scope: MemoryScope): string {
@@ -284,11 +309,17 @@ export class MemoryStore {
     const targetHash = contentHash(record.content);
     if (contentHash(current) === record.baseHash) {
       await writeFileAtomic(this.consolidatedFile, `${record.content.trim()}\n`);
+      if (record.topics !== undefined) {
+        await this.#replaceTopics(record.topics);
+      }
     } else if (contentHash(current) !== targetHash) {
       // A manual edit landed after the journal was published. Preserve it and leave all source
       // ranges pending, but advance past this journal so it cannot wedge every later recovery.
       this.#setMeta(database, "revision", record.revision);
       return false;
+    } else if (record.topics !== undefined) {
+      // Crash recovery after CONSOLIDATED.md was written but before topics/ finished updating.
+      await this.#replaceTopics(record.topics);
     }
 
     if (record.appendsTo !== undefined && record.appendsPrefixHash) {
@@ -475,6 +506,10 @@ export class MemoryStore {
       // successful erase while readable content remains.
       await rm(this.memoryFile(scope), { force: true });
       await rm(this.consolidatedFile, { force: true });
+      await rm(this.topicsDir, { recursive: true, force: true });
+      await rm(this.searchIndexFile, { force: true });
+      await rm(`${this.searchIndexFile}-wal`, { force: true });
+      await rm(`${this.searchIndexFile}-shm`, { force: true });
       await rm(this.generationsDir, { recursive: true, force: true });
       await rm(this.sessionsDir, { recursive: true, force: true });
       await rm(this.consumedDir, { recursive: true, force: true });
@@ -659,6 +694,13 @@ export class MemoryStore {
         }
 
         if (commit.memory) {
+          const normalizedTopics = commit.topics
+            ? Object.fromEntries(
+                Object.entries(commit.topics)
+                  .filter(([, body]) => body.trim().length > 0)
+                  .map(([slug, body]) => [sanitizeTopicSlug(slug), body.trim()]),
+              )
+            : undefined;
           const record: GenerationRecord = {
             version: 1,
             revision: revision + 1,
@@ -666,6 +708,7 @@ export class MemoryStore {
             epoch,
             baseHash: commit.memory.expectedHash,
             content: commit.memory.content.trim(),
+            ...(normalizedTopics ? { topics: normalizedTopics } : {}),
             consumedTo: commit.consumedTo ?? {},
             consumedPrefixHashes: prefixHashes,
             declineStems: commit.declineStems ?? [],
@@ -841,6 +884,63 @@ export class MemoryStore {
   async removeSessionNotes(stems: readonly string[]): Promise<void> {
     for (const stem of stems) {
       await rm(path.join(this.sessionsDir, `${stem}.md`), { force: true });
+    }
+  }
+
+  async #replaceTopics(topics: Readonly<Record<string, string>>): Promise<void> {
+    await mkdir(this.topicsDir, { recursive: true, mode: 0o700 });
+    const keep = new Set<string>();
+    for (const [rawSlug, content] of Object.entries(topics)) {
+      const slug = sanitizeTopicSlug(rawSlug);
+      keep.add(`${slug}.md`);
+      await writeFileAtomic(path.join(this.topicsDir, `${slug}.md`), `${content.trim()}\n`);
+    }
+    const existing = await readdir(this.topicsDir).catch(() => [] as string[]);
+    for (const entry of existing) {
+      if (entry.endsWith(".md") && !keep.has(entry)) {
+        await rm(path.join(this.topicsDir, entry), { force: true }).catch(() => {});
+      }
+    }
+  }
+
+  async listTopics(): Promise<TopicDocument[]> {
+    await this.recoverGenerations();
+    let entries: string[];
+    try {
+      entries = await readdir(this.topicsDir);
+    } catch {
+      return [];
+    }
+    const topics: TopicDocument[] = [];
+    for (const entry of entries) {
+      if (!entry.endsWith(".md")) continue;
+      const file = path.join(this.topicsDir, entry);
+      try {
+        const [info, raw] = await Promise.all([stat(file), readFile(file, "utf8")]);
+        if (!info.isFile() || !raw.trim()) continue;
+        topics.push({
+          slug: entry.slice(0, -3),
+          file,
+          content: raw.trim(),
+          mtimeMs: info.mtimeMs,
+        });
+      } catch {
+        continue;
+      }
+    }
+    return topics.sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  async readTopic(rawSlug: string): Promise<TopicDocument | undefined> {
+    await this.recoverGenerations();
+    const slug = sanitizeTopicSlug(rawSlug);
+    const file = path.join(this.topicsDir, `${slug}.md`);
+    try {
+      const [info, raw] = await Promise.all([stat(file), readFile(file, "utf8")]);
+      if (!info.isFile() || !raw.trim()) return undefined;
+      return { slug, file, content: raw.trim(), mtimeMs: info.mtimeMs };
+    } catch {
+      return undefined;
     }
   }
 }
