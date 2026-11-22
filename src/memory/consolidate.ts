@@ -17,7 +17,7 @@ export const CONSOLIDATION_SYSTEM_PROMPT = `You are performing a reflective cons
 You will receive recent session logs, optional existing memory, and an optional Workspace Grounding Verification report showing whether file paths and symbols cited in prior notes still exist in the live repository. Your job:
 
 1. **Merge** related information into coherent topic summaries
-2. **Resolve contradictions & prune stale code claims** — when a later session contradicts an earlier one, keep the later account and drop the earlier. When the Workspace Grounding Verification report marks a cited file path or symbol as MISSING from the current repository, drop or explicitly supersede outdated claims built on that removed artifact
+2. **Resolve contradictions & prune ungrounded code claims** — when a later session contradicts an earlier one, keep ONLY the later account and drop the superseded fact completely (do not write "migrated from X" history). When the Workspace Grounding Verification report lists a file path or symbol under Missing paths / Missing symbols, DELETE every claim that depends on that missing file or symbol and never cite missing paths in your output
 3. **Convert** relative dates ("yesterday", "last week") to absolute dates
 4. **Discard** ephemeral details:
    - Greetings, meta-commentary, tool output noise
@@ -30,7 +30,7 @@ You will receive recent session logs, optional existing memory, and an optional 
 7. **Ground details** — use stable repo-relative paths for project structure. Copy exact identifiers and numerical values only when they appear verbatim in the input; omit unsupported details
 8. **Mark uncertainty** — when sessions disagree and neither is clearly later, keep both and say they conflict rather than silently choosing one
 
-Respond with a single markdown document using ## headers to separate topics. Each topic must be self-contained and useful to a future session.
+Respond with a single markdown document using ## headers to separate topics. Each topic must be self-contained and useful to a future session. When the merged knowledge spans 3 or more distinct subsystems with detailed rules, keep the first "## Overview" section concise and place "<!-- topic: <kebab-slug> -->" immediately below each deep subsystem "## <Heading>" so detailed subsystem sections can be indexed into topics/<slug>.md for on-demand lookup.
 
 If the session logs contain nothing worth persisting, respond with NO_REPLY.
 
