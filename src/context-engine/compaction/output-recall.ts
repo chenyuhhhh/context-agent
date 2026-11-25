@@ -22,7 +22,10 @@ export const DEFAULT_GREP_FALLTHROUGH_MAX_OUTPUTS = 3;
 export const DEFAULT_GREP_FALLTHROUGH_MAX_MATCHES_PER_OUTPUT = 3;
 export const DEFAULT_GREP_FALLTHROUGH_MAX_CHARS = 800;
 export const DEFAULT_GREP_FALLTHROUGH_MAX_SCAN_CHARS = 500_000;
-export const DEFAULT_GREP_FALLTHROUGH_MAX_SCAN_MS = 50;
+// Wall-clock budget for one fall-through scan. It exists to bound a pathological regular
+// expression, not to race ordinary scans: at 50 ms a plain literal search was skipped whenever the
+// machine was busy, which silently turned the feature off.
+export const DEFAULT_GREP_FALLTHROUGH_MAX_SCAN_MS = 250;
 
 const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
 const GREP_FALLTHROUGH_VM_SCRIPT = new vm.Script(
