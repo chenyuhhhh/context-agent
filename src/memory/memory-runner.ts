@@ -13,9 +13,27 @@ import { classifyProviderError } from "./provider-errors.js";
 
 export const DEFAULT_MEMORY_THINKING_LEVEL: ThinkingLevel = "low";
 
-/** True when Pi's thinking-level map for `model` supports `level` directly (without clamping). */
-export function modelSupportsThinkingLevel(model: Model<Api>, level: ThinkingLevel): boolean {
-  return getSupportedThinkingLevels(model).includes(level);
+const THINKING_LEVEL_ORDER: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * The level a memory call actually asks the SDK for: `requested` when the model supports it,
+ * otherwise the highest supported level below it, and only if there is none the lowest supported
+ * level above it. Pi's own clamp rounds an unsupported level UP first, which would silently turn a
+ * cheap `low` or `medium` memory call into a `high` one on models that lack those levels.
+ */
+export function clampThinkingLevelDown(model: Model<Api>, requested: ThinkingLevel): ThinkingLevel {
+  const supported = getSupportedThinkingLevels(model);
+  if (supported.includes(requested)) return requested;
+  const index = THINKING_LEVEL_ORDER.indexOf(requested);
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const candidate = THINKING_LEVEL_ORDER[i]!;
+    if (supported.includes(candidate)) return candidate;
+  }
+  for (let i = index + 1; i < THINKING_LEVEL_ORDER.length; i += 1) {
+    const candidate = THINKING_LEVEL_ORDER[i]!;
+    if (supported.includes(candidate)) return candidate;
+  }
+  return requested;
 }
 
 export interface MemoryModelBinding {
@@ -48,11 +66,6 @@ export interface MemoryCompleteOptions {
   retry?: MemoryRunnerRetryOptions;
   /** Optional per-call thinking level override (e.g. ledger extraction default `"medium"`). */
   thinkingLevel?: ThinkingLevel;
-  /**
-   * When true, apply `thinkingLevel` only if the resolved model supports that level directly
-   * (avoiding upward clamping via Pi's `clampThinkingLevel`); otherwise fall back to the binding's level.
-   */
-  requireThinkingLevelSupport?: boolean;
   /**
    * Optional caller-owned usage sink updated with cumulative usage and attempt count as each
    * attempt produces assistant messages or finishes (including failed, timed-out, or aborted
@@ -320,7 +333,6 @@ export class MemoryRunner {
               }
             : undefined,
           completeOptions?.thinkingLevel,
-          completeOptions?.requireThinkingLevelSupport,
         );
         totalUsage = addUsage(totalUsage, result.usage);
         onUsage?.({ ...totalUsage }, attempt);
@@ -388,7 +400,6 @@ export class MemoryRunner {
     requestedTimeoutMs?: number,
     onAttemptUsage?: (usage: UsageSummary) => void,
     thinkingLevelOverride?: ThinkingLevel,
-    requireThinkingLevelSupport?: boolean,
   ): Promise<MemoryCompletion> {
     if (signal?.aborted) {
       throw new MemoryRunnerCancelledError("Memory model call was cancelled before it started", { ...EMPTY_USAGE }, 0);
@@ -419,13 +430,12 @@ export class MemoryRunner {
       );
     }
 
-    const effectiveOverride =
-      thinkingLevelOverride !== undefined &&
-      (!requireThinkingLevelSupport || modelSupportsThinkingLevel(model, thinkingLevelOverride))
-        ? thinkingLevelOverride
-        : undefined;
-    const requestedThinkingLevel: ThinkingLevel =
-      effectiveOverride ?? binding.thinkingLevel ?? DEFAULT_MEMORY_THINKING_LEVEL;
+    // Decided per attempt against the model this attempt really uses, so a model switch or a
+    // catalog refresh between attempts cannot leave a stale decision behind.
+    const requestedThinkingLevel = clampThinkingLevelDown(
+      model,
+      thinkingLevelOverride ?? binding.thinkingLevel ?? DEFAULT_MEMORY_THINKING_LEVEL,
+    );
 
     const { session } = await createAgentSession({
       cwd: this.options.cwd,

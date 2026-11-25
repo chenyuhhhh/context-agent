@@ -54,7 +54,6 @@ import {
 import {
   LEDGER_EXTRACTION_RETRY,
   MemoryRunner,
-  modelSupportsThinkingLevel,
   type MemoryModelBinding,
 } from "../memory/memory-runner.js";
 import { MemoryStore } from "../memory/memory-store.js";
@@ -627,19 +626,12 @@ export async function createProductRuntime(
         let thinkingLevelOverride: ThinkingLevel | undefined;
         if (purpose === "ledger_extraction") {
           const resolved = await memoryModelResolver.resolve();
-          if (
-            !resolved.thinkingLevelExplicit &&
-            resolved.model &&
-            modelSupportsThinkingLevel(resolved.model, "medium")
-          ) {
-            thinkingLevelOverride = "medium";
-          }
+          // The runner clamps this downward per attempt for models without a `medium` level.
+          if (!resolved.thinkingLevelExplicit) thinkingLevelOverride = "medium";
         }
         return await memoryRunner.complete(systemPrompt, userMessage, signal, timeoutMs, {
           retry: LEDGER_EXTRACTION_RETRY,
-          ...(thinkingLevelOverride
-            ? { thinkingLevel: thinkingLevelOverride, requireThinkingLevelSupport: true }
-            : {}),
+          ...(thinkingLevelOverride ? { thinkingLevel: thinkingLevelOverride } : {}),
           ...(driverOptions?.onUsage ? { onUsage: driverOptions.onUsage } : {}),
         });
       } finally {
