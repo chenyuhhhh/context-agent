@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-11-22（阶段 26 v0.2 架构收敛：Bubblewrap 内核沙箱、Git Worktree 并行委派与代码接地分层记忆）
+> 最后更新：2026-11-25（阶段 27：沙箱/Safe-Git 纵深收口、会话内压缩观察账本 Compaction Ledger 与受控压力评测）
 > 依据：[DESIGN.md](./DESIGN.md) v0.2 基线。
 
 ## 总体状态
 
-**阶段 1–26 已完成**。v0.2 已完成做减法与核心能力升级：移除强制 6 步打卡 `TaskPlan` 状态机、随机概率 `Shadow` 旁路、正则命令拦截与笨重 Docker 容器后端；升级为 Linux `bubblewrap` (`bwrap`) 内核挂载/断网沙箱与 `.git/hooks` 写保护、基于独立 `git worktree` 的并行隔离委派原语、实时工作区路径/符号接地校准（Memory Grounding）、`CONSOLIDATED.md` + `topics/*.md` 分层溢出记忆与 SQLite FTS5 (`bm25` + 时间衰减 + MMR) 混合检索，并通过 `openai-codex/gpt-5.6-luna` 9/9 真模型跨会话基准。
+**阶段 1–27 已完成**。在 v0.2 架构收敛基础上，进一步完成全链路纵深防御与压缩边界状态保留升级：统一 `bwrap` 沙箱、宿主 `GuardedToolPolicy`、`safe-git`（`GIT_CONFIG_COUNT` 全配置中和 + `worktree add --no-checkout`）与 `validateWorktreePatch` 的 Git/敏感路径保护画像；默认上线会话内观察账本（Compaction Ledger v2）+ `recall_output` + `grep` 零命中回退，在未接触独立保留集 `holdout2`（36 组双臂交替试验，9 簇）上将严格发现保留率从 **21% 提升至 72%（+51.6 pp，$p = 0.0039$）**；并通过 `N=20` 代码接地归并配对消融（过期引用泄漏率 **80.0% -> 0.0%**）与 **44 个测试文件 / 628 项 Hermetic 回归测试**。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -35,6 +35,7 @@
 | 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
 | 25 | 委派路由接线修复：Task Plan 接入、任务生命周期、审批与派发校验闭环 | ⤳ 已被阶段 26 精简取代 |
 | 26 | v0.2 架构收敛：bwrap 内核沙箱、Git Worktree 并行委派、代码接地分层记忆与 9/9 实测 | ✅ 已完成 |
+| 27 | 沙箱/Safe-Git 纵深加固、会话内 Compaction Ledger + 输出回溯、受控消融与强制压缩压力基准 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -1021,6 +1022,26 @@ npm run verify                             13 个测试文件、130 个测试通
 npm run smoke:sandbox                      bubblewrap 0.9.0 冒烟通过
 node scripts/memory-eval.mjs --live --yes  9/9 (100.0%), $0.002450
 npm run benchmark:prepare && check         Harbor 0.21.0 打包与配对配置校验通过
+```
+
+## 阶段 27：沙箱/Safe-Git 纵深收口、会话内压缩账本与受控压力评测
+
+**状态：已完成**
+
+围绕安全边界一致性与长会话压缩失忆问题完成深水区加固与实证闭环（详见 [ADR-0036](./docs/adr/0036-preserve-compacted-session-state-with-in-session-ledger-and-output-recall.md)）：
+
+- **统一安全与敏感路径策略底座**：新增 [`safe-git.ts`](./src/tool-policy/safe-git.ts)（强制 `git >= 2.31`、清空继承 `GIT_*`、拒绝前置全局参数、通过 `GIT_CONFIG_COUNT/KEY/VALUE` 中和钩子/外部驱动/GPG 签名器，要求 `worktree add --no-checkout` 后在新建 worktree 内中和检出）、[`git-protection.ts`](./src/tool-policy/git-protection.ts)（全树 `.git` 条目、子模块、`core.hooksPath` / `core.attributesFile` / `[includeIf]` 跨软链解析与 `O_NOFOLLOW | O_NONBLOCK` 非阻塞读取）及 [`sensitive-paths.ts`](./src/tool-policy/sensitive-paths.ts)（共享工作区扫描、256 KiB 私钥前缀嗅探与 `(dev, ino)` 硬链接追踪），并在 [`WorktreeManager`](./src/orchestration/worktree-manager.ts) 落地整包补丁审计 `validateWorktreePatch`；
+- **会话内压缩观察账本（Compaction Ledger）与双通道输出回溯**：新增 [`src/context-engine/compaction/`](./src/context-engine/compaction/)，在会话压缩时以 `medium` 思考等级抽取结构化环境观察并索引 `>1,500` 字符临时工具输出，提供 `recall_output(query=...)` 全局检索与非单文件 `grep` 零命中自动回退（`250 ms` `vm.Script` 预算 + 脱敏 + `data-untrusted="true"` 标记）；修复 `MemoryRunner` 逐次思考等级向下钳制（`clampThinkingLevelDown`）与超时单调计费汇总；
+- **受控配对消融与强制压缩压力评测体系**：完成 `N=20` 组代码接地归并真机配对消融（[`memory-grounding-ablation.md`](./docs/evaluation/memory-grounding-ablation.md)，过期引用泄漏率 **80.0% -> 0.0%**，成本净降 **8.1%**），并建成覆盖 `dev` / `test` / `holdout2` / `holdout3` 的 30 轮强制压缩压力测试、离线抽取召回与 `rejudge` 框架（[`compaction-probe.ts`](./src/evaluation/compaction-probe.ts)、[`compaction-stress.ts`](./src/evaluation/compaction-stress.ts)、[`extraction-recall.ts`](./src/evaluation/extraction-recall.ts)），在 `holdout2` 达成 **21% -> 72%（+51.6 pp，$p = 0.0039$）** 严格发现保留率与 `90.7%` 稳定缓存份额；
+- **Hermetic 测试防线**：新增 [`setup-hermetic.ts`](./test/setup-hermetic.ts)，单测启动自动清空 60+ 模型凭据环境变量并阻断非回环网络请求。
+
+验证记录：
+
+```text
+npm run typecheck                                        通过
+npm test                                                 44 个测试文件、628 个测试通过
+node scripts/grounding-ablation.mjs --trials 5 --live    80.0% -> 0.0% 过期泄漏率 ($0.010908)
+compaction-stress holdout2 (36 trials, 9 clusters)       21% -> 72% (+51.6 pp, p = 0.0039)
 ```
 
 ## 下一步

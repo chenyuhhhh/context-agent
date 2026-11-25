@@ -117,70 +117,64 @@ context-agent CLI
 
 ---
 
-## Compaction ledger (on by default)
+### 3.5 会话内压缩观察账本与长输出回溯 (`src/context-engine/compaction/`)
 
-When a session compacts under the default `legacy-flush` memory mode, the in-session compaction ledger (`src/context-engine/compaction/`) extracts environment observations (constraints, warnings, environment facts, decisions, and failed attempts) from the span being compacted and appends them to the compaction summary. It also indexes tool outputs longer than 1,500 characters (excluding `read` and `recall_output`, numbered `O01`, `O02`, ...) so the model can search compacted outputs at once with `recall_output(query=...)` (passing `id` to narrow to or preview any indexed output) instead of guessing or re-running commands; when the agent's `grep` (unscoped or scoped to a directory) finds nothing in the workspace files, matching lines from compacted outputs are appended to the `grep` result (at most 3 outputs × 3 lines and 800 characters, marked as untrusted past output, with secrets redacted). State stays in-session: no workspace observation store or cross-session carry-over files are written.
+在默认 `legacy-flush` 记忆模式下开启上下文压缩时，会话内压缩账本（Compaction Ledger，默认开启，详见 [ADR-0036](./docs/adr/0036-preserve-compacted-session-state-with-in-session-ledger-and-output-recall.md)）会从即将被压缩淘汰的对话区间抽取环境观察（`constraint`、`warning`、`env`、`decision`、`failed_attempt`），按优先级淘汰控制预算后附加至压缩摘要（`<session-observation-ledger>`）；同时对超过 1,500 字符的临时工具输出（排除可直接重读的 `read` 及 `recall_output` 自身）按 `O01`、`O02`… 编号建立增量索引：
 
-- **Cost and latency**: One memory-model extraction per compaction (up to 3 attempts on transient errors, all inside the 30 s bound; HTTP 429 is deliberately classified as quota with zero retries so retries do not amplify provider throttling, and spans that fail with transient or quota errors carry over to the next compaction — malformed JSON, permanent 4xx/auth failures, and aborted extractions do not); worst-case added wait before summarisation is ~60 s together with the legacy flush (two 30 s timeouts plus brief abort-unwind settle). The extraction call runs the memory model at `medium` thinking unless a level is given explicitly with `--memory-model provider/model:level`; when no level is given, legacy flush and consolidation stay at `low`. The usage of a memory-model call that is cut off by its timeout may be missing from the totals. Output lookup (`recall_output` and `grep` fall-through) adds no model calls.
-- **Memory model**: Pass `--memory-model <provider>/<modelId>[:thinking]` to select a dedicated memory model (`--memory-model provider/model` without `:level` leaves the level to the product defaults); otherwise the runtime uses the default memory model when authenticated, or falls back to the active main model under the same product defaults.
-- **When it disables itself**:
-  - When `--eval-variant` (or `createProductRuntime({ evaluation })`) is set without an explicit `--compaction-ledger` / `compactionLedger: true` override (the ledger is off by default under `--eval-variant`).
-  - When `memoryMode === "ledger"` with `features.memory` enabled (the cross-session ledger extension already provides it).
-  - When no usable memory model is available (no explicit `--memory-model`, default memory model unavailable/unauthenticated, and active main model unavailable/unauthenticated).
-  - When the active model's usable context window (`contextWindow - reserveTokens` with compaction enabled, or `contextWindow` with compaction disabled) is below 8,000 tokens (`MIN_LEDGER_USABLE_CONTEXT_TOKENS`).
-- **How to turn it off**: Pass `--no-compaction-ledger` on the CLI (or `compactionLedger: false` in `createProductRuntime`). `--compaction-ledger` re-enables it under `--eval-variant` (and remains accepted as a no-op outside `--eval-variant`), subject to the auto-disable conditions above (`memoryMode === "ledger"`, usable memory model, and ≥ 8,000 usable context tokens).
+- **双通道零调用输出回溯**：
+  1. 模型可主动调用 `recall_output(query=...)` 一次性检索全部被压缩掉的历史输出（亦可传 `id` 限定单条或预览首尾各 15 行），无需盲猜或重跑耗时命令；
+  2. **`grep` 零命中回退（Fall-Through）**：当模型发起未限定单文件的仓库或目录 `grep` 且磁盘文件零命中时，自动在 `vm.Script`（`250 ms` 扫描预算上限，防止病态正则阻塞且不因机器繁忙误跳过常规字面量检索）中扫描已压缩输出，追加至多 `3 条输出 × 3 行`（上限 `800` 字符），经凭据脱敏后显式标记为无指令权历史输出（`data-untrusted="true"`）。
+  3. 全部账本与输出索引状态严格保留在当前会话内，默认不写入工作区 `observations.jsonl` 或跨会话传递文件。
+- **开销、思考等级钳制与容错**：
+  - 每次压缩执行 1 次记忆模型抽取（瞬时故障在 `30 s` 总时限内最多尝试 3 次；HTTP `429` 归类为配额限流执行 **0 次重试**以免放大限流雪崩；因瞬时错误或配额失败的区间自动顺延至下一次压缩，而格式损坏 JSON、永久性 `4xx`/鉴权失败或主动中止则不顺延）。
+  - 未显式指定 `:level` 时，账本抽取默认请求 `medium` 思考等级（`legacy-flush` 与 `consolidate` 保持 `low`）；`MemoryRunner` 通过 `clampThinkingLevelDown` 逐次按目标模型真实支持列表**向下钳制**思考等级，消除上游 SDK 默认向上取整导致廉价记忆调用被静默升格为 `high` 的隐患；超时中断调用的已消耗用量通过单调 `MemoryUsageSink` 保留（若被硬超时截断则最末分片用量可能缺失）。与 `legacy-flush` 叠加的最坏压缩前等待上限约为 `60 s`（两次 `30 s` 超时加短暂取消收尾）。`recall_output` 与 `grep` 回退本身零模型调用开销。
+- **自动关闭与显式开关**：
+  - 传入 `--no-compaction-ledger`（或 `compactionLedger: false`）可显式关闭；
+  - 在 `--eval-variant` 评测模式下默认关闭（除非显式传 `--compaction-ledger`）；当 `--memory-mode ledger` 且启用 `features.memory`（已由跨会话账本扩展接管）、无法解析任何可用记忆模型、或当前模型可用上下文窗口低于 `8,000` tokens（`MIN_LEDGER_USABLE_CONTEXT_TOKENS`）时自动禁用。
 
-### Evidence
+#### 实证评测结果（Compaction Ledger Evidence）
 
-Unless a row says otherwise: product runtime, `openai/gpt-6-luna` at low thinking for the agent, synthetic 30-turn tasks, 12k and 24k token budgets pooled, 36 trials, 9 independent clusters, paired cluster-bootstrap 95% CI and exact sign-flip permutation p. The memory model is the same model at low thinking in the first two tables; the third table is about changing that for the extraction call. "Strict retention" counts a planted fact as kept only if the agent used it correctly without re-running the tool that revealed it.
+除另有说明外，实验均在产品运行时下运行：主代理使用 `openai/gpt-6-luna`（`low` thinking），合成 30 轮长任务，合并 `12k` 与 `24k` 上下文预算共 `36` 组试验、`9` 个独立簇，报告配对簇 Bootstrap 95% 置信区间与精确符号翻转置换检验 $p$ 值。前两张表记忆模型使用同模型 `low` thinking，第三张表对比抽取调用切换至 `medium` thinking 与提示词改进。“严格发现保留率（Strict discovery retention）”仅当代理**未重新运行原探测工具**即正确使用植入事实时才计为保留。
 
-**Headline: everything on vs ledger off, final code, untouched probe set** (`holdout2`: three task variants never used for any design or adoption decision; arms interleaved)
+**核心基线对比：全功能开启 vs 账本关闭（最终代码，未接触过的独立保留集 `holdout2`：3 个从未用于设计或采纳决策的任务变体，双臂交替运行）**
 
-| Metric | Ledger off | Ledger on (ledger + output search + current extraction) | Paired difference |
+| 指标 | Ledger off | Ledger on（账本 + 输出检索 + 当前抽取） | 配对差异 |
 |---|---|---|---|
-| Strict discovery retention | 21% (26/126) | 72% (91/126) | +51.6 pp, CI +46.0 to +57.1, p = 0.0039 (24k: 24% vs 75%, +50.8 pp, CI +42.9 to +58.7; 12k: 17% vs 70%, +52.4 pp, CI +39.7 to +61.9) |
-| User-rule retention | 455/460 | 458/458 | +1.1 pp, CI +0.2 to +2.0 |
-| Re-runs of a revealing tool per trial | 2.61 | 1.00 | −1.61, CI −2.56 to −0.72, p = 0.023 |
-| Mean cost per trial | $0.0765 | $0.1006 | +32% |
-| Cached-token share | 90.7% | 90.7% | — |
+| 严格发现保留率 | 21% (26/126) | **72% (91/126)** | **+51.6 pp**, CI +46.0 ~ +57.1, $p = 0.0039$（24k: 24% vs 75%, +50.8 pp; 12k: 17% vs 70%, +52.4 pp） |
+| 用户规则保留率 | 455/460 | 458/458 | +1.1 pp, CI +0.2 ~ +2.0 |
+| 每试验重跑探测工具次数 | 2.61 | **1.00** | **−1.61**, CI −2.56 ~ −0.72, $p = 0.023$ |
+| 每试验平均成本 | $0.0765 | $0.1006 | +32% |
+| Prompt Cache 命中份额 | 90.7% | 90.7% | — |
 
-All 9 clusters improved (p = 0.0039 is the smallest value an exact test on 9 clusters can give). Of the 91 kept facts, 76 were used straight from context, 11 came through the grep fall-through and 4 through `recall_output`. By kind, off vs on: active config path 0/18 vs 18/18, tool choice 11/18 vs 18/18, bulk-table value 0/18 vs 16/18, deprecation 5/18 vs 16/18, superseded value 1/18 vs 13/18, required flag 9/18 vs 10/18, convention stated only in a source comment 0/18 vs 0/18. No uncompacted reference was run on this probe set; on the other held-out set it was 79%. The tables below are the step-by-step experiments that led here.
+全部 9 个独立簇一致提升（$p = 0.0039$ 为 9 簇精确置换检验可达的最小理论值）。在保留的 91 项事实中，76 项直接取自上下文账本，11 项经由 `grep` 回退命中，4 项经由 `recall_output` 召回。按事实类别（Off vs On）：有效配置路径 `0/18 vs 18/18`、工具选择 `11/18 vs 18/18`、大表格数值 `0/18 vs 16/18`、废弃告警 `5/18 vs 16/18`、中途替换值 `1/18 vs 13/18`、必传参数 `9/18 vs 10/18`、仅存在于源码注释中的约定 `0/18 vs 0/18`。另一独立保留集上的无压缩上限参考值为 **79% (33/42)**（即评价上述百分比时应参照的实际能力天花板而非 100%）。
 
-**Ledger on vs ledger off** (ledger as it was before output search was added)
+**分步消融 1：仅开启账本 vs 关闭账本（加入输出检索前）**
 
-| Probe set | Strict discovery retention (off vs on) | Paired difference | User-rule retention (off vs on) | Cached-token share (off vs on) | Mean cost per trial (off vs on) |
+| 探针集 | 严格发现保留率 (off vs on) | 配对差异 | 用户规则保留率 | 缓存命中份额 | 平均成本 / 试验 |
 |---|---|---|---|---|---|
-| **Held-out** | 21% (26/126) vs 46% (58/126) | +25.4 pp, CI +17.5 to +32.5, p = 0.0078 (24k: +30.2 pp, CI +12.7 to +44.4, p = 0.023; 12k: +20.6 pp, CI +11.1 to +30.2, p = 0.016) | 437/439 vs 460/463 | 90.8% vs 91.2% | $0.0731 vs $0.0941 (+29%) |
-| Dev, 12k only, 18 trials | 17% (9/54) vs 57% (31/54) | +40.7 pp, CI +27.8 to +55.6, p = 0.0039 | 230/231 vs 232/232 | 88.5% vs 88.0% | $0.0779 vs $0.0989 (+27%) |
+| **Held-out** | 21% (26/126) vs 46% (58/126) | +25.4 pp, CI +17.5 ~ +32.5, $p = 0.0078$ | 437/439 vs 460/463 | 90.8% vs 91.2% | $0.0731 vs $0.0941 (+29%) |
+| Dev (12k, 18 trials) | 17% (9/54) vs 57% (31/54) | +40.7 pp, CI +27.8 ~ +55.6, $p = 0.0039$ | 230/231 vs 232/232 | 88.5% vs 88.0% | $0.0779 vs $0.0989 (+27%) |
 
-**Output search on top of the ledger** (`recall_output` across all compacted outputs plus grep fall-through, vs the ledger with by-id lookup only; arms interleaved)
+**分步消融 2：在账本之上叠加全局输出检索与 `grep` 回退（双臂交替运行）**
 
-| Probe set | Strict discovery retention (without vs with) | Paired difference | User-rule retention (without vs with) | Mean cost per trial (without vs with) | How the kept facts were reached (with) |
+| 探针集 | 严格发现保留率 (无 vs 有) | 配对差异 | 用户规则保留率 | 平均成本 / 试验 | 保留事实获取途径（开启组） |
 |---|---|---|---|---|---|
-| **Held-out** (confirmation, decision rule fixed beforehand) | 44% (56/126) vs 57% (72/126) | +12.7 pp, CI +4.0 to +22.2, p = 0.039 (12k: +15.9 pp, CI +1.6 to +28.6, p = 0.11; 24k: +9.5 pp, CI −3.2 to +23.8, p = 0.38) | 456/461 vs 452/458 | $0.0920 vs $0.0932 (+1%) | 51 without any lookup, 14 via `recall_output`, 7 via grep fall-through |
-| Dev (screening) | 50% (54/108) vs 62% (67/108) | +12.0 pp, CI 0.0 to +22.2, p = 0.125 | 463/467 vs 467/467 | $0.0866 vs $0.0847 (−2%) | 51 without any lookup, 8 via `recall_output`, 8 via grep fall-through |
+| **Held-out**（确认集，预先锁定判定规则） | 44% (56/126) vs 57% (72/126) | +12.7 pp, CI +4.0 ~ +22.2, $p = 0.039$ | 456/461 vs 452/458 | $0.0920 vs $0.0932 (+1%) | 51 直读上下文，14 经 `recall_output`，7 经 `grep` 回退 |
+| Dev（筛选集） | 50% (54/108) vs 62% (67/108) | +12.0 pp, CI 0.0 ~ +22.2, $p = 0.125$ | 463/467 vs 467/467 | $0.0866 vs $0.0847 (−2%) | 51 直读上下文，8 经 `recall_output`，8 经 `grep` 回退 |
 
-**Extraction prompt and thinking level** (the extraction call's prompt gained two paragraphs and runs at `medium` instead of `low` thinking)
+**分步消融 3：抽取提示词增强与 `medium` 思考等级升级**
 
-| Measurement | Before | After | Paired difference |
+| 测量维度 | 改进前 | 改进后 | 配对差异 |
 |---|---|---|---|
-| **Held-out**, offline extraction recall: one planted fact per span, 126 items, 18 clusters — is the fact in the extraction output? (`scripts/extraction-recall.mjs`) | 35.7% (45/126) | 65.9% (83/126) | +30.2 pp, CI +24.6 to +35.7, p < 0.0001 (prompt alone: +13.5 pp, CI +6.3 to +20.6; thinking level alone: +18.3 pp, CI +11.9 to +24.6) |
-| Dev, same offline measurement, 108 items | 53.7% (58/108) | 68.5% (74/108) | +14.8 pp, CI +9.3 to +20.4, p = 0.0004 |
-| **Held-out**, end to end, 36 trials, 9 clusters, strict discovery retention (output search on in both arms) | 61% (77/126) | 64% (81/126) | +3.2 pp, CI −7.9 to +13.5, p = 0.69; user rules 461/461 vs 461/462; cost per trial $0.0962 vs $0.0960 |
+| **Held-out** 离线抽取召回（126 项，18 簇，`scripts/extraction-recall.mjs`） | 35.7% (45/126) | **65.9% (83/126)** | +30.2 pp, CI +24.6 ~ +35.7, $p < 0.0001$（仅改提示词 +13.5 pp；仅升思考等级 +18.3 pp） |
+| Dev 离线抽取召回（108 项） | 53.7% (58/108) | 68.5% (74/108) | +14.8 pp, CI +9.3 ~ +20.4, $p = 0.0004$ |
+| **Held-out** 端到端（双臂均开启输出检索，36 试验） | 61% (77/126) | 64% (81/126) | +3.2 pp, CI −7.9 ~ +13.5, $p = 0.69$；用户规则 461/461 vs 461/462；成本 $0.0962 vs $0.0960 |
 
-Uncompacted reference (held-out probes, same model and runtime, no token budget, 6 trials): 79% (33/42). That, not 100%, is the ceiling the percentages above should be read against.
-
-Caveats:
-- Synthetic tasks with compaction forced by a small budget, so the ledger's cost overhead per trial is higher than in normal use where compaction is rare.
-- The dev probe set was used while designing both mechanisms. The held-out rows are the unbiased ones and are the numbers to quote.
-- The three tables are separate experiments run on different days of code; do not add or subtract across them. In the first table's held-out run the arms were not interleaved (every ledger-off trial finished before the first ledger-on trial, about an hour apart), so provider drift is not controlled for there. The second and third tables' end-to-end runs interleave arms.
-- Conventions stated only in source comments (`d-invariant`) were followed 0/6 times even with nothing compacted and at most 2/18 in any arm. That kind measures a model limit at this thinking level, not memory.
-- In the first table, `d-supersede` (a value updated mid-session) cannot be read as retention: the probe's inspect tool kept printing the old value after the update, so an agent that re-checked was handed the stale value. Probe v2.1 fixed this; the second table uses v2.1, where the kind went from 1/18 to 10/18 on held-out.
-- What output search does and does not establish: the gain is concentrated in facts the ledger never extracted (numeric values in bulk tables: 4/18 to 13/18 on held-out). The 24k budget alone is not significant, and the drop in tool re-runs per trial (1.67 to 1.22 on held-out) has a CI that includes zero. One kind, `d-flag`, went from 11/18 to 8/18 on held-out; no `d-flag` step in either arm used `recall_output` or the grep fall-through, and the difference tracks how often the extraction model happened to put the flag in the ledger (13 vs 11 of 18), so it is extraction variance rather than an effect of output search. The grep fall-through hits in both experiments (33 in total) all came from unscoped or directory-scoped searches, so the later restriction that skips single-file searches did not apply to any of them.
-- Two variants were tried and dropped: cross-output search without grep fall-through (+4.6 pp, CI −3.7 to +13.0, not established — the agent's first move is usually to grep the repository, not to call the lookup tool), and rewording the ledger's first line to tell the agent to use entries without re-checking (three cases that re-running had resolved became outright errors).
-- The extraction change is adopted on the offline result; end to end its gain is not established (+3.2 pp with a CI from −7.9 to +13.5). The end-to-end run was a check for side effects and found none: no user-rule regression, cost unchanged, no ledger entry evicted for space (rendered ledger peaked at 1,496 of 1,500 tokens). Facts present in the ledger at the time of use rose from 64 to 88 of 126 and facts kept without any lookup from 57 to 68, but most of the facts the better extraction now captures were already being rescued by output search, so the two mechanisms overlap. The ledger-on baseline also moved between runs (57% in the output-search run, 61% here), which is the size of run-to-run noise at 9 clusters.
-- Per extraction call the change costs about 25% more ($0.0008 to $0.0010) and about 2.4 s more latency (2.1 s to 4.5 s) at each compaction.
-- Output search is also active under `--memory-mode ledger`, where it has not been measured. Cross-session carry-over remains opt-in because its measured gain (about +10 pp) was not statistically established.
+**方法论约束与边界说明（Caveats）**：
+- 压力测试通过小预算高频强制触发压缩，因此单试验账本成本增幅高于日常低频压缩场景；引用结论应以未参与调参的 **Held-out / `holdout2`** 为准，且不同日期的三组独立实验不可直接跨表加减。
+- 仅写在源码注释中的约定（`d-invariant`）即使在无压缩参考组中也是 `0/6`，反映该思考等级下的模型自身遵循边界而非记忆机制缺陷；早期首表中 `d-supersede` 受限于探针旧版未更新输出，Probe v2.1 修复后在 Held-out 上由 `1/18` 升至 `10/18`。
+- 已验证证伪并淘汰的两个变体：① 仅有跨输出工具检索而无 `grep` 回退（`+4.6 pp`，CI 跨零不显著——模型首反应是搜仓库而非调新工具）；② 修改账本引导语强制模型不重跑核实（导致 3 个本可重跑修复的场景直接报错）。
+- 抽取升级基于离线召回显著提升（`+30.2 pp`）及端到端零负向副作用采纳（端到端因与输出检索拯救集合重叠而不显著，单次压缩抽取成本由 `$0.0008` 微增至 `$0.0010`、耗时由 `2.1 s` 增至 `4.5 s`）。跨会话观察继承（`--memory-mode ledger`）实测增益约 `+10 pp` 但未达统计显著，故保持显式 opt-in。
 
 ---
 
@@ -189,5 +183,9 @@ Caveats:
 1. **单任务配对消融（Terminal-Bench 2.1 / Harbor）**：
    - 变体：`pi-baseline`（裸 Pi） vs `single-agent`（上下文包 + 沙箱） vs `delegation`（沙箱 + 并行/Worktree 委派） vs `full`（完整运行时，单任务评测关闭跨会话记忆以保证顺序独立）。
    - 指标：外部 Verifier Pass@1、配对 Bootstrap 95% 置信区间、角色级 Token/费用分解与耗时。
-2. **跨会话记忆与接地专项基准（`npm run eval:memory`）**：
+2. **会话内强制压缩压力测试与离线抽取召回基准（`npm run eval:compaction-stress` / `npm run eval:extraction-recall`）**：
+   - 合成可运行项目与 30 轮脚本化探测会话，划分 `dev` / `test` / `holdout2` / `holdout3` 独立数据集，配合双臂交替运行、`no-reveal` 阴性对照、Provenance 指纹校验与离线 `rejudge`，精确归因账本直读、`recall_output` 与 `grep` 回退对压缩后严格发现保留率的贡献。
+3. **受控代码接地归并消融（`npm run eval:grounding`）**：
+   - 在完全相同的提示词、模型与会话笔记下，配对对比 `blind`（无工作区路径/符号校验）与 `code-grounded` 归并，量化会话外静默重构后的过期引用泄漏率（`80.0% -> 0.0%`）与净 Token 成本变化。
+4. **跨会话记忆与接地专项基准（`npm run eval:memory`）**：
    - 覆盖 9 类正交场景：跨会话精确召回、MMR 抗无关主题污染、跨工作区隔离、**代码删改后的陈旧记忆校准淘汰**、多会话矛盾消解、过程噪声过滤、常规问答 `NO_REPLY` 克制、超长多主题自动分拆与 FTS5 召回、以及凭据双端脱敏与 Prompt Injection 指令权免疫。

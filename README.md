@@ -122,24 +122,31 @@ Every architectural simplification in `0.2.0` is backed by controlled failure re
 - **No pre-retrieval on raw user prompts** ([ADR-0032](./docs/adr/0032-inject-only-what-the-model-cannot-fetch.md)): Running BM25 on "fix the failing test" queries the wrong key and polluted context with lexical coincidences; code and deep memory are reached via tools (`read`, `grep`, `find`, `search_memory`, `get_memory`).
 - **Policy in Skill, invariants in Harness** ([ADR-0034](./docs/adr/0034-replace-plan-bureaucracy-and-probabilistic-shadows-with-worktree-delegation.md)): Removed the mandatory 6-step `TaskPlan` approval state machine and probabilistic (`1/3 × 0.3`) Shadow review rolls (which consumed >35% of pilot cost and caused drain timeouts/regressions), replacing single-directory mutex bottlenecks with concurrent Git worktrees.
 - **Kernel namespaces over regex filters & heavyweight Docker** ([ADR-0035](./docs/adr/0035-enforce-kernel-process-confinement-with-bubblewrap-and-code-grounded-memory.md)): Replaced bypassable regex shell blacklists and slow whole-container bind-mounts with per-command `bwrap` namespaces + read-only `.git` / existing protected-path overlays.
+- **In-session compaction ledger + zero-hit `grep` fall-through over unverified cross-session carry** ([ADR-0036](./docs/adr/0036-preserve-compacted-session-state-with-in-session-ledger-and-output-recall.md)): Dropped cross-output lookup without `grep` fall-through (`+4.6 pp`, NS) and "trust without re-checking" instructions (which caused errors), keeping cross-session observation carry opt-in while raising `holdout2` strict discovery retention from `21%` to `72%` (`p = 0.0039`).
 
 ---
 
 ## Evaluation Suites
 
-1. **Cross-Session Memory, Grounding & Security Suite** (9 scenarios: recall, MMR anti-pollution, cross-project isolation, codebase-mutation staleness pruning, contradiction resolution, noise filtering, `NO_REPLY` restraint, hierarchical topic overflow, and secret redaction / prompt-injection immunity — [**9/9 (100%) live benchmark report**](./docs/evaluation/memory-live-benchmark.md)):
+1. **Forced-Compaction Stress & Extraction-Recall Suite** (30-turn planted-state probes across `dev` / `test` / `holdout2` / `holdout3`, interleaved arms, paired cluster bootstrap + exact sign-flip permutation, offline extraction recall, and `rejudge`):
+   ```bash
+   npm run eval:compaction-stress -- --help
+   npm run eval:extraction-recall -- --help
+   npm run eval:rejudge -- --help
+   ```
+2. **Cross-Session Memory, Grounding & Security Suite** (9 scenarios: recall, MMR anti-pollution, cross-project isolation, codebase-mutation staleness pruning, contradiction resolution, noise filtering, `NO_REPLY` restraint, hierarchical topic overflow, and secret redaction / prompt-injection immunity — [**9/9 (100%) live benchmark report**](./docs/evaluation/memory-live-benchmark.md)):
    ```bash
    npm run eval:memory
    # Optional live-model run:
    node scripts/memory-eval.mjs --live --yes
    ```
-2. **Controlled Code-Grounding Ablation** (`blind` vs `code-grounded` consolidation across silent repository refactors — [**80.0% -> 0.0% stale-reference leak rate & -8.1% cost across N=20 paired live runs**](./docs/evaluation/memory-grounding-ablation.md)):
+3. **Controlled Code-Grounding Ablation** (`blind` vs `code-grounded` consolidation across silent repository refactors — [**80.0% -> 0.0% stale-reference leak rate & -8.1% cost across N=20 paired live runs**](./docs/evaluation/memory-grounding-ablation.md)):
    ```bash
    npm run eval:grounding
    # Optional live-model paired ablation:
    node scripts/grounding-ablation.mjs --trials 5 --live --yes
    ```
-3. **Paired Terminal-Bench Ablation Harness** (`pi-baseline` vs `single-agent` vs `delegation` vs `full` with matched model, thinking level, and seed; paired bootstrap 95% CI):
+4. **Paired Terminal-Bench Ablation Harness** (`pi-baseline` vs `single-agent` vs `delegation` vs `full` with matched model, thinking level, and seed; paired bootstrap 95% CI):
    ```bash
    npm run benchmark:setup
    npm run benchmark:prepare
