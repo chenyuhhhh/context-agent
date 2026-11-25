@@ -119,7 +119,10 @@ class ContextAgentBench(Pi):
             "set -o pipefail; . ~/.nvm/nvm.sh; mkdir -p /logs/agent/pi/sessions; "
             "context-agent --print "
             + shlex.quote(instruction)
-            + " --mode json --no-session --external-isolated --debug "
+            # Pin compactionLedger off so previously recorded Terminal-Bench ablation runs
+            # (single-agent, delegation, full) stay reproducible under their original feature sets
+            # and do not emit uncounted ledger_extraction calls in post-run accounting.
+            + " --mode json --no-session --external-isolated --debug --no-compaction-ledger "
             f" --eval-variant {shlex.quote(self.variant)} --eval-seed {self.seed} "
             " --provider openai-codex --model gpt-5.6-sol --thinking high "
             "2>&1 </dev/null | grep -v '\"type\":\"message_update\"' | stdbuf -oL tee /logs/agent/pi.txt"

@@ -28,7 +28,7 @@ try {
     const piDir = path.join(homedir(), ".pi", "agent");
     const authFile = authIndex >= 0 ? args[authIndex + 1] : path.join(piDir, "auth.json");
     const modelIndex = args.indexOf("--model");
-    const modelId = modelIndex >= 0 ? args[modelIndex + 1] : "gpt-5.6-luna";
+    const modelId = modelIndex >= 0 ? args[modelIndex + 1] : "gpt-6-luna";
     const providerIndex = args.indexOf("--provider");
     const provider = providerIndex >= 0 ? args[providerIndex + 1] : "openai-codex";
     const binding = { provider, modelId, thinkingLevel: "low" };

@@ -28,7 +28,7 @@ const authIndex = args.indexOf("--auth-file");
 const piDir = path.join(homedir(), ".pi", "agent");
 const authFile = authIndex >= 0 ? args[authIndex + 1] : path.join(piDir, "auth.json");
 
-const BINDING = { provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" };
+const BINDING = { provider: "openai-codex", modelId: "gpt-6-luna", thinkingLevel: "low" };
 
 const conversation = `<conversation>
 user: The verify script keeps failing on this machine.

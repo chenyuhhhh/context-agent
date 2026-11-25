@@ -29,7 +29,7 @@ try {
     const authIndex = args.indexOf("--auth-file");
     const piDir = path.join(homedir(), ".pi", "agent");
     const authFile = authIndex >= 0 ? args[authIndex + 1] : path.join(piDir, "auth.json");
-    const binding = { provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" };
+    const binding = { provider: "openai-codex", modelId: "gpt-6-luna", thinkingLevel: "low" };
     const modelRuntime = await ModelRuntime.create({
       authPath: authFile,
       modelsPath: path.join(piDir, "models.json"),

@@ -72,6 +72,9 @@ export function createEvaluationCommand(
       "--no-session",
       "--sandbox",
       "--debug",
+      // Pin compactionLedger off so previously recorded Terminal-Bench ablation numbers
+      // (single-agent, delegation, full) stay reproducible under their original feature sets.
+      "--no-compaction-ledger",
       "--eval-variant",
       variant,
       "--eval-seed",
