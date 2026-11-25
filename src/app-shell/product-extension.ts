@@ -1,10 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import { verifyMemoryGrounding } from "../memory/grounding.js";
-import type { MemoryStore } from "../memory/memory-store.js";
+import type { MemoryScope, MemoryStore } from "../memory/memory-store.js";
+import { WorkspaceObservationStore } from "../memory/observation-store.js";
+import { redactSecrets } from "../memory/redaction.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { SafetyMode } from "../tool-policy/guarded-tools.js";
@@ -21,6 +24,7 @@ export interface ProductExtensionOptions {
   sessionId: string;
   store: RetrievalStore;
   memoryStore: MemoryStore;
+  observationStore?: WorkspaceObservationStore;
   eventLog: EventLog;
   exportsDirectory: string;
   state: ProductUiState;
@@ -29,7 +33,12 @@ export interface ProductExtensionOptions {
     isTrusted: () => Promise<boolean>;
     setTrusted: (trusted: boolean) => Promise<void>;
   };
-  onSessionShutdown?: () => Promise<void>;
+  ledgerMode?: boolean;
+  startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
+  onTrustChanged?: () => Promise<void> | void;
+  onMemoryForget?: (scope: MemoryScope, ctx: ExtensionContext) => Promise<void> | void;
+  onModelSelect?: (model: Model<Api> | undefined) => Promise<void> | void;
+  onSessionShutdown?: (reason?: string) => Promise<void>;
 }
 
 function packetSummary(state: ProductUiState): string {
@@ -62,6 +71,8 @@ function rememberEvent(state: ProductUiState, event: ProductEvent): void {
 export function createProductExtension(options: ProductExtensionOptions): ExtensionFactory {
   return (pi) => {
     const memory = options.memoryStore;
+    const observationStore =
+      options.observationStore ?? (options.ledgerMode ? new WorkspaceObservationStore(memory) : undefined);
     const record = async (event: Parameters<EventLog["append"]>[0]): Promise<void> => {
       const saved = await options.eventLog.append({
         projectId: options.projectId,
@@ -156,10 +167,12 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             } else if (action === "project") {
               if (!instruction) throw new Error("There is no instruction file in this project to trust.");
               await trust.setTrusted(true);
+              await options.onTrustChanged?.();
               nowTrusted = true;
               output = `Trusted ${options.projectId}.\n${instruction.filename} directs the agent from your next message onward. Run /trust revoke to undo.`;
             } else if (action === "revoke") {
               await trust.setTrusted(false);
+              await options.onTrustChanged?.();
               nowTrusted = false;
               output = `Revoked trust for ${options.projectId}.\n${
                 instruction ? `${instruction.filename} is ` : "Instruction files are "
@@ -211,23 +224,79 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             }
           } else if (action === "sessions") {
             const notes = await memory.listSessionNotes();
-            output = notes.length
+            const notesSection = notes.length
               ? notes.map((note) => `- ${note.stem} (${note.content.trim().length} chars)`).join("\n")
               : "No pending session notes.";
+            const quarantined =
+              options.ledgerMode && observationStore ? await observationStore.listQuarantinedFiles() : [];
+            if (quarantined.length > 0) {
+              const qLines = quarantined.map((item) =>
+                item.record
+                  ? `- ${item.record.id} (session=${item.record.sessionId}, attempts=${item.record.attempts ?? 0}): ${item.record.lastError ?? "quarantined"}`
+                  : `- ${item.name} (unparseable: ${item.parseError ?? "invalid JSON"})`,
+              );
+              output = `${notesSection}\n\nQuarantined pending extractions (${quarantined.length}):\n${qLines.join("\n")}\nRun /memory retry [id] to requeue for extraction.`;
+            } else {
+              output = notesSection;
+            }
+          } else if (action === "quarantined" && options.ledgerMode && observationStore) {
+            const quarantined = await observationStore.listQuarantinedFiles();
+            output = quarantined.length
+              ? [
+                  `Quarantined pending extractions (${quarantined.length}):`,
+                  ...quarantined.map((item) =>
+                    item.record
+                      ? `- ${item.record.id} (session=${item.record.sessionId}, attempts=${item.record.attempts ?? 0}) -> ${item.file}\n  reason: ${item.record.lastError ?? "quarantined"}`
+                      : `- ${item.name} (unparseable) -> ${item.file}\n  reason: ${item.parseError ?? "invalid JSON"}`,
+                  ),
+                  "Run /memory retry [id] to requeue a valid file for extraction (or /memory retry for all valid files).",
+                ].join("\n")
+              : "No quarantined pending extractions.";
+          } else if (action === "retry" && options.ledgerMode && observationStore) {
+            const targetId = rest[0];
+            const res = await observationStore.requeueQuarantinedPendingExtractions(
+              targetId ? { id: targetId } : {},
+            );
+            const parts: string[] = [];
+            if (res.requeued.length > 0) {
+              parts.push(
+                `Requeued ${res.requeued.length} pending extraction(s) for the next drain/start: ${res.requeued.join(", ")}`,
+              );
+            }
+            if (res.skippedUnparseable.length > 0) {
+              parts.push(`Skipped unparseable file(s): ${res.skippedUnparseable.join(", ")}`);
+            }
+            if (res.discardedStale.length > 0) {
+              parts.push(`Discarded stale-epoch file(s): ${res.discardedStale.join(", ")}`);
+            }
+            output = parts.length > 0 ? parts.join("\n") : "No matching quarantined pending extractions found.";
           } else if (action === "path") {
-            output = [
-              `global:    ${memory.memoryFile("global")}`,
-              `workspace: ${memory.memoryFile("workspace")}`,
-              `topics:    ${memory.topicsDir}`,
-              `sessions:  ${memory.sessionsDir}`,
-            ].join("\n");
+            output = options.ledgerMode
+              ? [
+                  `global:       ${memory.memoryFile("global")}`,
+                  `workspace:    ${memory.memoryFile("workspace")}`,
+                  `topics:       ${memory.topicsDir}`,
+                  `sessions:     ${memory.sessionsDir}`,
+                  `observations: ${memory.observationsFile}`,
+                  `pending:      ${memory.pendingDir}`,
+                  `quarantine:   ${memory.pendingQuarantineDir}`,
+                ].join("\n")
+              : [
+                  `global:    ${memory.memoryFile("global")}`,
+                  `workspace: ${memory.memoryFile("workspace")}`,
+                  `topics:    ${memory.topicsDir}`,
+                  `sessions:  ${memory.sessionsDir}`,
+                ].join("\n");
           } else if (action === "forget") {
             const scope = rest[0] === "global" ? "global" : "workspace";
             await memory.forget(scope);
+            await options.onMemoryForget?.(scope, ctx);
             output =
               scope === "global"
                 ? "Cleared global memory."
-                : "Cleared workspace memory, including consolidated knowledge, topic files, search index, and pending session notes.";
+                : options.ledgerMode
+                  ? "Cleared workspace memory, including consolidated knowledge, topic files, search index, observations, pending files, and session notes."
+                  : "Cleared workspace memory, including consolidated knowledge, topic files, search index, and pending session notes.";
           } else if (action === "export") {
             await mkdir(options.exportsDirectory, { recursive: true, mode: 0o700 });
             const file = path.join(options.exportsDirectory, `memory-${Date.now()}.md`);
@@ -247,7 +316,9 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             output = `Exported to ${file}`;
           } else {
             throw new Error(
-              "Usage: /memory [show [global|workspace]|topics|grounding|sessions|path|forget [global|workspace]|export]",
+              options.ledgerMode
+                ? "Usage: /memory [show [global|workspace]|topics|grounding|sessions|quarantined|retry [id]|path|forget [global|workspace]|export]"
+                : "Usage: /memory [show [global|workspace]|topics|grounding|sessions|path|forget [global|workspace]|export]",
             );
           }
           await record({ category: "memory", type: `memory_${action}` });
@@ -258,8 +329,15 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       },
     });
 
+    let startupNotified = false;
     pi.on("session_start", async (event, ctx) => {
       updateUi(ctx);
+      if (!startupNotified && ctx.hasUI && options.startupNotifications?.length) {
+        startupNotified = true;
+        for (const notification of options.startupNotifications) {
+          ctx.ui.notify(notification.message, notification.level);
+        }
+      }
       await record({ category: "lifecycle", type: "session_start", data: { reason: event.reason } });
     });
     pi.on("input", async (event, ctx) => {
@@ -268,7 +346,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         category: "task",
         type: "input_received",
         taskId: options.state.taskId,
-        data: { source: event.source, content: event.text },
+        data: { source: event.source, content: redactSecrets(event.text).content },
       });
     });
     pi.on("agent_start", async (_event, ctx) => {
@@ -311,9 +389,12 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         data: { tool: event.toolName, toolCallId: event.toolCallId },
       });
     });
+    pi.on("model_select", async (event) => {
+      await options.onModelSelect?.(event.model);
+    });
     pi.on("session_shutdown", async (event) => {
       await record({ category: "lifecycle", type: "session_shutdown", data: { reason: event.reason } });
-      await options.onSessionShutdown?.();
+      await options.onSessionShutdown?.(event.reason);
     });
   };
 }

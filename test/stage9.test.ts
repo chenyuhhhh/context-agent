@@ -101,6 +101,7 @@ describe("Ablation matrix and evaluation harness", () => {
     expect(evaluationMatrix(value)).toHaveLength(6);
     const full = createEvaluationCommand(value, "full", tasks[0]!, 7, { piAgentDirectory: "/pi" });
     expect(full.args).toContain("--sandbox");
+    expect(full.args).toContain("--no-compaction-ledger");
     expect(full.args).toContain("gpt-5.6-sol");
     expect(full.env.CONTEXT_AGENT_EVAL_SEED).toBe("7");
 

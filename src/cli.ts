@@ -6,7 +6,7 @@ import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
 import { ensureProductDirectories } from "./app-shell/directories.js";
 import { resolveProductPaths } from "./app-shell/paths.js";
 import { importPiConfiguration } from "./app-shell/pi-config-import.js";
-import { createProductRuntime } from "./app-shell/runtime.js";
+import { createProductRuntime, type ProductMemoryMode } from "./app-shell/runtime.js";
 import type { EvaluationVariant } from "./evaluation/config.js";
 import { parseProductEvaluationVariant } from "./evaluation/features.js";
 import { EventLog } from "./observability/event-log.js";
@@ -32,6 +32,13 @@ Options:
       --provider NAME    Select the main model provider
       --model ID         Select the main model (requires --provider)
       --thinking LEVEL   Set main thinking level
+      --memory-model SPEC
+                         Select the memory model (<provider>/<modelId>[:thinking], omit :thinking for product defaults)
+      --memory-mode MODE Cross-session memory mode: legacy-flush (default) or ledger
+      --no-compaction-ledger
+                         Disable in-session compaction ledger v2 + recall_output (default: on)
+      --compaction-ledger
+                         Enable in-session compaction ledger (default; accepted as a no-op for compatibility)
       --import-pi-provider NAME
                          Explicitly import one provider from ~/.pi/agent and exit
       --eval-variant NAME
@@ -51,12 +58,45 @@ export interface CliOptions {
   safetyMode?: SafetyMode;
   sandbox?: { networkEnabled?: boolean };
   model?: { provider?: string; modelId?: string; thinkingLevel?: ThinkingLevel };
+  memoryModel?: { provider: string; modelId: string; thinkingLevel?: ThinkingLevel };
+  memoryMode?: ProductMemoryMode;
+  compactionLedger?: boolean;
   importPiProviders?: string[];
   evaluation?: { variant?: Exclude<EvaluationVariant, "pi-baseline">; seed?: number };
   outputMode?: "text" | "json";
 }
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function parseMemoryModelSpec(spec: string | undefined): {
+  provider: string;
+  modelId: string;
+  thinkingLevel?: ThinkingLevel;
+} {
+  const trimmed = spec?.trim() ?? "";
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) {
+    throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
+  }
+  const provider = trimmed.slice(0, slashIndex).trim();
+  const rest = trimmed.slice(slashIndex + 1).trim();
+  if (!provider || !rest) {
+    throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
+  }
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon >= 0) {
+    const modelId = rest.slice(0, lastColon).trim();
+    const rawThinking = rest.slice(lastColon + 1).trim();
+    if (!modelId) {
+      throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
+    }
+    if (!THINKING_LEVELS.has(rawThinking as ThinkingLevel)) {
+      throw new Error("--memory-model thinking level requires off|minimal|low|medium|high|xhigh|max");
+    }
+    return { provider, modelId, thinkingLevel: rawThinking as ThinkingLevel };
+  }
+  return { provider, modelId: rest };
+}
 
 export function parseArgs(args: string[]): CliOptions | "help" | "version" {
   const options: CliOptions = { continueRecent: false, persistent: true };
@@ -100,6 +140,20 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       }
       options.model = { ...options.model, thinkingLevel };
       index += 1;
+    } else if (arg === "--memory-model") {
+      options.memoryModel = parseMemoryModelSpec(args[index + 1]);
+      index += 1;
+    } else if (arg === "--memory-mode") {
+      const memoryMode = args[index + 1];
+      if (memoryMode !== "legacy-flush" && memoryMode !== "ledger") {
+        throw new Error("--memory-mode requires legacy-flush or ledger");
+      }
+      options.memoryMode = memoryMode;
+      index += 1;
+    } else if (arg === "--compaction-ledger") {
+      options.compactionLedger = true;
+    } else if (arg === "--no-compaction-ledger") {
+      options.compactionLedger = false;
     } else if (arg === "--eval-variant") {
       const variant = parseProductEvaluationVariant(args[index + 1]);
       if (!variant) throw new Error("--eval-variant requires single-agent|delegation|full");
@@ -195,8 +249,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   });
   try {
     for (const diagnostic of runtime.diagnostics) {
-      const output = diagnostic.type === "error" ? process.stderr : process.stdout;
-      output.write(`[${diagnostic.type}] ${diagnostic.message}\n`);
+      process.stderr.write(`[${diagnostic.type}] ${diagnostic.message}\n`);
     }
 
     if (options.message) {

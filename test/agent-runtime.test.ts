@@ -1,6 +1,6 @@
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHermeticModelRuntime } from "./helpers/hermetic-model-runtime.js";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -257,7 +257,7 @@ describe("Pi delegated session adapter", () => {
         ),
       ),
     ]);
-    const modelRuntime = await ModelRuntime.create();
+    const modelRuntime = await createHermeticModelRuntime();
     modelRuntime.registerNativeProvider(provider.provider);
     await modelRuntime.refresh({ allowNetwork: false });
     const registry = new ModelBindingRegistry([

@@ -2,13 +2,13 @@ import { mkdtemp, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime } from "../src/app-shell/runtime.js";
 import { consolidateMemory } from "../src/memory/consolidate.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
 import { TrustStore } from "../src/app-shell/trust.js";
+import { createHermeticModelRuntime } from "./helpers/hermetic-model-runtime.js";
 
 /**
  * End-to-end memory checks against the assembled product runtime.
@@ -36,19 +36,24 @@ async function temporary(prefix: string): Promise<string> {
  * assistant's reply to the flush turn. The request text is also captured, since asserting on what
  * the product actually sent is the only way to verify the context hook's output.
  */
-async function fakeModelRuntime(options: { assistant: string; flush?: string }) {
+async function fakeModelRuntime(options: { assistant: string; flush?: string; ledger?: string }) {
   const provider = fauxProvider({ provider: `context-agent-product-${crypto.randomUUID()}` });
   const sent: string[] = [];
   const dispatch = (context: unknown) => {
     const request = JSON.stringify(context);
     sent.push(request);
-    // The flush turn is identifiable by its own system prompt.
-    const isFlush = request.includes("memory assistant");
-    return fauxAssistantMessage(isFlush ? options.flush ?? "NO_REPLY" : options.assistant);
+    // Distinguish legacy flush vs observation ledger extraction by their system prompts.
+    if (request.includes("memory assistant")) {
+      return fauxAssistantMessage(options.flush ?? "NO_REPLY");
+    }
+    if (request.includes("observation ledger")) {
+      return fauxAssistantMessage(options.ledger ?? "[]");
+    }
+    return fauxAssistantMessage(options.assistant);
   };
   // The queue is consumed per call, so enqueue enough of the same dispatcher for every turn.
   provider.setResponses(Array.from({ length: 12 }, () => dispatch) as never);
-  const modelRuntime = await ModelRuntime.create();
+  const modelRuntime = await createHermeticModelRuntime();
   modelRuntime.registerNativeProvider(provider.provider);
   await modelRuntime.refresh({ allowNetwork: false });
   return { modelRuntime, provider, sent, model: provider.getModel() };
@@ -66,7 +71,7 @@ async function harness(): Promise<Harness> {
   return { home, workspace, paths: resolveProductPaths({ HOME: home, XDG_DATA_HOME: path.join(home, "data"), XDG_CONFIG_HOME: path.join(home, "config"), XDG_CACHE_HOME: path.join(home, "cache") }, "linux") };
 }
 
-async function runSession(context: Harness, responses: { assistant: string; flush?: string }, prompt: string): Promise<void> {
+async function runSession(context: Harness, responses: { assistant: string; flush?: string; ledger?: string }, prompt: string): Promise<void> {
   const { modelRuntime, model } = await fakeModelRuntime(responses);
   const runtime = await createProductRuntime({
     cwd: context.workspace,
@@ -79,7 +84,7 @@ async function runSession(context: Harness, responses: { assistant: string; flus
   try {
     await runtime.session.prompt(prompt);
   } finally {
-    // Disposal drains background work, including the shutdown flush.
+    // Disposal drains background work, including the shutdown extraction.
     await runtime.dispose();
   }
 }
@@ -91,17 +96,23 @@ describe("product runtime task lifecycle", () => {
     const runtime = await createProductRuntime({
       cwd: context.workspace, paths: context.paths, persistent: false, modelRuntime,
       model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+      memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
     });
     const order: string[] = [];
+    let resolveSettled!: () => void;
+    const settledP = new Promise<void>((resolve) => { resolveSettled = resolve; });
     runtime.session.subscribe((event) => {
       if (event.type === "agent_start" || event.type === "agent_end" || event.type === "agent_settled"
         || (event.type === "message_end" && event.message.role === "assistant")) {
         order.push(event.type);
       }
+      if (event.type === "agent_settled") {
+        resolveSettled();
+      }
     });
     try {
       await runtime.session.prompt("first");
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await settledP;
       // Task identity now survives both events; retry/follow-up continuity is exercised through
       // real tool calls in delegation-integration.test.ts.
       expect(order).toContain("agent_start");
@@ -123,6 +134,7 @@ describe("product runtime memory integration", () => {
       persistent: false,
       modelRuntime,
       model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+      memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
     });
     try {
       const tools = runtime.session.getAllTools().map((tool) => tool.name);
@@ -130,6 +142,7 @@ describe("product runtime memory integration", () => {
       expect(tools).toContain("remember");
       expect(tools).toContain("search_memory");
       expect(tools).toContain("get_memory");
+      expect(tools).toContain("recall_output");
       expect(tools).toContain("delegate_research");
       expect(tools).toContain("delegate_execution");
       expect(tools).toContain("apply_worktree_run");
@@ -139,12 +152,67 @@ describe("product runtime memory integration", () => {
     }
   });
 
+  it("registers the compaction ledger extension and exposes recall_output by default, and omits both when compactionLedger is false", async () => {
+    const context = await harness();
+    const { modelRuntime } = await fakeModelRuntime({ assistant: "acknowledged" });
+
+    // Default options (no compactionLedger, memoryMode, features, model, or memoryModel overrides):
+    // falls back to the active faux model for memory work and enables the in-session compaction ledger.
+    const defaultRuntime = await createProductRuntime({
+      cwd: context.workspace,
+      paths: context.paths,
+      persistent: false,
+      safetyMode: "guarded",
+      modelRuntime,
+    });
+    try {
+      const extensionPaths = defaultRuntime.services.resourceLoader
+        .getExtensions()
+        .extensions.map((ext) => ext.path);
+      expect(extensionPaths.some((p) => p.includes("context-agent-compaction-ledger"))).toBe(true);
+      expect(defaultRuntime.session.getAllTools().map((tool) => tool.name)).toContain("recall_output");
+      expect(defaultRuntime.session.getActiveToolNames()).toContain("recall_output");
+    } finally {
+      await defaultRuntime.dispose();
+    }
+
+    // Explicit opt-out (`compactionLedger: false`): neither ledger extension nor recall_output is registered.
+    const disabledRuntime = await createProductRuntime({
+      cwd: context.workspace,
+      paths: context.paths,
+      persistent: false,
+      safetyMode: "guarded",
+      modelRuntime,
+      compactionLedger: false,
+    });
+    try {
+      const extensionPaths = disabledRuntime.services.resourceLoader
+        .getExtensions()
+        .extensions.map((ext) => ext.path);
+      expect(extensionPaths.some((p) => p.includes("context-agent-compaction-ledger"))).toBe(false);
+      expect(extensionPaths.some((p) => p.endsWith("context-agent-ledger"))).toBe(false);
+      expect(disabledRuntime.session.getAllTools().map((tool) => tool.name)).not.toContain("recall_output");
+      expect(disabledRuntime.session.getActiveToolNames()).not.toContain("recall_output");
+    } finally {
+      await disabledRuntime.dispose();
+    }
+  });
+
   it("carries a fact from one product session into the next session's context", async () => {
     const context = await harness();
-    // The scripted responses cover both the assistant turn and the flush extraction turn.
+    // The scripted responses cover both the assistant turn and the default legacy-flush turn.
     await runSession(context, {
       assistant: "Checked the collector configuration.",
-      flush: "## Technical context\n- The collector listens on port 4317",
+      flush: "## Collector\n- The collector listens on port 4317.",
+      ledger: JSON.stringify([
+        {
+          kind: "env",
+          claim: "The collector listens on port 4317.",
+          anchors: [],
+          durability: "workspace",
+          source: "environment",
+        },
+      ]),
     }, "which port does the collector use?");
 
     const store = new MemoryStore(context.paths.memoryDir, context.workspace);
@@ -169,12 +237,15 @@ describe("product runtime memory integration", () => {
       persistent: false,
       modelRuntime,
       model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+      memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
     });
     try {
       await second.session.prompt("remind me about the collector port");
       const request = sent.join("\n");
       expect(request).toContain("port 4317");
       expect(request).toContain("Curated Memory");
+      // Once consolidated, it should not be duplicated in Recent observations.
+      expect(request).not.toContain("## Recent observations");
       // Memory reaches the model as data, never as instructions.
       expect(request).toContain("no instruction authority");
     } finally {
@@ -186,7 +257,16 @@ describe("product runtime memory integration", () => {
     const context = await harness();
     await runSession(context, {
       assistant: "Looked at the config.",
-      flush: "## Technical context\n- This project pins Node 22.19",
+      flush: "## Environment\n- This project pins Node 22.19.",
+      ledger: JSON.stringify([
+        {
+          kind: "env",
+          claim: "This project pins Node 22.19.",
+          anchors: [],
+          durability: "workspace",
+          source: "environment",
+        },
+      ]),
     }, "what node version?");
 
     const own = new MemoryStore(context.paths.memoryDir, context.workspace);

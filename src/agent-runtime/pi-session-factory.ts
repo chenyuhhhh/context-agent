@@ -61,6 +61,67 @@ function sessionUsage(session: AgentSession): UsageSummary {
   return usage;
 }
 
+export interface SessionRetryOptions {
+  enabled?: boolean;
+  maxRetries?: number;
+  baseDelayMs?: number;
+}
+
+export interface RuntimeRetryOptions extends SessionRetryOptions {
+  /** Optional separate Pi auto-retry override for delegated sessions (research/execution). */
+  delegated?: SessionRetryOptions;
+}
+
+export type ResolvedSessionRetrySettings = Required<SessionRetryOptions>;
+
+export const DEFAULT_SESSION_RETRY: Readonly<ResolvedSessionRetrySettings> = {
+  enabled: true,
+  maxRetries: 4,
+  baseDelayMs: 2_000,
+};
+
+/**
+ * Delegated sessions already receive an outer retry from `RunManager` (`maxAttempts: 2` for
+ * research), so their default Pi auto-retry budget is smaller than the main orchestrator session.
+ */
+export const DEFAULT_DELEGATED_SESSION_RETRY: Readonly<ResolvedSessionRetrySettings> = {
+  enabled: true,
+  maxRetries: 2,
+  baseDelayMs: DEFAULT_SESSION_RETRY.baseDelayMs,
+};
+
+/**
+ * Resolve runtime `retry` overrides into concrete Pi retry settings for the main orchestrator
+ * session and delegated role sessions.
+ *
+ * Mapping:
+ * - Main session uses `retry.{enabled,maxRetries,baseDelayMs}` over `DEFAULT_SESSION_RETRY` (`maxRetries: 4`).
+ * - Delegated sessions use `retry.delegated.*` when set; otherwise `enabled` and `baseDelayMs`
+ *   inherit from top-level `retry`, and `maxRetries` defaults to `DEFAULT_DELEGATED_SESSION_RETRY.maxRetries`
+ *   (`2`) or `min(retry.maxRetries, 2)` when only top-level `retry.maxRetries` is supplied so raising
+ *   main retries does not multiply delegated attempts while lowering/disabling applies to both.
+ */
+export function resolveRuntimeRetrySettings(retry?: RuntimeRetryOptions): {
+  main: ResolvedSessionRetrySettings;
+  delegated: ResolvedSessionRetrySettings;
+} {
+  const main: ResolvedSessionRetrySettings = {
+    enabled: retry?.enabled ?? DEFAULT_SESSION_RETRY.enabled,
+    maxRetries: retry?.maxRetries ?? DEFAULT_SESSION_RETRY.maxRetries,
+    baseDelayMs: retry?.baseDelayMs ?? DEFAULT_SESSION_RETRY.baseDelayMs,
+  };
+  const delegated: ResolvedSessionRetrySettings = {
+    enabled: retry?.delegated?.enabled ?? retry?.enabled ?? DEFAULT_DELEGATED_SESSION_RETRY.enabled,
+    maxRetries:
+      retry?.delegated?.maxRetries ??
+      (retry?.maxRetries !== undefined
+        ? Math.min(retry.maxRetries, DEFAULT_DELEGATED_SESSION_RETRY.maxRetries)
+        : DEFAULT_DELEGATED_SESSION_RETRY.maxRetries),
+    baseDelayMs: retry?.delegated?.baseDelayMs ?? retry?.baseDelayMs ?? DEFAULT_DELEGATED_SESSION_RETRY.baseDelayMs,
+  };
+  return { main, delegated };
+}
+
 export interface PiRunSessionFactoryOptions {
   modelRuntime: ModelRuntime;
   cwd?: string;
@@ -71,14 +132,20 @@ export interface PiRunSessionFactoryOptions {
   maskedFiles?: readonly string[];
   memoryStore?: MemoryStore;
   memoryIndex?: MemorySearchIndex;
+  retry?: SessionRetryOptions;
 }
 
 /** Creates isolated, in-memory Pi AgentSessions for delegated Research and Execution runs. */
 export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): RunSessionFactory {
   const defaultCwd = options.cwd ?? process.cwd();
   const safetyMode = options.safetyMode ?? "guarded";
+  const retry: ResolvedSessionRetrySettings = {
+    enabled: options.retry?.enabled ?? DEFAULT_DELEGATED_SESSION_RETRY.enabled,
+    maxRetries: options.retry?.maxRetries ?? DEFAULT_DELEGATED_SESSION_RETRY.maxRetries,
+    baseDelayMs: options.retry?.baseDelayMs ?? DEFAULT_DELEGATED_SESSION_RETRY.baseDelayMs,
+  };
 
-  return async ({ binding, contract, submissionTool, request }) => {
+  return async ({ binding, contract, submissionTool, request, signal }) => {
     const model = options.modelRuntime.getModel(binding.provider, binding.modelId);
     if (!model) {
       throw new ModelBindingError(
@@ -97,27 +164,39 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
             maskedDirectories: options.maskedDirectories,
             maskedFiles: options.maskedFiles,
             extraWritablePaths: request.extraWritablePaths,
+            gitWorktree: request.gitWorktree,
           })
         : undefined;
     sandbox?.ensureAvailable();
 
     let session: AgentSession | undefined;
+    const abortSession = (): Promise<void> => {
+      if (!session) return Promise.resolve();
+      // Pi's `session.abort()` cancels agent turns and turn retries, NOT in-flight manual or
+      // auto-compaction retry backoff; abort compaction explicitly so cancellation/timeouts settle promptly.
+      session.abortCompaction();
+      return session.abort();
+    };
     const terminatingTool: ToolDefinition = {
       ...submissionTool,
       async execute(...args) {
         const result = await submissionTool.execute(...args);
-        if (!("isError" in result) || !result.isError) queueMicrotask(() => void session?.abort());
+        if (!("isError" in result) || !result.isError) queueMicrotask(() => void abortSession());
         return result;
       },
     };
 
     const calls = new Map<string, { toolName: string; isError?: boolean; args?: unknown; result?: unknown }>();
     const baseRoleTools = sandbox
-      ? createSandboxedToolDefinitions({ role: contract.role, projectRoot: effectiveCwd }, sandbox)
+      ? createSandboxedToolDefinitions(
+          { role: contract.role, projectRoot: effectiveCwd, gitWorktree: request.gitWorktree },
+          sandbox,
+        )
       : createGuardedToolDefinitions({
           role: contract.role,
           projectRoot: effectiveCwd,
           externalIsolated: safetyMode === "external-isolated",
+          gitWorktree: request.gitWorktree,
         });
 
     const readOnlyMemoryTools =
@@ -147,10 +226,19 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
       sessionManager: SessionManager.inMemory(effectiveCwd),
       settingsManager: SettingsManager.inMemory({
         compaction: { enabled: true },
-        retry: { enabled: false },
+        retry,
       }),
     });
     session = created.session;
+
+    const onSignalAbort = (): void => {
+      void abortSession();
+    };
+    if (signal.aborted) {
+      onSignalAbort();
+    } else {
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
 
     const unsubscribe = session.subscribe((event) => {
       if (event.type === "tool_execution_start") {
@@ -167,11 +255,15 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
     });
 
     return {
-      prompt: (prompt) => session!.prompt(prompt),
+      prompt: async (prompt) => {
+        if (signal.aborted) return;
+        await session!.prompt(prompt);
+      },
       abort: async () => {
-        await session!.abort();
+        await abortSession();
       },
       dispose: async () => {
+        signal.removeEventListener("abort", onSignalAbort);
         unsubscribe();
         session!.dispose();
       },

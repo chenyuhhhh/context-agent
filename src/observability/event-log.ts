@@ -40,6 +40,8 @@ export class EventLog {
   readonly #debug: boolean;
   readonly #retentionDays: number;
   readonly #now: () => Date;
+  readonly #pending = new Set<Promise<unknown>>();
+  #failedAppends = 0;
 
   constructor(options: EventLogOptions) {
     this.#directory = options.directory;
@@ -50,18 +52,66 @@ export class EventLog {
 
   get debug(): boolean { return this.#debug; }
 
-  async append(input: Omit<ProductEvent, "id" | "at"> & Partial<Pick<ProductEvent, "id" | "at">>): Promise<ProductEvent> {
-    const now = this.#now();
-    const event: ProductEvent = {
-      ...input,
-      id: input.id ?? crypto.randomUUID(),
-      at: input.at ?? now.toISOString(),
-      data: input.data ? (this.#debug ? structuredClone(input.data) : sanitize(input.data) as Record<string, unknown>) : undefined,
+  /** Number of best-effort `append()` calls whose write failed and was swallowed. */
+  get failedAppends(): number { return this.#failedAppends; }
+
+  append(input: Omit<ProductEvent, "id" | "at"> & Partial<Pick<ProductEvent, "id" | "at">>): Promise<ProductEvent> {
+    const work = (async (): Promise<ProductEvent> => {
+      let event: ProductEvent | undefined;
+      try {
+        const now = this.#now();
+        event = {
+          ...input,
+          id: input.id ?? crypto.randomUUID(),
+          at: input.at ?? now.toISOString(),
+          data: input.data ? (this.#debug ? structuredClone(input.data) : sanitize(input.data) as Record<string, unknown>) : undefined,
+        };
+        const target = path.join(this.#directory, this.#debug ? "debug" : "events", `${event.at.slice(0, 10)}.jsonl`);
+        await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await appendFile(target, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
+        return event;
+      } catch {
+        this.#failedAppends += 1;
+        return (
+          event ?? {
+            ...input,
+            id: input.id ?? crypto.randomUUID(),
+            at: input.at ?? new Date().toISOString(),
+            data: undefined,
+          }
+        );
+      }
+    })();
+    this.#pending.add(work);
+    void work.then(() => {
+      this.#pending.delete(work);
+    });
+    return work;
+  }
+
+  async flush(timeoutMs?: number): Promise<void> {
+    const drain = async (): Promise<void> => {
+      while (this.#pending.size > 0) {
+        await Promise.allSettled([...this.#pending]);
+      }
     };
-    const target = path.join(this.#directory, this.#debug ? "debug" : "events", `${event.at.slice(0, 10)}.jsonl`);
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await appendFile(target, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
-    return event;
+    if (timeoutMs === undefined) {
+      await drain();
+      return;
+    }
+    if (this.#pending.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        drain(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async purgeDebug(): Promise<void> {

@@ -1,6 +1,16 @@
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TrustedGitWorktree } from "../sandbox/bwrap-sandbox.js";
+import { resolveSymlinks, resolveSymlinksWithinRoot } from "../tool-policy/path-resolution.js";
+import {
+  buildWorkspaceSensitiveScanIndex,
+  evaluateWorkspacePathSensitivity,
+  isFileContentSensitive,
+  isPathDeniedBySensitiveScan,
+  isSensitivePath,
+} from "../tool-policy/sensitive-paths.js";
 import type { DelegatedRole, RoleContract } from "./contracts.js";
 import { getRoleContract } from "./contracts.js";
 import type { ModelBinding } from "./model-bindings.js";
@@ -28,8 +38,10 @@ export interface RunRequest {
   taskId: string;
   /** Optional working directory override (used for detached Git worktree runs). */
   cwd?: string;
-  /** Extra paths writable inside sandbox for worktree git metadata. */
+  /** Extra paths writable inside sandbox (never overrides read-only git metadata protections). */
   extraWritablePaths?: readonly string[];
+  /** Trusted linked-worktree git metadata supplied by WorktreeManager. */
+  gitWorktree?: TrustedGitWorktree;
   contextPacketId?: string;
   context?: string;
   timeoutMs?: number;
@@ -113,7 +125,6 @@ function addUsage(left: UsageSummary, right: UsageSummary): UsageSummary {
 
 export function createLocalEvidenceVerifier(defaultCwd: string, options: { allowOutsideProject?: boolean } = {}): EvidenceVerifier {
   const defaultRoot = path.resolve(defaultCwd);
-  const sensitive = /(^|[\\/])(\.ssh|\.aws|\.gnupg|credentials?|auth\.json)([\\/]|$)/i;
   return async (evidence, context) => {
     const root = context.cwd ? path.resolve(context.cwd) : defaultRoot;
     if (evidence.kind === "tool" || evidence.kind === "run") {
@@ -145,12 +156,64 @@ export function createLocalEvidenceVerifier(defaultCwd: string, options: { allow
     }
     const sourcePath = evidence.source.replace(/(?::\d+(?:-\d+)?)$/, "");
     const target = path.resolve(root, sourcePath);
-    if (sensitive.test(target)) return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
-    if (target !== root && !target.startsWith(`${root}${path.sep}`) && !options.allowOutsideProject) {
+
+    if (options.allowOutsideProject) {
+      if (isSensitivePath(sourcePath) || isSensitivePath(target)) {
+        return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+      }
+      let realTarget: string;
+      try {
+        realTarget = resolveSymlinks(target);
+      } catch {
+        return { ...evidence, verified: false, issue: "file evidence does not exist" };
+      }
+      if (isSensitivePath(realTarget) || isFileContentSensitive(realTarget)) {
+        return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+      }
+      try {
+        await stat(realTarget);
+        return { ...evidence, verified: true };
+      } catch {
+        return { ...evidence, verified: false, issue: "file evidence does not exist" };
+      }
+    }
+
+    let realRoot: string;
+    try {
+      realRoot = resolveSymlinks(root);
+    } catch {
+      realRoot = root;
+    }
+
+    const resolved = resolveSymlinksWithinRoot(realRoot, target, { aliasRoot: root });
+    if (!resolved.inside) {
+      if (isSensitivePath(sourcePath) || isSensitivePath(target)) {
+        return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+      }
       return { ...evidence, verified: false, issue: "file evidence is outside the project" };
     }
+
+    if (existsSync(realRoot)) {
+      try {
+        const scanIndex = buildWorkspaceSensitiveScanIndex(realRoot);
+        if (isPathDeniedBySensitiveScan(scanIndex, resolved.real)) {
+          return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+        }
+      } catch {
+        return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+      }
+    }
+
+    const sensitivity = evaluateWorkspacePathSensitivity(realRoot, target, { aliasRoot: root });
+    if (!sensitivity.inside) {
+      return { ...evidence, verified: false, issue: "file evidence is outside the project" };
+    }
+    if (sensitivity.sensitive) {
+      return { ...evidence, verified: false, issue: "sensitive file evidence is excluded" };
+    }
+
     try {
-      await stat(target);
+      await stat(resolved.real);
       return { ...evidence, verified: true };
     } catch {
       return { ...evidence, verified: false, issue: "file evidence does not exist" };

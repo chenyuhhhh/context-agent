@@ -63,7 +63,7 @@ export const DEFAULT_FLUSH_CONFIG: FlushConfig = {
   softThresholdTokens: 4_000,
   maxFlushWriteChars: 8_000,
   idleTimeoutMs: 300_000,
-  compactionTimeoutMs: 60_000,
+  compactionTimeoutMs: 30_000,
   shutdownTimeoutMs: 15_000,
 };
 
@@ -114,7 +114,38 @@ export function shouldFlush(options: {
   return options.contextTokens >= compactionThreshold - options.config.softThresholdTokens;
 }
 
-export function buildFlushSystemPrompt(previousFlush?: string): string {
-  if (!previousFlush?.trim()) return FLUSH_SYSTEM_PROMPT;
-  return `${FLUSH_DELTA_SYSTEM_PROMPT}${previousFlush.trim()}`;
+/**
+ * Default upper bound on prior-flush characters injected into the delta flush system prompt so
+ * `FLUSH_DELTA_SYSTEM_PROMPT + previousFlush` stays inside `MEMORY_PROMPT_RESERVE_TOKENS`.
+ */
+export const DEFAULT_MAX_PREVIOUS_FLUSH_CHARS = 8_000;
+const PREVIOUS_FLUSH_OMITTED_PREFIX = "[... earlier session notes omitted ...]\n\n";
+
+/**
+ * Bound prior-flush text to `maxChars` by keeping the most recent (trailing) portion.
+ */
+export function boundPreviousFlush(previousFlush: string, maxChars = DEFAULT_MAX_PREVIOUS_FLUSH_CHARS): string {
+  const trimmed = previousFlush.trim();
+  if (!trimmed || maxChars <= 0) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= PREVIOUS_FLUSH_OMITTED_PREFIX.length + 32) {
+    return trimmed.slice(trimmed.length - maxChars).trimStart();
+  }
+  const tailBudget = maxChars - PREVIOUS_FLUSH_OMITTED_PREFIX.length;
+  let tail = trimmed.slice(trimmed.length - tailBudget);
+  const firstNewline = tail.indexOf("\n");
+  if (firstNewline >= 0 && firstNewline < Math.floor(tailBudget * 0.25)) {
+    tail = tail.slice(firstNewline + 1);
+  }
+  return `${PREVIOUS_FLUSH_OMITTED_PREFIX}${tail.trimStart()}`;
+}
+
+export function buildFlushSystemPrompt(
+  previousFlush?: string,
+  maxPreviousFlushChars = DEFAULT_MAX_PREVIOUS_FLUSH_CHARS,
+): string {
+  if (!previousFlush?.trim() || maxPreviousFlushChars <= 0) return FLUSH_SYSTEM_PROMPT;
+  const bounded = boundPreviousFlush(previousFlush, maxPreviousFlushChars);
+  if (!bounded) return FLUSH_SYSTEM_PROMPT;
+  return `${FLUSH_DELTA_SYSTEM_PROMPT}${bounded}`;
 }

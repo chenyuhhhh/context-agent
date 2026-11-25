@@ -1,5 +1,8 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
+  type AgentSession,
   type AgentSessionRuntime,
+  type AgentSessionRuntimeDiagnostic,
   type CreateAgentSessionRuntimeFactory,
   createAgentSessionFromServices,
   createAgentSessionRuntime,
@@ -10,8 +13,29 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import type { ThinkingLevel } from "../agent-runtime/model-bindings.js";
-import { createPiRunSessionFactory } from "../agent-runtime/pi-session-factory.js";
+import {
+  createPiRunSessionFactory,
+  resolveRuntimeRetrySettings,
+  type RuntimeRetryOptions,
+} from "../agent-runtime/pi-session-factory.js";
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
+import type { ContextPacket } from "../context-engine/context-packet.js";
+import {
+  DEFAULT_LEDGER_MAX_TOKENS,
+  MIN_LEDGER_USABLE_CONTEXT_TOKENS,
+} from "../context-engine/compaction/ledger.js";
+import {
+  createLedgerExtension,
+  DEFAULT_PENDING_DRAIN_BUDGET_MS,
+  drainPendingExtractions,
+  type LedgerCompletionDriver,
+  type LedgerExtractionRecord,
+} from "../context-engine/compaction/ledger-extension.js";
+import type {
+  GrepFallthroughRecord,
+  RecallOutputRecord,
+} from "../context-engine/compaction/output-recall.js";
+import { DEFAULT_USER_INSTRUCTIONS_MAX_CHARS } from "../context-engine/compaction/span-serializer.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
 import {
   createEvaluationBindings,
@@ -20,12 +44,28 @@ import {
   type EvaluationVariant,
 } from "../evaluation/config.js";
 import { featuresForVariant, productFeatures, type EvaluationFeatures } from "../evaluation/features.js";
-import { consolidateMemory, MAX_GLOBAL_CHARS } from "../memory/consolidate.js";
-import { createFlushExtension } from "../memory/flush-extension.js";
+import { consolidateMemory, MAX_GLOBAL_CHARS, type ConsolidationOutcome } from "../memory/consolidate.js";
+import { createFlushExtension, type FlushEvent } from "../memory/flush-extension.js";
 import { MemorySearchIndex } from "../memory/memory-index.js";
-import { MemoryRunner } from "../memory/memory-runner.js";
+import {
+  isMemoryModelUnavailableError,
+  MemoryModelResolver,
+} from "../memory/memory-model.js";
+import {
+  LEDGER_EXTRACTION_RETRY,
+  MemoryRunner,
+  modelSupportsThinkingLevel,
+  type MemoryModelBinding,
+} from "../memory/memory-runner.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
+import {
+  WorkspaceObservationStore,
+  type CarryPolicy,
+  type PendingExtractionEvent,
+  type RecentObservationsRenderResult,
+} from "../memory/observation-store.js";
+import { redactSecrets, redactValueDeep } from "../memory/redaction.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
 import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
@@ -45,6 +85,44 @@ import { TrustStore } from "./trust.js";
 const CONSOLIDATION_TIMEOUT_MS = 120_000;
 const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
 const SHUTDOWN_SETTLE_TIMEOUT_MS = 2_000;
+const EVENT_LOG_FLUSH_TIMEOUT_MS = 2_000;
+/** Default extraction timeout for in-session `compactionLedger` (30 s, bounding combined flush+ledger compaction delay to 60 s). */
+export const COMPACTION_LEDGER_TIMEOUT_MS = 30_000;
+
+export type ProductMemoryMode = "ledger" | "legacy-flush";
+
+export interface ProductLedgerOptions {
+  /** Un-extracted transcript character threshold for idle background extraction. Default 40,000. */
+  incrementalThresholdChars?: number;
+  /** Hard timeout in milliseconds for extraction calls. Default 60,000. */
+  timeoutMs?: number;
+  /** Hard timeout in milliseconds for shutdown extraction before writing a pending file. Default 15,000. */
+  shutdownTimeoutMs?: number;
+  /** Total wall-clock budget in milliseconds for draining pending tail files at session start. Default 10,000. */
+  pendingDrainTimeoutMs?: number;
+  /** Token cap for the "Recent observations" ambient envelope section. Default 800. */
+  recentObservationsMaxTokens?: number;
+  /** Hard entry-count cap for the "Recent observations" ambient envelope section. Default 20. */
+  recentObservationsMaxEntries?: number;
+  /** Cross-session carry policy for "Recent observations". Product default in ledger mode: `"workspace-only"`. */
+  carryPolicy?: CarryPolicy;
+  /** Number of most recent prior sessions whose environment observations carry under `"recent-sessions"` / `"recent-sessions-v2"`. Default 3. */
+  recentSessionsLimit?: number;
+  /** Maximum age in days for carried session-labelled observations under `"recent-sessions"` / `"recent-sessions-v2"`. Default 14. */
+  recentMaxAgeDays?: number;
+}
+
+export interface ProductRuntimeObserver {
+  onFlush?: (event: FlushEvent) => void;
+  onConsolidation?: (outcome: ConsolidationOutcome) => void;
+  onContextPacket?: (packet: ContextPacket) => void;
+  onLedgerExtraction?: (record: LedgerExtractionRecord) => void;
+  onRecallOutput?: (record: RecallOutputRecord) => void;
+  onGrepFallthrough?: (record: GrepFallthroughRecord) => void;
+  onMemoryModelCall?: (event: { kind: "flush" | "ledger_extraction"; phase: "start" | "end" }) => void;
+  onPendingEvent?: (event: PendingExtractionEvent) => void;
+  onRecentObservations?: (snapshot: RecentObservationsRenderResult) => void;
+}
 
 export interface CreateProductRuntimeOptions {
   cwd?: string;
@@ -70,8 +148,53 @@ export interface CreateProductRuntimeOptions {
     seed: number;
     models?: EvaluationModelConfiguration;
   };
+  /**
+   * Explicit feature override for controlled evaluations (for example disabling delegation while
+   * keeping real product memory active). When omitted, features derive from `evaluation.variant`
+   * or product defaults.
+   */
+  features?: Partial<EvaluationFeatures>;
+  /**
+   * Cross-boundary memory extraction and carry-over mode when `features.memory` is enabled.
+   * Default `"legacy-flush"` (free-form flush path). Set `"ledger"` to opt into the observation
+   * ledger v2 + workspace observation store + "Recent observations" pipeline (e.g. `xs-carry`).
+   */
+  memoryMode?: ProductMemoryMode;
+  /**
+   * Enable the in-session observation ledger v2 + `recall_output` when `memoryMode` is not
+   * `"ledger"` (matching the `ledger2` evaluation arm: version 2, compaction-only, no workspace
+   * observation store, no incremental extraction, no user-instruction pass, output index +
+   * `recall_output` enabled).
+   *
+   * Default `true` (on) for normal sessions, and `false` (off) when `evaluation` is set without an
+   * explicit `compactionLedger` override. Pass `false` (or `--no-compaction-ledger` in the CLI) to
+   * turn it off, or `true` (`--compaction-ledger`) to turn it on explicitly. When `features.memory`
+   * is enabled and `memoryMode === "ledger"`, the full cross-session ledger extension already
+   * provides this capability so a separate in-session ledger is not registered.
+   *
+   * Turns itself off automatically when:
+   * - no usable memory model can be resolved (`MemoryModelResolver` resolves to `"disabled"`,
+   *   omitting the extension and logging `memory_disabled` once), or
+   * - the active model's usable context window (`contextWindow - reserveTokens` when compaction is
+   *   enabled, else `contextWindow`) is below `MIN_LEDGER_USABLE_CONTEXT_TOKENS` (8,000 tokens),
+   *   skipping extraction/injection, hiding `recall_output`, and logging `ledger_disabled` once
+   *   (re-evaluated on `/model` switches).
+   *
+   * When `features.memory === false`, this option still governs the in-session compaction ledger
+   * without a `memoryStore` (no workspace memory files, observation store, or forget-epoch
+   * filtering).
+   */
+  compactionLedger?: boolean;
+  /** Optional tuning overrides for the observation ledger and "Recent observations" section. */
+  ledger?: ProductLedgerOptions;
+  /** Optional Pi compaction override (for example `{ enabled: false }` for unbounded context). */
+  compaction?: { enabled: boolean; reserveTokens?: number; keepRecentTokens?: number };
+  /** Optional Pi auto-retry override applied to the orchestrator and delegated role sessions. */
+  retry?: RuntimeRetryOptions;
+  /** Read-only lifecycle hooks for evaluation harnesses to record memory and context artifacts. */
+  observer?: ProductRuntimeObserver;
   modelRuntime?: ModelRuntime;
-  memoryModel?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
+  memoryModel?: MemoryModelBinding;
 }
 
 function resolveDefaultSafetyMode(requested?: SafetyMode, bwrapExecutable?: string): SafetyMode {
@@ -91,11 +214,16 @@ export async function createProductRuntime(
   await eventLog.enforceRetention();
 
   const safetyMode = resolveDefaultSafetyMode(options.safetyMode, options.sandbox?.bwrapExecutable);
-  const runtimeFeatures: EvaluationFeatures = options.evaluation
+  const baseFeatures: EvaluationFeatures = options.evaluation
     ? featuresForVariant(options.evaluation.variant)
     : productFeatures();
+  const runtimeFeatures: EvaluationFeatures = options.features
+    ? { ...baseFeatures, ...options.features }
+    : baseFeatures;
 
   const backgroundRuns = new Set<Promise<unknown>>();
+  /** Shutdown-critical runs across sessions (flush/ledger extraction); consolidation NEVER enters this set (Finding 19). */
+  const shutdownCriticalRuns = new Set<Promise<unknown>>();
   const memoryIndexes = new Set<MemorySearchIndex>();
   const memoryShutdown = new AbortController();
   const trackBackground = <T>(promise: Promise<T>): Promise<T> => {
@@ -105,6 +233,14 @@ export async function createProductRuntime(
       () => backgroundRuns.delete(promise),
     );
     return promise;
+  };
+  const trackShutdownCritical = <T>(promise: Promise<T>): Promise<T> => {
+    shutdownCriticalRuns.add(promise);
+    void promise.then(
+      () => shutdownCriticalRuns.delete(promise),
+      () => shutdownCriticalRuns.delete(promise),
+    );
+    return trackBackground(promise);
   };
 
   const modelRuntime =
@@ -116,12 +252,82 @@ export async function createProductRuntime(
       signal: options.signal,
     }));
 
+  const { main: mainRetrySettings, delegated: delegatedRetrySettings } = resolveRuntimeRetrySettings(options.retry);
+  const modelConfig = options.evaluation?.models ?? OPENAI_CODEX_MODELS;
+  let activeMainModel: Model<Api> | undefined;
+  let currentSession: AgentSession | undefined;
+  const memoryModelResolver = new MemoryModelResolver({
+    modelRuntime,
+    explicitMemoryModel: options.memoryModel,
+    defaultMemoryModel: modelConfig.memory,
+    authFilePath: paths.authFile,
+    getMainModel: () => currentSession?.model ?? activeMainModel,
+  });
+
   const createRuntime: CreateAgentSessionRuntimeFactory = async ({
     cwd: effectiveCwd,
     sessionManager,
     sessionStartEvent,
   }) => {
-    const settingsManager = SettingsManager.inMemory();
+    const settingsManager = SettingsManager.inMemory({
+      ...(options.compaction ? { compaction: options.compaction } : {}),
+      retry: mainRetrySettings,
+    });
+    const compactionSettings = settingsManager.getCompactionSettings();
+    const selectedModel = options.model
+      ? modelRuntime.getModel(options.model.provider, options.model.modelId)
+      : undefined;
+    if (options.model && !selectedModel) {
+      throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
+    }
+    if (selectedModel) {
+      activeMainModel = selectedModel;
+    } else {
+      // Match Pi's `createAgentSession` initial model rule (`sdk.js`): a restored session model
+      // counts only when the session has existing messages AND its provider has configured auth;
+      // otherwise fall back to settings default (with auth) or an authenticated available model.
+      const existingSession = sessionManager.buildSessionContext();
+      const hasExistingSession = existingSession.messages.length > 0;
+      const restored = hasExistingSession ? existingSession.model : undefined;
+      const restoredModel = restored ? modelRuntime.getModel(restored.provider, restored.modelId) : undefined;
+      const usableRestored =
+        restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider) ? restoredModel : undefined;
+      const defaultProvider = settingsManager.getDefaultProvider();
+      const defaultModelId = settingsManager.getDefaultModel();
+      const settingsDefault =
+        !usableRestored && defaultProvider && defaultModelId
+          ? modelRuntime.getModel(defaultProvider, defaultModelId)
+          : undefined;
+      const usableDefault =
+        settingsDefault && modelRuntime.hasConfiguredAuth(settingsDefault.provider) ? settingsDefault : undefined;
+      activeMainModel = usableRestored ?? usableDefault ?? modelRuntime.getAvailableSnapshot()[0];
+    }
+    currentSession = undefined;
+
+    const memoryMode: ProductMemoryMode = options.memoryMode ?? "legacy-flush";
+    const useLedgerMemory = runtimeFeatures.memory && memoryMode === "ledger";
+    const useInSessionCompactionLedger =
+      !useLedgerMemory && (options.compactionLedger ?? !options.evaluation);
+    const carryPolicy: CarryPolicy = options.ledger?.carryPolicy ?? "workspace-only";
+    let activeContextWindow: number | undefined = activeMainModel?.contextWindow;
+    const resolveLedgerMaxTokens = (contextWindow?: number): number => {
+      // Once the session exists, its active model is authoritative: an unknown (`undefined` or
+      // non-positive) window after a model switch must never fall back to a previous model's window.
+      const effectiveWindow =
+        contextWindow ?? (currentSession?.model ? currentSession.model.contextWindow : activeContextWindow);
+      // A non-positive window is Pi's placeholder for a model it could not resolve: that is
+      // "unknown", not "small", so it must not disable the ledger.
+      if (typeof effectiveWindow === "number" && Number.isFinite(effectiveWindow) && effectiveWindow > 0) {
+        const usable = compactionSettings.enabled
+          ? effectiveWindow - compactionSettings.reserveTokens
+          : effectiveWindow;
+        if (usable < MIN_LEDGER_USABLE_CONTEXT_TOKENS) return 0;
+        return compactionSettings.enabled
+          ? Math.min(DEFAULT_LEDGER_MAX_TOKENS, Math.floor(0.1 * usable))
+          : DEFAULT_LEDGER_MAX_TOKENS;
+      }
+      return DEFAULT_LEDGER_MAX_TOKENS;
+    };
     const maskedDirectories = [paths.configDir, paths.dataDir];
     const maskedFiles = [paths.authFile];
 
@@ -157,7 +363,7 @@ export async function createProductRuntime(
       recentEvents: [],
       safetyMode,
       sandboxStatus: mainSandbox
-        ? `Bubblewrap kernel sandbox active (network=${mainSandbox.networkEnabled ? "enabled" : "unshared"}, .git/hooks write-deny=enforced)`
+        ? `Bubblewrap kernel sandbox active (network=${mainSandbox.networkEnabled ? "enabled" : "unshared"}, .git & existing protected paths read-only)`
         : safetyMode === "external-isolated"
           ? "Harbor task container: externally managed isolation boundary"
           : undefined,
@@ -165,10 +371,26 @@ export async function createProductRuntime(
 
     const memoryStore = new MemoryStore(paths.memoryDir, effectiveCwd);
     await memoryStore.ensureScaffold();
+    const observationStore = useLedgerMemory
+      ? new WorkspaceObservationStore(memoryStore, {
+          onTornTail: (repair) => {
+            void eventLog.append({
+              category: "memory",
+              type: "observation_store_torn_tail_repaired",
+              projectId: effectiveCwd,
+              sessionId: sessionManager.getSessionId(),
+              data: {
+                file: repair.file,
+                droppedBytes: repair.droppedBytes,
+                preview: repair.preview,
+              },
+            });
+          },
+        })
+      : undefined;
     const memoryIndex = new MemorySearchIndex(memoryStore.searchIndexFile);
     memoryIndexes.add(memoryIndex);
 
-    const modelConfig = options.evaluation?.models ?? OPENAI_CODEX_MODELS;
     const bindings = createEvaluationBindings(modelConfig);
     const runManager = new RunManager({
       bindings,
@@ -183,6 +405,7 @@ export async function createProductRuntime(
         maskedFiles,
         memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
         memoryIndex: runtimeFeatures.memory ? memoryIndex : undefined,
+        retry: delegatedRetrySettings,
       }),
       measurement: createLocalRunMeasurement(effectiveCwd, {
         includeTaskAbsolutePaths: safetyMode === "external-isolated",
@@ -203,16 +426,62 @@ export async function createProductRuntime(
     });
 
     const trustStore = new TrustStore(paths.trustFile);
+    /** Shutdown-critical work owned by this session (ledger/flush extraction only — never consolidation). */
+    const sessionShutdownWork = new Set<Promise<unknown>>();
+    const sessionShutdown = new AbortController();
+    const onRuntimeAbort = (): void => sessionShutdown.abort();
+    if (memoryShutdown.signal.aborted) {
+      sessionShutdown.abort();
+    } else {
+      memoryShutdown.signal.addEventListener("abort", onRuntimeAbort, { once: true });
+    }
+    const trackSessionShutdownWork = <T>(promise: Promise<T>): Promise<T> => {
+      trackShutdownCritical(promise);
+      sessionShutdownWork.add(promise);
+      void promise.then(
+        () => sessionShutdownWork.delete(promise),
+        () => sessionShutdownWork.delete(promise),
+      );
+      return promise;
+    };
+
+    let sessionActive = true;
+    let invalidateContextSources: (() => void) | undefined;
+    let invalidateLedgerHydration: (() => void) | undefined;
+    let syncLedgerBudget: ((contextWindow?: number) => void) | undefined;
+    const safeInvalidate = (): void => {
+      if (sessionActive) {
+        invalidateContextSources?.();
+      }
+    };
+
     const contextExtension = createProductContextExtension({
       projectId: effectiveCwd,
       root: effectiveCwd,
       trusted: () => trustStore.isTrusted(effectiveCwd),
       store: retrievalStore,
       memoryStore,
+      observationStore,
+      sessionId: sessionManager.getSessionId(),
+      contextWindow: selectedModel?.contextWindow,
       includeMemory: runtimeFeatures.memory,
+      includeRecentObservations: useLedgerMemory,
+      freezeMemorySnapshot: useLedgerMemory,
+      recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
+      recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
+      carryPolicy,
+      recentObservationsRecentSessions: options.ledger?.recentSessionsLimit,
+      recentObservationsMaxAgeDays: options.ledger?.recentMaxAgeDays,
       state: uiState,
       currentTask: () => uiState,
+      registerInvalidate: (fn) => {
+        invalidateContextSources = fn;
+      },
+      onRecentObservations: (snapshot) => {
+        options.observer?.onRecentObservations?.(snapshot);
+      },
       onPacket: (packet) => {
+        options.observer?.onContextPacket?.(packet);
         void eventLog.append({
           category: "packet",
           type: "packet_built",
@@ -230,30 +499,268 @@ export async function createProductRuntime(
       },
     });
 
+    const wantsMemoryWork = runtimeFeatures.memory || useInSessionCompactionLedger;
+    let resolvedMemoryModel = await memoryModelResolver.resolve();
+    const memoryWorkEnabled = resolvedMemoryModel.source !== "disabled";
+    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
+
+    if (wantsMemoryWork && resolvedMemoryModel.unavailableReason) {
+      const safeReason = redactSecrets(resolvedMemoryModel.unavailableReason).content;
+      const level = resolvedMemoryModel.source === "explicit" ? "error" : "warning";
+      runtimeDiagnostics.push({ type: level, message: safeReason });
+      startupNotifications.push({ message: safeReason, level });
+      if (resolvedMemoryModel.source === "disabled") {
+        const disabledEvent = await eventLog.append({
+          category: "memory",
+          type: "memory_disabled",
+          projectId: effectiveCwd,
+          sessionId: sessionManager.getSessionId(),
+          status: "disabled",
+          data: {
+            reason: safeReason,
+            defaultMemoryModel: `${modelConfig.memory.provider}/${modelConfig.memory.modelId}`,
+            ...(activeMainModel ? { mainModel: `${activeMainModel.provider}/${activeMainModel.id}` } : {}),
+            remediation: "Configure credentials for a supported provider or pass --memory-model <provider>/<modelId>[:thinking].",
+          },
+        });
+        uiState.recentEvents.push(disabledEvent);
+      }
+    }
+
     const productExtension = createProductExtension({
       projectId: effectiveCwd,
       sessionId: sessionManager.getSessionId(),
       store: retrievalStore,
       memoryStore,
+      observationStore,
       eventLog,
       exportsDirectory: `${paths.logsDir}/exports`,
       state: uiState,
+      ledgerMode: useLedgerMemory,
+      startupNotifications,
       trust: {
         root: effectiveCwd,
         isTrusted: () => trustStore.isTrusted(effectiveCwd),
         setTrusted: (trusted) => trustStore.setTrusted(effectiveCwd, trusted),
       },
+      onTrustChanged: () => {
+        safeInvalidate();
+      },
+      onMemoryForget: () => {
+        safeInvalidate();
+      },
+      onModelSelect: async (model) => {
+        activeContextWindow = model?.contextWindow;
+        if (model && modelRuntime.getModel(model.provider, model.id)) {
+          activeMainModel = model;
+        }
+        resolvedMemoryModel = await memoryModelResolver.resolve();
+        syncLedgerBudget?.(activeContextWindow);
+      },
       onSessionShutdown: async () => {
+        sessionActive = false;
+        invalidateContextSources = undefined;
         await runManager.cancelAll("session_replaced");
+        // Invariant 9: session replacement (/new, /resume, /fork) waits ONLY for shutdown-critical
+        // extraction work, never for workspace consolidation, and closes per-session resources.
+        if (sessionShutdownWork.size > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled([...sessionShutdownWork]),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+        sessionShutdown.abort();
+        if (sessionShutdownWork.size > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled([...sessionShutdownWork]),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+        memoryShutdown.signal.removeEventListener("abort", onRuntimeAbort);
+        memoryIndexes.delete(memoryIndex);
+        try {
+          memoryIndex.close();
+        } catch {
+          // Ignore close errors during session teardown.
+        }
       },
     });
 
+    const reportedUnavailableMemoryModelSessions = new Set<string>();
+    const reportedUnavailableFlushSessions = new Set<string>();
+
     const memoryRunner = new MemoryRunner({
       modelRuntime,
-      binding: options.memoryModel ?? modelConfig.memory,
+      binding: resolvedMemoryModel.binding,
+      resolveBinding: async () => (await memoryModelResolver.resolve()).binding,
       cwd: effectiveCwd,
       agentDir: paths.configDir,
     });
+
+    const ledgerComplete: LedgerCompletionDriver = async (
+      systemPrompt,
+      userMessage,
+      signal,
+      timeoutMs,
+      driverOptions,
+    ) => {
+      options.observer?.onMemoryModelCall?.({ kind: "ledger_extraction", phase: "start" });
+      try {
+        const purpose = driverOptions?.purpose ?? "ledger_extraction";
+        let thinkingLevelOverride: ThinkingLevel | undefined;
+        if (purpose === "ledger_extraction") {
+          const resolved = await memoryModelResolver.resolve();
+          if (
+            !resolved.thinkingLevelExplicit &&
+            resolved.model &&
+            modelSupportsThinkingLevel(resolved.model, "medium")
+          ) {
+            thinkingLevelOverride = "medium";
+          }
+        }
+        return await memoryRunner.complete(systemPrompt, userMessage, signal, timeoutMs, {
+          retry: LEDGER_EXTRACTION_RETRY,
+          ...(thinkingLevelOverride
+            ? { thinkingLevel: thinkingLevelOverride, requireThinkingLevelSupport: true }
+            : {}),
+          ...(driverOptions?.onUsage ? { onUsage: driverOptions.onUsage } : {}),
+        });
+      } finally {
+        options.observer?.onMemoryModelCall?.({ kind: "ledger_extraction", phase: "end" });
+      }
+    };
+
+    const recordLedgerExtraction = (record: LedgerExtractionRecord): void => {
+      const safeError = record.error ? redactSecrets(record.error).content : undefined;
+      options.observer?.onLedgerExtraction?.(
+        safeError !== undefined ? { ...record, error: safeError } : record,
+      );
+      const currentSessionId = sessionManager.getSessionId();
+      const currentBinding = memoryModelResolver.peek()?.binding ?? resolvedMemoryModel.binding;
+      if (isMemoryModelUnavailableError(safeError, currentBinding)) {
+        memoryModelResolver.invalidate();
+        if (reportedUnavailableMemoryModelSessions.has(currentSessionId)) {
+          return;
+        }
+        reportedUnavailableMemoryModelSessions.add(currentSessionId);
+      } else if (!safeError) {
+        reportedUnavailableMemoryModelSessions.delete(currentSessionId);
+      }
+      void eventLog.append({
+        category: "memory",
+        type: safeError ? "ledger_extraction_failed" : "ledger_extraction",
+        projectId: effectiveCwd,
+        sessionId: currentSessionId,
+        status: safeError ? "failed" : "completed",
+        durationMs: record.durationMs,
+        usage: {
+          inputTokens: record.usage.inputTokens,
+          outputTokens: record.usage.outputTokens,
+          cacheReadTokens: record.usage.cacheReadTokens,
+          cacheWriteTokens: record.usage.cacheWriteTokens,
+          cost: record.usage.cost,
+          modelCalls: record.usage.modelCalls,
+        },
+        data: {
+          trigger: record.trigger ?? "compaction",
+          reason: record.reason,
+          compactionIndex: record.compactionIndex,
+          ...(record.thinkingLevel ? { thinkingLevel: record.thinkingLevel } : {}),
+          entriesAdded: record.entriesAdded,
+          entriesSuperseded: record.entriesSuperseded,
+          entriesEvicted: record.entriesEvicted,
+          activeCount: record.activeCount,
+          renderedTokenEstimate: record.renderedTokenEstimate,
+          ...(record.extractionRetries ? { extractionRetries: record.extractionRetries } : {}),
+          ...(record.spansCarriedOver ? { spansCarriedOver: record.spansCarriedOver } : {}),
+          ...(record.spansRecoveredViaCarryOver ? { spansRecoveredViaCarryOver: record.spansRecoveredViaCarryOver } : {}),
+          ...(record.spansLost ? { spansLost: record.spansLost } : {}),
+          ...(safeError ? { error: safeError } : {}),
+        },
+      });
+    };
+
+    const recordPendingEvent = (event: PendingExtractionEvent): void => {
+      const safeReason = event.reason ? redactSecrets(event.reason).content : undefined;
+      const safeError = event.error ? redactSecrets(event.error).content : undefined;
+      const cleanEvent: PendingExtractionEvent = {
+        ...event,
+        ...(safeReason !== undefined ? { reason: safeReason } : {}),
+        ...(safeError !== undefined ? { error: safeError } : {}),
+      };
+      options.observer?.onPendingEvent?.(cleanEvent);
+      void eventLog.append({
+        category: "memory",
+        type: `ledger_pending_${cleanEvent.action}`,
+        projectId: effectiveCwd,
+        sessionId: sessionManager.getSessionId(),
+        status: cleanEvent.action === "failed" ? "failed" : cleanEvent.action,
+        ...(cleanEvent.usage
+          ? {
+              usage: {
+                inputTokens: cleanEvent.usage.inputTokens,
+                outputTokens: cleanEvent.usage.outputTokens,
+                cacheReadTokens: cleanEvent.usage.cacheReadTokens,
+                cacheWriteTokens: cleanEvent.usage.cacheWriteTokens,
+                cost: cleanEvent.usage.cost,
+                modelCalls: cleanEvent.usage.modelCalls,
+              },
+            }
+          : {}),
+        data: {
+          pendingId: cleanEvent.pendingId,
+          targetSessionId: cleanEvent.sessionId,
+          ...(cleanEvent.entriesAdded !== undefined ? { entriesAdded: cleanEvent.entriesAdded } : {}),
+          ...(cleanEvent.attempts !== undefined ? { attempts: cleanEvent.attempts } : {}),
+          ...(cleanEvent.quarantinePath ? { quarantinePath: cleanEvent.quarantinePath } : {}),
+          ...(cleanEvent.action === "quarantined" ? { retryCommand: "/memory retry" } : {}),
+          ...(safeReason ? { reason: safeReason } : {}),
+          ...(safeError ? { error: safeError } : {}),
+        },
+      });
+    };
+
+    const recordLedgerDisabled = (event: { reason: string; contextWindow?: number }): void => {
+      const effectiveWindow =
+        event.contextWindow ?? (currentSession?.model ? currentSession.model.contextWindow : activeContextWindow);
+      const usableTokens =
+        typeof effectiveWindow === "number" && Number.isFinite(effectiveWindow)
+          ? compactionSettings.enabled
+            ? effectiveWindow - compactionSettings.reserveTokens
+            : effectiveWindow
+          : undefined;
+      void eventLog.append({
+        category: "memory",
+        type: "ledger_disabled",
+        projectId: effectiveCwd,
+        sessionId: sessionManager.getSessionId(),
+        status: "skipped",
+        data: {
+          reason: event.reason,
+          ...(effectiveWindow !== undefined ? { contextWindow: effectiveWindow } : {}),
+          ...(compactionSettings.enabled ? { reserveTokens: compactionSettings.reserveTokens } : {}),
+          ...(usableTokens !== undefined ? { usableTokens } : {}),
+          minUsableTokens: MIN_LEDGER_USABLE_CONTEXT_TOKENS,
+        },
+      });
+    };
 
     const extensionFactories = [
       {
@@ -267,31 +774,123 @@ export async function createProductRuntime(
       ...(runtimeFeatures.contextPacket === false
         ? []
         : [{ name: "context-agent-envelope", factory: contextExtension, hidden: true }]),
-      ...(runtimeFeatures.memory
+      ...(runtimeFeatures.memory && memoryWorkEnabled
+        ? useLedgerMemory
+          ? [
+              {
+                name: "context-agent-ledger",
+                hidden: true,
+                factory: createLedgerExtension({
+                  version: 2,
+                  complete: ledgerComplete,
+                  projectRoot: effectiveCwd,
+                  resolveMaxSpanChars: () =>
+                    memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                  maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                  resolveMaxTokens: resolveLedgerMaxTokens,
+                  recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
+                  recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
+                  carryPolicy,
+                  recentObservationsRecentSessions: options.ledger?.recentSessionsLimit,
+                  recentObservationsMaxAgeDays: options.ledger?.recentMaxAgeDays,
+                  includeUserInstructions: true,
+                  incremental: true,
+                  incrementalThresholdChars: options.ledger?.incrementalThresholdChars,
+                  timeoutMs: options.ledger?.timeoutMs,
+                  shutdownTimeoutMs: options.ledger?.shutdownTimeoutMs,
+                  pendingDrainTimeoutMs: options.ledger?.pendingDrainTimeoutMs,
+                  sessionId: sessionManager.getSessionId(),
+                  memoryStore,
+                  observationStore,
+                  track: trackSessionShutdownWork,
+                  signal: sessionShutdown.signal,
+                  onExtraction: recordLedgerExtraction,
+                  onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
+                  onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
+                  onPendingEvent: recordPendingEvent,
+                  onDisabled: recordLedgerDisabled,
+                  registerInvalidateHydration: (fn) => {
+                    invalidateLedgerHydration = fn;
+                  },
+                  registerSyncBudget: (fn) => {
+                    syncLedgerBudget = fn;
+                  },
+                }),
+              },
+            ]
+          : [
+              {
+                name: "context-agent-memory-flush",
+                hidden: true,
+                factory: createFlushExtension({
+                  store: memoryStore,
+                  runner: memoryRunner,
+                  sessionId: sessionManager.getSessionId(),
+                  reserveTokens: compactionSettings.reserveTokens,
+                  maxSpanChars: resolvedMemoryModel.maxSpanChars,
+                  resolveMaxSpanChars: () =>
+                    memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                  isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
+                  onModelCall: (phase) => options.observer?.onMemoryModelCall?.({ kind: "flush", phase }),
+                  track: trackSessionShutdownWork,
+                  signal: sessionShutdown.signal,
+                  onFlush: (event) => {
+                    options.observer?.onFlush?.(event);
+                    const currentSessionId = sessionManager.getSessionId();
+                    const currentBinding = memoryModelResolver.peek()?.binding ?? resolvedMemoryModel.binding;
+                    if (event.status.startsWith("failed:")) {
+                      const errDetail = event.status.slice("failed:".length);
+                      if (isMemoryModelUnavailableError(errDetail, currentBinding)) {
+                        memoryModelResolver.invalidate();
+                        if (reportedUnavailableFlushSessions.has(currentSessionId)) {
+                          return;
+                        }
+                        reportedUnavailableFlushSessions.add(currentSessionId);
+                      }
+                    } else if (event.status === "accepted" || event.status === "nothing-to-store") {
+                      reportedUnavailableFlushSessions.delete(currentSessionId);
+                    }
+                    void eventLog.append({
+                      category: "memory",
+                      type: "memory_flush",
+                      projectId: effectiveCwd,
+                      sessionId: currentSessionId,
+                      data: {
+                        status: event.status,
+                        chars: event.chars,
+                        trigger: event.trigger,
+                        usage: event.usage,
+                        ...(event.redacted ? { redacted: event.redacted } : {}),
+                      },
+                    });
+                  },
+                }),
+              },
+            ]
+        : []),
+      ...(useInSessionCompactionLedger && memoryWorkEnabled
         ? [
             {
-              name: "context-agent-memory-flush",
+              name: "context-agent-compaction-ledger",
               hidden: true,
-              factory: createFlushExtension({
-                store: memoryStore,
-                runner: memoryRunner,
-                sessionId: sessionManager.getSessionId(),
-                track: trackBackground,
-                signal: memoryShutdown.signal,
-                onFlush: (event) => {
-                  void eventLog.append({
-                    category: "memory",
-                    type: "memory_flush",
-                    projectId: effectiveCwd,
-                    sessionId: sessionManager.getSessionId(),
-                    data: {
-                      status: event.status,
-                      chars: event.chars,
-                      trigger: event.trigger,
-                      usage: event.usage,
-                      ...(event.redacted ? { redacted: event.redacted } : {}),
-                    },
-                  });
+              factory: createLedgerExtension({
+                version: 2,
+                complete: ledgerComplete,
+                projectRoot: effectiveCwd,
+                resolveMaxSpanChars: () =>
+                  memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                resolveMaxTokens: resolveLedgerMaxTokens,
+                timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
+                ...(runtimeFeatures.memory ? { memoryStore } : {}),
+                track: trackSessionShutdownWork,
+                signal: sessionShutdown.signal,
+                onExtraction: recordLedgerExtraction,
+                onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
+                onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
+                onDisabled: recordLedgerDisabled,
+                registerSyncBudget: (fn) => {
+                  syncLedgerBudget = fn;
                 },
               }),
             },
@@ -310,13 +909,6 @@ export async function createProductRuntime(
         runtimeFeatures.delegation ? ORCHESTRATION_SKILL_PROMPT : BASE_SYSTEM_PROMPT,
       ),
     });
-
-    const selectedModel = options.model
-      ? modelRuntime.getModel(options.model.provider, options.model.modelId)
-      : undefined;
-    if (options.model && !selectedModel) {
-      throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
-    }
 
     const policyContext = {
       role: "orchestrator" as const,
@@ -350,7 +942,7 @@ export async function createProductRuntime(
               data: {
                 contextPacketId: exchange.contextPacketId,
                 isolation: exchange.isolation,
-                content: exchange,
+                content: redactValueDeep(exchange),
               },
             });
           },
@@ -372,7 +964,7 @@ export async function createProductRuntime(
                 cost: result.usage.cost,
                 modelCalls: result.usage.modelCalls,
               },
-              data: { content: result },
+              data: { content: redactValueDeep(result) },
             });
           },
         })
@@ -384,22 +976,79 @@ export async function createProductRuntime(
           index: memoryIndex,
           projectId: effectiveCwd,
           sessionId: sessionManager.getSessionId(),
+          ledgerMode: useLedgerMemory,
         })
       : [];
 
+    const extensionToolNames = services.resourceLoader
+      .getExtensions()
+      .extensions.flatMap((extension) => Array.from(extension.tools.keys()));
     const tools = [...baseTools, ...delegationTools, ...memoryTools];
+    const allowedToolNames = [...new Set([...tools.map((tool) => tool.name), ...extensionToolNames])];
     const created = await createAgentSessionFromServices({
       services,
       sessionManager,
       sessionStartEvent,
-      tools: tools.map((tool) => tool.name),
+      tools: allowedToolNames,
       noTools: "builtin",
       customTools: tools,
       model: selectedModel,
       thinkingLevel: options.model?.thinkingLevel,
     });
+    currentSession = created.session;
+    if (created.session.model && modelRuntime.getModel(created.session.model.provider, created.session.model.id)) {
+      activeMainModel = created.session.model;
+    }
+    resolvedMemoryModel = await memoryModelResolver.resolve();
+    activeContextWindow = created.session.model ? created.session.model.contextWindow : activeContextWindow;
+    syncLedgerBudget?.(activeContextWindow);
 
-    if (runtimeFeatures.memory && !options.evaluation) {
+    // Reconcile any behind-the-store session notes on session start (Design decision 3) and
+    // synchronously drain pending tail extractions AFTER the active model's context window is
+    // resolved so startup drain enforces the exact same token cap under lazy model resolution
+    // (Finding 20), STILL before the first model call and before background consolidation (Invariant 3).
+    const startupLedgerMaxTokens = resolveLedgerMaxTokens(activeContextWindow);
+    if (useLedgerMemory && observationStore && !options.evaluation) {
+      // Reconciling notes from the store needs no model call, so it does not depend on the cap.
+      await memoryStore.reconcileSessionNotesFromStore().catch(() => undefined);
+      if (memoryWorkEnabled && startupLedgerMaxTokens > 0) {
+        const drainRes = await drainPendingExtractions({
+          complete: ledgerComplete,
+          memoryStore,
+          observationStore,
+          projectRoot: effectiveCwd,
+          version: 2,
+          includeUserInstructions: true,
+          maxTokens: startupLedgerMaxTokens,
+          maxUserChars: Math.min(DEFAULT_USER_INSTRUCTIONS_MAX_CHARS, resolvedMemoryModel.maxSpanChars),
+          recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
+          recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
+          carryPolicy,
+          recentObservationsRecentSessions: options.ledger?.recentSessionsLimit,
+          recentObservationsMaxAgeDays: options.ledger?.recentMaxAgeDays,
+          budgetMs: options.ledger?.pendingDrainTimeoutMs ?? DEFAULT_PENDING_DRAIN_BUDGET_MS,
+          timeoutMs: options.ledger?.timeoutMs,
+          signal: sessionShutdown.signal,
+          onPendingEvent: recordPendingEvent,
+          onExtraction: recordLedgerExtraction,
+        }).catch((error) => {
+          const errMsg = redactSecrets(error instanceof Error ? error.message : String(error)).content;
+          recordPendingEvent({
+            action: "failed",
+            pendingId: "drain",
+            sessionId: sessionManager.getSessionId(),
+            error: errMsg,
+          });
+          return undefined;
+        });
+        if (drainRes && drainRes.processed > 0) {
+          invalidateLedgerHydration?.();
+          safeInvalidate();
+        }
+      }
+    }
+
+    if (runtimeFeatures.memory && memoryWorkEnabled && !options.evaluation) {
       trackBackground(
         memoryStore
           .readCurated("global")
@@ -426,39 +1075,52 @@ export async function createProductRuntime(
           data,
         });
 
+      // Consolidation runs in runtime-level backgroundRuns: never blocks /new, /resume, or /fork
+      // (Invariant 9) and never rewrites the active session's frozen envelope mid-session (Invariant 5).
       trackBackground(
         consolidateMemory({
           store: memoryStore,
           projectRoot: effectiveCwd,
+          ledgerMode: useLedgerMemory,
+          maxInputChars: resolvedMemoryModel.maxSpanChars,
           complete: (systemPrompt, userMessage) =>
             memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
           onOversizedGlobal: (chars) => {
             void auditConsolidation({ status: "global_memory_oversized", chars });
           },
         })
-          .then((outcome) =>
-            auditConsolidation({
-              status: outcome.status,
-              ...(outcome.status === "completed"
+          .then((outcome) => {
+            const sanitizedOutcome =
+              "reason" in outcome && outcome.reason
+                ? { ...outcome, reason: redactSecrets(outcome.reason).content }
+                : outcome;
+            options.observer?.onConsolidation?.(sanitizedOutcome);
+            return auditConsolidation({
+              status: sanitizedOutcome.status,
+              ...(sanitizedOutcome.status === "completed"
                 ? {
-                    charsWritten: outcome.charsWritten,
-                    topicsWritten: outcome.topicsWritten,
-                    cleaned: outcome.cleanedStems.length,
-                    ...(outcome.stalePathsDetected ? { stalePathsDetected: outcome.stalePathsDetected } : {}),
-                    ...(outcome.redacted ? { redacted: outcome.redacted } : {}),
+                    charsWritten: sanitizedOutcome.charsWritten,
+                    topicsWritten: sanitizedOutcome.topicsWritten,
+                    cleaned: sanitizedOutcome.cleanedStems.length,
+                    ...(sanitizedOutcome.stalePathsDetected
+                      ? { stalePathsDetected: sanitizedOutcome.stalePathsDetected }
+                      : {}),
+                    ...(sanitizedOutcome.redacted ? { redacted: sanitizedOutcome.redacted } : {}),
                   }
-                : outcome.status === "nothing-to-consolidate"
-                  ? { declined: outcome.declinedStems.length }
-                  : { reason: outcome.reason }),
-              ...("usage" in outcome && outcome.usage ? { usage: outcome.usage } : {}),
-            }),
-          )
-          .catch((error) =>
-            auditConsolidation({
+                : sanitizedOutcome.status === "nothing-to-consolidate"
+                  ? { declined: sanitizedOutcome.declinedStems.length }
+                  : { reason: sanitizedOutcome.reason }),
+              ...("usage" in sanitizedOutcome && sanitizedOutcome.usage ? { usage: sanitizedOutcome.usage } : {}),
+            });
+          })
+          .catch((error) => {
+            const reason = redactSecrets(error instanceof Error ? error.message : String(error)).content;
+            options.observer?.onConsolidation?.({ status: "failed", reason });
+            return auditConsolidation({
               status: "failed",
-              reason: error instanceof Error ? error.message : String(error),
-            }).catch(() => undefined),
-          ),
+              reason,
+            }).catch(() => undefined);
+          }),
       );
     }
 
@@ -467,8 +1129,16 @@ export async function createProductRuntime(
       const usage = event.message.usage;
       const exchange: Array<Record<string, unknown>> = [];
       for (const part of event.message.content) {
-        if (part.type === "text") exchange.push({ type: "text", text: part.text });
-        else if (part.type === "toolCall") exchange.push({ type: "toolCall", name: part.name, arguments: part.arguments });
+        // Redact assistant text and tool-call arguments BEFORE writing to debug event logs (Finding 15).
+        if (part.type === "text") {
+          exchange.push({ type: "text", text: redactSecrets(part.text).content });
+        } else if (part.type === "toolCall") {
+          exchange.push({
+            type: "toolCall",
+            name: redactSecrets(part.name).content,
+            arguments: redactValueDeep(part.arguments),
+          });
+        }
       }
       void eventLog.append({
         category: "run",
@@ -493,7 +1163,7 @@ export async function createProductRuntime(
     return {
       ...created,
       services,
-      diagnostics: services.diagnostics,
+      diagnostics: [...services.diagnostics, ...runtimeDiagnostics],
     };
   };
 
@@ -517,19 +1187,23 @@ export async function createProductRuntime(
     disposePromise = (async () => {
       try {
         await dispose();
-        if (backgroundRuns.size > 0) {
+        // Wait up to SHUTDOWN_WORK_TIMEOUT_MS ONLY for shutdown-critical extraction work —
+        // NEVER block disposal for 20s waiting on slow background consolidation (Finding 19).
+        if (shutdownCriticalRuns.size > 0) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
-              Promise.allSettled([...backgroundRuns]),
+              Promise.allSettled([...shutdownCriticalRuns]),
               new Promise<void>((resolve) => {
                 timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS);
+                timer.unref?.();
               }),
             ]);
           } finally {
             if (timer) clearTimeout(timer);
           }
         }
+        // Abort non-shutdown background work (e.g. consolidation) immediately before the short settle wait.
         memoryShutdown.abort();
         if (backgroundRuns.size > 0) {
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -538,6 +1212,21 @@ export async function createProductRuntime(
               Promise.allSettled([...backgroundRuns]),
               new Promise<void>((resolve) => {
                 timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+        {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              eventLog.flush(),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, EVENT_LOG_FLUSH_TIMEOUT_MS);
+                timer.unref?.();
               }),
             ]);
           } finally {

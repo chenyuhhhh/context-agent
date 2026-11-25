@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { parseArgs } from "../src/cli.js";
+import { describe, expect, it, vi } from "vitest";
+import { main, parseArgs } from "../src/cli.js";
 
 describe("parseArgs", () => {
   it("parses print and session options", () => {
@@ -33,6 +33,70 @@ describe("parseArgs", () => {
     expect(parseArgs(["--no-sandbox", "--print", "task"])).toMatchObject({
       safetyMode: "guarded",
     });
+    expect(parseArgs(["--memory-mode", "ledger", "--print", "task"])).toMatchObject({
+      memoryMode: "ledger",
+    });
+    expect(parseArgs(["--memory-mode", "legacy-flush", "--print", "task"])).toMatchObject({
+      memoryMode: "legacy-flush",
+    });
+    expect(parseArgs(["--compaction-ledger", "--print", "task"])).toMatchObject({
+      compactionLedger: true,
+    });
+    expect(parseArgs(["--no-compaction-ledger", "--print", "task"])).toMatchObject({
+      compactionLedger: false,
+    });
+    expect(parseArgs(["--no-compaction-ledger", "--compaction-ledger", "--print", "task"])).toMatchObject({
+      compactionLedger: true,
+    });
+    const defaultParsed = parseArgs(["--print", "task"]);
+    expect(typeof defaultParsed === "object" && defaultParsed.compactionLedger).toBeUndefined();
+    expect(() => parseArgs(["--memory-mode", "invalid"])).toThrow(/--memory-mode/);
+  });
+
+  it("parses --memory-model <provider>/<modelId>[:thinking] and rejects malformed specs", () => {
+    const defaulted = parseArgs(["--memory-model", "openai-codex/gpt-5.6-luna", "--print", "hi"]);
+    expect(defaulted).toMatchObject({
+      memoryModel: { provider: "openai-codex", modelId: "gpt-5.6-luna" },
+    });
+    expect(typeof defaulted === "object" && defaulted.memoryModel?.thinkingLevel).toBeUndefined();
+    expect(parseArgs(["--memory-model", "openai-codex/gpt-5.6-luna:low", "--print", "hi"])).toMatchObject({
+      memoryModel: { provider: "openai-codex", modelId: "gpt-5.6-luna", thinkingLevel: "low" },
+    });
+    expect(parseArgs(["--memory-model", "anthropic/claude-haiku-4-5:medium", "--print", "hi"])).toMatchObject({
+      memoryModel: { provider: "anthropic", modelId: "claude-haiku-4-5", thinkingLevel: "medium" },
+    });
+    expect(parseArgs(["--memory-model", "openrouter/anthropic/claude-haiku-4-5:off", "--print", "hi"])).toMatchObject({
+      memoryModel: { provider: "openrouter", modelId: "anthropic/claude-haiku-4-5", thinkingLevel: "off" },
+    });
+    expect(parseArgs(["--memory-model", "ollama/llama3:8b:minimal", "--print", "hi"])).toMatchObject({
+      memoryModel: { provider: "ollama", modelId: "llama3:8b", thinkingLevel: "minimal" },
+    });
+
+    expect(() => parseArgs(["--memory-model"])).toThrow(/--memory-model/);
+    expect(() => parseArgs(["--memory-model", "noslash"])).toThrow(/--memory-model/);
+    expect(() => parseArgs(["--memory-model", "/modelOnly"])).toThrow(/--memory-model/);
+    expect(() => parseArgs(["--memory-model", "providerOnly/"])).toThrow(/--memory-model/);
+    expect(() => parseArgs(["--memory-model", "provider/:low"])).toThrow(/--memory-model/);
+    expect(() => parseArgs(["--memory-model", "anthropic/claude-haiku-4-5:bogus"])).toThrow(/--memory-model thinking level/);
+  });
+
+  it("documents --memory-model and default-on compaction ledger flags in --help output", async () => {
+    let helpText = "";
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+      helpText += String(chunk);
+      return true;
+    });
+    try {
+      await main(["--help"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(helpText).toContain("--memory-model");
+    expect(helpText).toContain("<provider>/<modelId>[:thinking]");
+    expect(helpText).toContain("--no-compaction-ledger");
+    expect(helpText).toContain("--compaction-ledger");
+    expect(helpText).toContain("default: on");
+    expect(helpText).not.toContain("default: off");
   });
 
   it("rejects unknown options", () => {

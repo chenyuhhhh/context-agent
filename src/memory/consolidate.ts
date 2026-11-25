@@ -1,9 +1,11 @@
+import { neutralizeStructuralTags } from "../context-engine/structural-tags.js";
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
 import { formatGroundingNotice, verifyMemoryGrounding } from "./grounding.js";
 import { ConsolidationLock } from "./memory-lock.js";
 import { contentHash } from "./memory-store.js";
 import type { MemoryStore, SessionNote } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
+import { stripSessionOnlyLedgerLines } from "./session-note-projection.js";
 import type { UsageSummary } from "../agent-runtime/results.js";
 
 /**
@@ -35,6 +37,17 @@ Respond with a single markdown document using ## headers to separate topics. Eac
 If the session logs contain nothing worth persisting, respond with NO_REPLY.
 
 ${UNTRUSTED_INPUT_GUARD}`;
+
+const LEDGER_SESSION_ONLY_DISCARD_BULLET =
+  "   - Entries marked `[session-only]` (observations scoped only to a single session, task, branch, or ticket rather than durable workspace knowledge)";
+
+export function buildConsolidationSystemPrompt(options: { ledgerMode?: boolean } = {}): string {
+  if (!options.ledgerMode) return CONSOLIDATION_SYSTEM_PROMPT;
+  return CONSOLIDATION_SYSTEM_PROMPT.replace(
+    "   - Session metadata\n",
+    `   - Session metadata\n${LEDGER_SESSION_ONLY_DISCARD_BULLET}\n`,
+  );
+}
 
 export const MAX_CONSOLIDATION_INPUT_CHARS = 32_000;
 /** Inline index budget before deep sections are split out into `topics/<slug>.md`. */
@@ -73,8 +86,8 @@ export function evaluateGates(options: {
   if (eligible.length < options.config.minSessionsSinceLast) {
     return { proceed: false, reason: `sessions ${eligible.length}/${options.config.minSessionsSinceLast}` };
   }
-  if (options.lastRunMs !== undefined) {
-    const hours = (now - options.lastRunMs) / 3_600_000;
+  if (options.lastRunMs !== undefined && options.config.minHoursSinceLast > 0) {
+    const hours = Math.max(0, now - options.lastRunMs) / 3_600_000;
     if (hours < options.config.minHoursSinceLast) {
       return { proceed: false, reason: `hours ${hours.toFixed(1)}/${options.config.minHoursSinceLast}` };
     }
@@ -94,6 +107,10 @@ export interface ConsolidationMessage {
   appendsHash?: string;
   appendsPrefixHash?: string;
   partial?: { stem: string; remainder: string };
+  /** True when at least one durable note or pending append reached the model payload (false if all notes were session-only). */
+  hasModelContent?: boolean;
+  /** Redaction rule names triggered while preparing inputs before truncation. */
+  redactedMatched?: string[];
 }
 
 function truncate(content: string, limit: number): string {
@@ -103,15 +120,70 @@ function truncate(content: string, limit: number): string {
 
 const MIN_PARTIAL_CHARS = 500;
 
-function splitAt(content: string, limit: number): { head: string; tail: string } | undefined {
-  if (limit < MIN_PARTIAL_CHARS) return undefined;
-  const window = content.slice(0, limit);
+/**
+ * Choose a raw prefix cut `0 < rawCut < raw.length` such that:
+ * 1. The redacted + filtered + neutralized display text fits within `limit` characters; and
+ * 2. Cutting at `rawCut` NEVER splits a secret so that an unredacted fragment leaks
+ *    (verified by requiring `fullRedacted.startsWith(redactSecrets(raw.slice(0, rawCut)).content)`).
+ */
+function findSafeRawPrefixCut(params: {
+  raw: string;
+  fullRedacted: string;
+  limit: number;
+  minPartialChars?: number;
+  transformDisplay: (redactedPrefix: string) => string;
+}): { rawCut: number; display: string; remainder: string } | undefined {
+  const { raw, fullRedacted, limit, minPartialChars, transformDisplay } = params;
+  if (minPartialChars !== undefined && limit < minPartialChars) return undefined;
+  if (limit <= 0 || raw.length === 0) return undefined;
+
+  // Binary search the largest raw prefix whose display fits in `limit`.
+  let lo = 0;
+  let hi = raw.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const display = transformDisplay(redactSecrets(raw.slice(0, mid)).content);
+    if (display.length <= limit) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  let candidateCut = lo;
+  if (candidateCut <= 0) return undefined;
+
+  // Prefer cutting on a paragraph or line boundary when above minPartialChars.
+  const window = raw.slice(0, candidateCut);
   const boundary = Math.max(window.lastIndexOf("\n\n"), window.lastIndexOf("\n"));
-  const cut = boundary >= MIN_PARTIAL_CHARS ? boundary : limit;
-  const head = content.slice(0, cut).trim();
-  const tail = content.slice(cut).trim();
-  if (!head || !tail) return undefined;
-  return { head, tail };
+  if (minPartialChars === undefined) {
+    if (boundary > 0 && boundary >= Math.floor(candidateCut * 0.5)) candidateCut = boundary;
+  } else if (boundary >= minPartialChars) {
+    candidateCut = boundary;
+  }
+
+  // Pull back if `candidateCut` landed inside a secret so that NEITHER the included prefix NOR the
+  // deferred remainder can ever expose a partially unredacted secret (Finding 15).
+  let rawCut = candidateCut;
+  while (rawCut > 0) {
+    const prefixRedacted = redactSecrets(raw.slice(0, rawCut)).content;
+    const suffixRedacted = redactSecrets(raw.slice(rawCut)).content;
+    if (prefixRedacted + suffixRedacted === fullRedacted) {
+      const display = transformDisplay(prefixRedacted);
+      if (display.length <= limit) {
+        const remainder = raw.slice(rawCut).trim();
+        if (minPartialChars !== undefined && (!display.trim() || !remainder)) {
+          return undefined;
+        }
+        return { rawCut, display, remainder };
+      }
+    }
+    const prevNl = raw.lastIndexOf("\n", rawCut - 1);
+    const prevWs = raw.lastIndexOf(" ", rawCut - 1);
+    const nextCut = Math.max(prevNl, prevWs);
+    rawCut = nextCut >= 0 && nextCut < rawCut ? nextCut : rawCut - 1;
+    if (minPartialChars !== undefined && rawCut < minPartialChars) return undefined;
+  }
+  return undefined;
 }
 
 export function buildConsolidationMessage(
@@ -119,29 +191,48 @@ export function buildConsolidationMessage(
   existingMemory?: string,
   appends?: { content: string; from: number; prefix?: string },
   groundingNotice?: string,
+  maxInputChars?: number,
 ): ConsolidationMessage | undefined {
+  const inputLimit =
+    typeof maxInputChars === "number" && Number.isFinite(maxInputChars) && maxInputChars > 0
+      ? Math.min(MAX_CONSOLIDATION_INPUT_CHARS, Math.floor(maxInputChars))
+      : MAX_CONSOLIDATION_INPUT_CHARS;
   const parts: string[] = [];
   const processedStems: string[] = [];
   const noteHashes: Record<string, string> = {};
   const consumedFrom: Record<string, number> = {};
   const consumedTo: Record<string, number> = {};
   const consumedPrefixHashes: Record<string, string> = {};
+  const redactedMatched = new Set<string>();
   const separator = "\n\n";
   let used = 0;
+  let hasModelContent = false;
 
   const cost = (part: string): number => part.length + (parts.length > 0 ? separator.length : 0);
+  const recordRedacted = (matched: readonly string[]): void => {
+    for (const name of matched) redactedMatched.add(name);
+  };
 
+  // Always redact and neutralize structural tags BEFORE any truncation (Findings 15 & 16).
   if (groundingNotice?.trim()) {
-    const part = `--- Workspace grounding verification ---\n${truncate(groundingNotice.trim(), 2_000)}`;
+    const red = redactSecrets(groundingNotice.trim());
+    recordRedacted(red.matched);
+    const safe = neutralizeStructuralTags(red.content);
+    const part = `--- Workspace grounding verification ---\n${truncate(safe, Math.min(2_000, Math.floor(inputLimit / 4)))}`;
     parts.push(part);
     used += part.length;
   }
 
-  const existing = truncate(existingMemory?.trim() ?? "", Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 2));
-  if (existing) {
-    const part = `--- Existing memory document ---\n${existing}`;
-    parts.push(part);
-    used += cost(part);
+  if (existingMemory?.trim()) {
+    const red = redactSecrets(existingMemory.trim());
+    recordRedacted(red.matched);
+    const safe = neutralizeStructuralTags(red.content);
+    const existing = truncate(safe, Math.floor(inputLimit / 2));
+    if (existing) {
+      const part = `--- Existing memory document ---\n${existing}`;
+      parts.push(part);
+      used += cost(part);
+    }
   }
 
   let appendsFrom: number | undefined;
@@ -150,31 +241,72 @@ export function buildConsolidationMessage(
   let appendsPrefixHash: string | undefined;
   if (appends && appends.content.trim()) {
     const frame = "--- Pending appends ---\n";
-    const share = Math.floor(MAX_CONSOLIDATION_INPUT_CHARS / 3);
+    const share = Math.floor(inputLimit / 3);
     const room = Math.min(
       share,
-      MAX_CONSOLIDATION_INPUT_CHARS - used - frame.length - (parts.length > 0 ? separator.length : 0),
+      inputLimit - used - frame.length - (parts.length > 0 ? separator.length : 0),
     );
     if (room > 0) {
-      const included = truncate(appends.content, room);
-      const part = `${frame}${included}`;
-      used += cost(part);
-      parts.push(part);
-      appendsFrom = appends.from;
-      appendsTo = appends.from + included.length;
-      appendsHash = contentHash(included);
-      appendsPrefixHash = contentHash(`${appends.prefix ?? ""}${included}`);
+      const redFull = redactSecrets(appends.content);
+      recordRedacted(redFull.matched);
+      const safeFull = neutralizeStructuralTags(redFull.content);
+      if (safeFull.length <= room) {
+        const part = `${frame}${safeFull}`;
+        used += cost(part);
+        parts.push(part);
+        hasModelContent = true;
+        appendsFrom = appends.from;
+        appendsTo = appends.from + appends.content.length;
+        appendsHash = contentHash(appends.content);
+        appendsPrefixHash = contentHash(`${appends.prefix ?? ""}${appends.content}`);
+      } else {
+        const sliced = findSafeRawPrefixCut({
+          raw: appends.content,
+          fullRedacted: redFull.content,
+          limit: room,
+          transformDisplay: (prefix) => neutralizeStructuralTags(prefix),
+        });
+        if (sliced && sliced.rawCut > 0) {
+          const rawIncluded = appends.content.slice(0, sliced.rawCut);
+          const part = `${frame}${sliced.display}`;
+          used += cost(part);
+          parts.push(part);
+          hasModelContent = true;
+          appendsFrom = appends.from;
+          appendsTo = appends.from + rawIncluded.length;
+          appendsHash = contentHash(rawIncluded);
+          appendsPrefixHash = contentHash(`${appends.prefix ?? ""}${rawIncluded}`);
+        }
+      }
     }
   }
 
   let partial: ConsolidationMessage["partial"];
   for (const note of notes) {
-    const body = note.content.trim();
-    if (!body) continue;
+    if (!note.content.trim()) continue;
 
-    const whole = `--- Session ${note.stem} ---\n${body}`;
-    if (used + cost(whole) <= MAX_CONSOLIDATION_INPUT_CHARS) {
+    // Redact the full note FIRST (before any truncation or splitting), then strip `[session-only]`
+    // ledger lines structurally (Finding 22 / Invariant 10) and neutralize structural tags (Finding 16).
+    const redFull = redactSecrets(note.content);
+    recordRedacted(redFull.matched);
+    const filteredFull = stripSessionOnlyLedgerLines(redFull.content);
+    const safeBody = neutralizeStructuralTags(filteredFull).trim();
+
+    if (!safeBody) {
+      // Note contained only `[session-only]` ledger lines: mark raw range consumed without
+      // forwarding session-only content to the consolidation LLM.
+      processedStems.push(note.stem);
+      noteHashes[note.stem] = note.hash;
+      consumedFrom[note.stem] = note.consumedThrough;
+      consumedTo[note.stem] = note.consumedThrough + note.content.length;
+      consumedPrefixHashes[note.stem] = contentHash(`${note.prefix ?? ""}${note.content}`);
+      continue;
+    }
+
+    const whole = `--- Session ${note.stem} ---\n${safeBody}`;
+    if (used + cost(whole) <= inputLimit) {
       parts.push(whole);
+      hasModelContent = true;
       processedStems.push(note.stem);
       noteHashes[note.stem] = note.hash;
       consumedFrom[note.stem] = note.consumedThrough;
@@ -185,15 +317,23 @@ export function buildConsolidationMessage(
     }
 
     const frame = `--- Session ${note.stem} (partial) ---\n`;
-    const room = MAX_CONSOLIDATION_INPUT_CHARS - used - frame.length - (parts.length > 0 ? separator.length : 0);
-    const split = splitAt(body, room);
+    const room = inputLimit - used - frame.length - (parts.length > 0 ? separator.length : 0);
+    const split = findSafeRawPrefixCut({
+      raw: note.content,
+      fullRedacted: redFull.content,
+      limit: room,
+      minPartialChars: Math.min(MIN_PARTIAL_CHARS, Math.max(100, Math.floor(inputLimit / 8))),
+      transformDisplay: (prefix) => neutralizeStructuralTags(stripSessionOnlyLedgerLines(prefix)).trim(),
+    });
     if (!split) break;
-    parts.push(`${frame}${split.head}`);
-    partial = { stem: note.stem, remainder: split.tail };
-    noteHashes[note.stem] = contentHash(note.content.slice(0, split.head.length));
+    parts.push(`${frame}${split.display}`);
+    hasModelContent = true;
+    partial = { stem: note.stem, remainder: split.remainder };
+    const rawHead = note.content.slice(0, split.rawCut);
+    noteHashes[note.stem] = contentHash(rawHead);
     consumedFrom[note.stem] = note.consumedThrough;
-    consumedTo[note.stem] = note.consumedThrough + split.head.length;
-    consumedPrefixHashes[note.stem] = contentHash(`${note.prefix ?? ""}${note.content.slice(0, split.head.length)}`);
+    consumedTo[note.stem] = note.consumedThrough + rawHead.length;
+    consumedPrefixHashes[note.stem] = contentHash(`${note.prefix ?? ""}${rawHead}`);
     break;
   }
 
@@ -206,6 +346,8 @@ export function buildConsolidationMessage(
     consumedFrom,
     consumedTo,
     consumedPrefixHashes,
+    hasModelContent,
+    ...(redactedMatched.size > 0 ? { redactedMatched: [...redactedMatched] } : {}),
     ...(appendsTo !== undefined ? { appendsFrom, appendsTo, appendsHash, appendsPrefixHash } : {}),
     ...(partial ? { partial } : {}),
   };
@@ -327,6 +469,10 @@ export async function consolidateMemory(options: {
   store: MemoryStore;
   /** Optional workspace root to verify cited file paths and symbols before consolidating. */
   projectRoot?: string;
+  /** When true (ledger memory mode), instructs consolidation to discard `[session-only]` entries. Default false. */
+  ledgerMode?: boolean;
+  /** Optional upper bound on consolidation prompt input chars (clamped to `MAX_CONSOLIDATION_INPUT_CHARS`). */
+  maxInputChars?: number;
   config?: ConsolidationConfig;
   lastRunMs?: number;
   now?: number;
@@ -359,18 +505,39 @@ export async function consolidateMemory(options: {
     : undefined;
   const groundingNotice = groundingReport ? formatGroundingNotice(groundingReport) : undefined;
 
-  const message = buildConsolidationMessage(gate.notes, consolidated, appends, groundingNotice);
+  const message = buildConsolidationMessage(gate.notes, consolidated, appends, groundingNotice, options.maxInputChars);
   if (!message) return { status: "skipped", reason: "no readable sessions" };
 
+  if (message.hasModelContent === false) {
+    // All eligible notes contained only `[session-only]` lines and there were no pending appends:
+    // consume them structurally without sending session-only data to the LLM (Finding 22).
+    const now = options.now ?? Date.now();
+    const declinedCommit = await options.store.commitConsolidation({
+      now,
+      epoch,
+      expectedNoteHashes: message.noteHashes,
+      consumedFrom: message.consumedFrom,
+      consumedTo: message.consumedTo,
+      consumedPrefixHashes: message.consumedPrefixHashes,
+      recordConsolidation: false,
+    });
+    if (declinedCommit === "conflict") {
+      return { status: "conflict", reason: "session notes changed before commit" };
+    }
+    return { status: "nothing-to-consolidate", declinedStems: message.processedStems };
+  }
+
   const redactedInput = redactSecrets(message.content);
+  const inputRedactedRules = [...new Set([...(message.redactedMatched ?? []), ...redactedInput.matched])];
 
   const hold = await lock.acquire();
   if (!hold) return { status: "skipped", reason: "another process is consolidating" };
 
   let response: string;
   let usage: UsageSummary | undefined;
+  const systemPrompt = buildConsolidationSystemPrompt({ ledgerMode: options.ledgerMode });
   try {
-    const completion = await options.complete(CONSOLIDATION_SYSTEM_PROMPT, redactedInput.content);
+    const completion = await options.complete(systemPrompt, redactedInput.content);
     if (typeof completion === "string") {
       response = completion.trim();
     } else {
@@ -419,7 +586,7 @@ export async function consolidateMemory(options: {
       ...(usage ? { usage } : {}),
     };
   }
-  const redacted = [...new Set([...redactedInput.matched, ...redactedOutput.matched])];
+  const redacted = [...new Set([...inputRedactedRules, ...redactedOutput.matched])];
 
   if (!/^##\s+/m.test(content)) {
     await lock.rollback(hold);

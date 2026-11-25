@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { MemoryStore } from "./memory-store.js";
+import { contentHash, type MemoryStore } from "./memory-store.js";
 
-export type MemoryChunkSource = "curated" | "topic" | "session-note";
+export type MemoryChunkSource = "curated" | "topic" | "session-note" | "session-note-archived";
 
 export interface MemoryChunk {
   id: string;
@@ -38,12 +38,15 @@ export interface SearchMemoryOptions {
   sessionHalfLifeDays?: number;
   /** MMR trade-off parameter in [0, 1]: 1 = pure relevance, 0 = pure diversity (default: 0.75). */
   mmrLambda?: number;
+  /** When true (ledger mode), also indexes already-consolidated archived session-note prefixes. Default false. */
+  includeArchivedNotes?: boolean;
 }
 
 const SOURCE_WEIGHT: Record<MemoryChunkSource, number> = {
   curated: 1.0,
   topic: 0.95,
   "session-note": 0.85,
+  "session-note-archived": 0.45,
 };
 
 function isStructurallyEmpty(text: string): boolean {
@@ -67,19 +70,22 @@ export function chunkMarkdownDocument(options: {
   content: string;
   mtimeMs: number;
   maxChunkChars?: number;
+  /** 0-based line offset within the underlying file (default 0). */
+  lineOffset?: number;
 }): MemoryChunk[] {
   const maxChars = options.maxChunkChars ?? 1_600;
+  const lineOffset = options.lineOffset ?? 0;
   const lines = options.content.split(/\r?\n/);
   const sections: Array<{ heading: string; startLine: number; endLine: number; bodyLines: string[] }> = [];
 
   let currentHeading = path.basename(options.filePath, ".md");
-  let startLine = 1;
+  let startLine = 1 + lineOffset;
   let buffer: string[] = [];
 
   const flushSection = (endLine: number): void => {
     const raw = buffer.join("\n").trim();
     if (raw && !isStructurallyEmpty(raw)) {
-      sections.push({ heading: currentHeading, startLine, endLine, bodyLines: [...buffer] });
+      sections.push({ heading: currentHeading, startLine, endLine: endLine + lineOffset, bodyLines: [...buffer] });
     }
     buffer = [];
   };
@@ -90,10 +96,10 @@ export function chunkMarkdownDocument(options: {
     if (headingMatch && buffer.length > 0) {
       flushSection(index);
       currentHeading = headingMatch[2]!;
-      startLine = index + 1;
+      startLine = index + 1 + lineOffset;
     } else if (headingMatch && buffer.length === 0) {
       currentHeading = headingMatch[2]!;
-      startLine = index + 1;
+      startLine = index + 1 + lineOffset;
     }
     buffer.push(line);
   }
@@ -174,11 +180,11 @@ export function chunkMarkdownDocument(options: {
   return chunks;
 }
 
-function tokenize(text: string): Set<string> {
+export function tokenize(text: string): Set<string> {
   return new Set(text.normalize("NFKC").toLocaleLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
 }
 
-function jaccardSimilarity(left: Set<string>, right: Set<string>): number {
+export function jaccardSimilarity(left: Set<string>, right: Set<string>): number {
   if (left.size === 0 || right.size === 0) return 0;
   let intersection = 0;
   for (const token of left) {
@@ -209,16 +215,24 @@ function buildFtsMatchExpression(query: string): string | undefined {
  * followed by Maximal Marginal Relevance (MMR) diversity re-ranking across chunks.
  */
 export class MemorySearchIndex {
-  readonly #database: DatabaseSync;
+  readonly #databaseFile: string;
+  #database!: DatabaseSync;
+  #openedInode?: { dev: number; ino: number };
+  #lastEpoch?: number;
   #lastFingerprint = "";
 
   constructor(databaseFile = ":memory:") {
-    if (databaseFile !== ":memory:") {
-      mkdirSync(path.dirname(databaseFile), { recursive: true, mode: 0o700 });
+    this.#databaseFile = databaseFile;
+    this.#openDatabase();
+  }
+
+  #openDatabase(): void {
+    if (this.#databaseFile !== ":memory:") {
+      mkdirSync(path.dirname(this.#databaseFile), { recursive: true, mode: 0o700 });
     }
-    this.#database = new DatabaseSync(databaseFile);
-    this.#database.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
-    this.#database.exec(`
+    const db = new DatabaseSync(this.#databaseFile);
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    db.exec(`
       CREATE TABLE IF NOT EXISTS memory_chunks (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
@@ -236,88 +250,176 @@ export class MemorySearchIndex {
         tokenize='unicode61'
       );
     `);
+    this.#database = db;
+    this.#lastFingerprint = "";
+    this.#openedInode = this.#statInode();
   }
 
-  /** Rebuild the derived FTS5 index whenever the underlying Markdown memory files changed. */
-  async syncFromStore(store: MemoryStore): Promise<void> {
-    const [workspaceDoc, topics, notes] = await Promise.all([
-      store.readCuratedDocument("workspace"),
-      store.listTopics(),
-      store.listSessionNotes(),
-    ]);
-
-    const fingerprintInput = JSON.stringify({
-      workspace: workspaceDoc ? [workspaceDoc.modifiedAt, workspaceDoc.content.length] : null,
-      topics: topics.map((topic) => [topic.slug, topic.mtimeMs, topic.content.length]),
-      notes: notes.map((note) => [note.stem, note.mtimeMs, note.hash]),
-    });
-    const fingerprint = createHash("sha256").update(fingerprintInput).digest("hex");
-    if (fingerprint === this.#lastFingerprint) return;
-
-    const chunks: MemoryChunk[] = [];
-    if (workspaceDoc && workspaceDoc.content.trim()) {
-      chunks.push(
-        ...chunkMarkdownDocument({
-          source: "curated",
-          filePath: store.memoryFile("workspace"),
-          content: workspaceDoc.content,
-          mtimeMs: Date.parse(workspaceDoc.modifiedAt) || Date.now(),
-        }),
-      );
-    }
-    for (const topic of topics) {
-      chunks.push(
-        ...chunkMarkdownDocument({
-          source: "topic",
-          filePath: topic.file,
-          content: topic.content,
-          mtimeMs: topic.mtimeMs,
-        }),
-      );
-    }
-    for (const note of notes) {
-      chunks.push(
-        ...chunkMarkdownDocument({
-          source: "session-note",
-          filePath: path.join(store.sessionsDir, `${note.stem}.md`),
-          content: note.content,
-          mtimeMs: note.mtimeMs,
-        }),
-      );
-    }
-
-    this.#database.exec("BEGIN IMMEDIATE");
+  #statInode(): { dev: number; ino: number } | undefined {
+    if (this.#databaseFile === ":memory:") return undefined;
     try {
-      this.#database.exec("DELETE FROM memory_chunks_fts; DELETE FROM memory_chunks;");
-      const insertChunk = this.#database.prepare(
-        "INSERT INTO memory_chunks(id, source, path, heading, start_line, end_line, content, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      );
-      const insertFts = this.#database.prepare(
-        "INSERT INTO memory_chunks_fts(id, heading, content) VALUES (?, ?, ?)",
-      );
-      for (const chunk of chunks) {
-        insertChunk.run(
-          chunk.id,
-          chunk.source,
-          chunk.path,
-          chunk.heading,
-          chunk.startLine,
-          chunk.endLine,
-          chunk.content,
-          chunk.mtimeMs,
-        );
-        insertFts.run(chunk.id, chunk.heading, chunk.content);
+      const info = statSync(this.#databaseFile);
+      return { dev: info.dev, ino: info.ino };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Reopen the SQLite file whenever `forget("workspace")` unlinked/replaced the on-disk inode or
+   * bumped the workspace epoch, so an open index never keeps writing to a deleted inode (Finding 23).
+   */
+  #ensureFreshDatabase(currentEpoch: number): void {
+    const epochChanged = this.#lastEpoch !== undefined && this.#lastEpoch !== currentEpoch;
+    if (this.#databaseFile === ":memory:") {
+      if (epochChanged) {
+        this.clear();
       }
-      this.#database.exec("COMMIT");
-      this.#lastFingerprint = fingerprint;
-    } catch (error) {
-      this.#database.exec("ROLLBACK");
-      throw error;
+      this.#lastEpoch = currentEpoch;
+      return;
+    }
+
+    const currentInode = this.#statInode();
+    const inodeChanged =
+      !currentInode ||
+      !this.#openedInode ||
+      currentInode.dev !== this.#openedInode.dev ||
+      currentInode.ino !== this.#openedInode.ino;
+
+    if (epochChanged || inodeChanged) {
+      try {
+        this.#database.close();
+      } catch {
+        // Ignore close errors while replacing stale inode handle.
+      }
+      this.#openDatabase();
+    }
+    this.#lastEpoch = currentEpoch;
+  }
+
+  /** Rebuild the derived FTS5 index whenever the underlying Markdown memory files or epoch changed. */
+  async syncFromStore(
+    store: MemoryStore,
+    options: { includeArchivedNotes?: boolean } = {},
+  ): Promise<void> {
+    const includeArchivedNotes = options.includeArchivedNotes === true;
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const epochBefore = await store.readEpoch("workspace");
+      this.#ensureFreshDatabase(epochBefore);
+
+      const [workspaceDoc, topics, notes] = await Promise.all([
+        store.readCuratedDocument("workspace"),
+        store.listTopics(),
+        includeArchivedNotes
+          ? store.listSessionNotesForSearch()
+          : store.listSessionNotes().then((pending) =>
+              pending.map((note) => ({
+                stem: note.stem,
+                content: note.content,
+                mtimeMs: note.mtimeMs,
+                hash: note.hash,
+                consumed: false,
+                lineOffset: 0,
+              })),
+            ),
+      ]);
+
+      const epochAfter = await store.readEpoch("workspace");
+      if (epochAfter !== epochBefore) {
+        // A concurrent `forget("workspace")` occurred during the markdown reads: drop pre-forget
+        // snapshot and retry under the new epoch (Finding 23).
+        this.#ensureFreshDatabase(epochAfter);
+        continue;
+      }
+
+      const fingerprintInput = JSON.stringify({
+        epoch: epochAfter,
+        includeArchivedNotes,
+        workspace: workspaceDoc
+          ? [workspaceDoc.modifiedAt, workspaceDoc.content.length, contentHash(workspaceDoc.content)]
+          : null,
+        topics: topics.map((topic) => [topic.slug, topic.mtimeMs, topic.content.length, contentHash(topic.content)]),
+        notes: notes.map((note) => [note.stem, note.consumed, note.lineOffset, note.mtimeMs, note.hash]),
+      });
+      const fingerprint = createHash("sha256").update(fingerprintInput).digest("hex");
+      if (fingerprint === this.#lastFingerprint) return;
+
+      const chunks: MemoryChunk[] = [];
+      if (workspaceDoc && workspaceDoc.content.trim()) {
+        chunks.push(
+          ...chunkMarkdownDocument({
+            source: "curated",
+            filePath: store.memoryFile("workspace"),
+            content: workspaceDoc.content,
+            mtimeMs: Date.parse(workspaceDoc.modifiedAt) || Date.now(),
+          }),
+        );
+      }
+      for (const topic of topics) {
+        chunks.push(
+          ...chunkMarkdownDocument({
+            source: "topic",
+            filePath: topic.file,
+            content: topic.content,
+            mtimeMs: topic.mtimeMs,
+          }),
+        );
+      }
+      for (const note of notes) {
+        chunks.push(
+          ...chunkMarkdownDocument({
+            source: note.consumed ? "session-note-archived" : "session-note",
+            filePath: path.join(store.sessionsDir, `${note.stem}.md`),
+            content: note.content,
+            mtimeMs: note.mtimeMs,
+            lineOffset: note.lineOffset,
+          }),
+        );
+      }
+
+      this.#ensureFreshDatabase(epochAfter);
+      this.#database.exec("BEGIN IMMEDIATE");
+      try {
+        this.#database.exec("DELETE FROM memory_chunks_fts; DELETE FROM memory_chunks;");
+        const insertChunk = this.#database.prepare(
+          "INSERT INTO memory_chunks(id, source, path, heading, start_line, end_line, content, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        const insertFts = this.#database.prepare(
+          "INSERT INTO memory_chunks_fts(id, heading, content) VALUES (?, ?, ?)",
+        );
+        for (const chunk of chunks) {
+          insertChunk.run(
+            chunk.id,
+            chunk.source,
+            chunk.path,
+            chunk.heading,
+            chunk.startLine,
+            chunk.endLine,
+            chunk.content,
+            chunk.mtimeMs,
+          );
+          insertFts.run(chunk.id, chunk.heading, chunk.content);
+        }
+        this.#database.exec("COMMIT");
+        this.#lastFingerprint = fingerprint;
+      } catch (error) {
+        this.#database.exec("ROLLBACK");
+        throw error;
+      }
+
+      // Post-commit epoch/inode check: if `forget()` raced our commit, reopen & clear immediately.
+      const epochFinal = await store.readEpoch("workspace");
+      if (epochFinal !== epochAfter) {
+        this.#ensureFreshDatabase(epochFinal);
+        continue;
+      }
+      return;
     }
   }
 
   async search(store: MemoryStore, options: SearchMemoryOptions): Promise<MemorySearchHit[]> {
-    await this.syncFromStore(store);
+    await this.syncFromStore(store, { includeArchivedNotes: options.includeArchivedNotes });
     const matchExpr = buildFtsMatchExpression(options.query);
     if (!matchExpr) return [];
 
@@ -348,8 +450,11 @@ export class MemorySearchIndex {
       const mtimeMs = Number(row.mtime_ms);
       const bm25Normalized = Math.min(1, Math.max(0, Number(row.raw_bm25 ?? 0) / maxBm25));
       const ageDays = Math.max(0, (nowMs - mtimeMs) / 86_400_000);
-      // Evergreen sources (curated & topic) never decay; un-consolidated session notes decay with half-life.
-      const decayFactor = source === "session-note" ? Math.exp(-lambdaDecay * ageDays) : 1.0;
+      // Evergreen sources (curated & topic) never decay; session notes (pending and archived) decay with half-life.
+      const decayFactor =
+        source === "session-note" || source === "session-note-archived"
+          ? Math.exp(-lambdaDecay * ageDays)
+          : 1.0;
       const relevance = bm25Normalized * SOURCE_WEIGHT[source] * decayFactor;
       const content = String(row.content);
       return {
