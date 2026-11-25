@@ -2,8 +2,8 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHermeticModelRuntime } from "./helpers/hermetic-model-runtime.js";
 import type { RunManager } from "../src/agent-runtime/run-manager.js";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime } from "../src/app-shell/runtime.js";
@@ -39,7 +39,7 @@ describe("Task lifecycle & direct Orchestrator autonomy", () => {
       tool("write", { path: "b.md", content: "second-file-in-same-task" }),
       done(),
     ]);
-    const modelRuntime = await ModelRuntime.create();
+    const modelRuntime = await createHermeticModelRuntime();
     modelRuntime.registerNativeProvider(provider.provider);
     await modelRuntime.refresh({ allowNetwork: false });
     const model = provider.getModel();

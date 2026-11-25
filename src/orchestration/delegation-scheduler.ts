@@ -159,7 +159,10 @@ export class DelegationScheduler {
           ...request,
           runId: handle.runId,
           cwd: handle.worktreePath,
-          extraWritablePaths: [handle.commonGitDir],
+          gitWorktree: {
+            commonGitDir: handle.commonGitDir,
+            worktreeGitDir: handle.worktreeGitDir,
+          },
         });
       } catch (error) {
         await handle.cleanup();

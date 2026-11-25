@@ -167,7 +167,7 @@ export function createDelegationTools(context: DelegationToolContext) {
     name: "apply_worktree_run",
     label: "Apply Worktree Run",
     description:
-      "Atomically apply the captured Git patch from a completed worktree-isolated delegate_execution run onto the main workspace under the project ExecutionLease.",
+      "Validate and apply the captured Git patch from a completed worktree-isolated delegate_execution run onto the main workspace under the project ExecutionLease.",
     parameters: Type.Object({
       runId: Type.String({ minLength: 1, description: "The runId returned by delegate_execution with isolation='worktree'." }),
     }),

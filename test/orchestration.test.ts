@@ -94,11 +94,16 @@ const submission: RunSubmission = {
   workingNotes: [],
 };
 
-function controlledFactory(events: string[], releases: Map<string, () => void>): RunSessionFactory {
+function controlledFactory(
+  events: string[],
+  releases: Map<string, () => void>,
+  onStart?: (task: string) => void,
+): RunSessionFactory {
   return async ({ request, submissionTool }) => {
     const session: ManagedRunSession = {
       async prompt() {
         events.push(`start:${request.task}`);
+        onStart?.(request.task);
         await new Promise<void>((resolve) => releases.set(request.task, resolve));
         await submissionTool.execute(`submit-${request.task}`, submission, undefined, undefined, {} as never);
         events.push(`end:${request.task}`);
@@ -118,6 +123,16 @@ describe("Delegation Scheduler", () => {
     temporaryDirectories.push(leaseDirectory);
     const events: string[] = [];
     const releases = new Map<string, () => void>();
+    const startWaiters = new Map<string, Array<() => void>>();
+    const startedTasks = new Set<string>();
+    const waitForStart = (task: string): Promise<void> => {
+      if (startedTasks.has(task)) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const list = startWaiters.get(task) ?? [];
+        list.push(resolve);
+        startWaiters.set(task, list);
+      });
+    };
     const bindings = new ModelBindingRegistry(
       (["research", "execution"] as const).map((role) => ({
         role,
@@ -126,7 +141,13 @@ describe("Delegation Scheduler", () => {
         thinkingLevel: "off" as const,
       })),
     );
-    const manager = new RunManager({ bindings, createSession: controlledFactory(events, releases) });
+    const manager = new RunManager({
+      bindings,
+      createSession: controlledFactory(events, releases, (task) => {
+        startedTasks.add(task);
+        startWaiters.get(task)?.splice(0).forEach((fn) => fn());
+      }),
+    });
     const scheduler = new DelegationScheduler({
       runManager: manager,
       lease: { directory: leaseDirectory },
@@ -137,25 +158,24 @@ describe("Delegation Scheduler", () => {
     const r1 = scheduler.schedule({ ...base, role: "research", task: "r1" });
     const r2 = scheduler.schedule({ ...base, role: "research", task: "r2" });
     const r3 = scheduler.schedule({ ...base, role: "research", task: "r3" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await Promise.all([waitForStart("r1"), waitForStart("r2")]);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(events).toEqual(["start:r1", "start:r2"]);
 
     const execution = scheduler.schedule({ ...base, role: "execution", isolation: "shared", task: "exec" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setImmediate(resolve));
     expect(events).not.toContain("start:exec");
 
     releases.get("r1")?.();
     releases.get("r2")?.();
     await Promise.all([r1, r2]);
-    for (let attempt = 0; attempt < 20 && !events.includes("start:exec"); attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    await waitForStart("exec");
     expect(events).toContain("start:exec");
     expect(events).not.toContain("start:r3");
 
     releases.get("exec")?.();
     await execution;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForStart("r3");
     expect(events).toContain("start:r3");
     releases.get("r3")?.();
     await r3;
