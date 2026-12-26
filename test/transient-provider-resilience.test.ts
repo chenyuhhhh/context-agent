@@ -147,6 +147,18 @@ describe("Shared provider error classifier (src/memory/provider-errors.ts)", () 
     ["openai (429): slow down", "quota"],
     ["openai (503): overloaded", "transient"],
     ["HTTP 408: Request Timeout", "transient"],
+    // Codex CLI provider error messages
+    ["You've hit your usage limit. Upgrade to Pro or try again in 3 hours.", "quota"],
+    ["usage_limit_reached", "quota"],
+    ["stream disconnected before completion: connection reset by peer", "transient"],
+    ["stream disconnected before completion: idle timeout", "transient"],
+    ["exceeded retry limit, last status: 503 Service Unavailable", "transient"],
+    ["Our servers are currently overloaded. Please try again later.", "transient"],
+    ["error sending request for url (https://chatgpt.com/backend-api/codex/responses)", "transient"],
+    ["error sending request for url", "transient"],
+    // Ordinary task text mentioning similar words must stay "other"
+    ["The helper parses a stream of records and writes them to a url field.", "other"],
+    ["Sending a request object to the mock router failed validation.", "other"],
   ] as const)("classifies %j as %s", (input, expected) => {
     expect(classifyProviderError(input)).toBe(expected);
     expect(isQuotaError(input)).toBe(expected === "quota");

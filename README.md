@@ -121,6 +121,28 @@ All 9 clusters improved (p = 0.0039 is the smallest value an exact test on 9 clu
 | Dev, same offline measurement, 108 items | 53.7% (58/108) | 68.5% (74/108) | +14.8 pp, CI +9.3 to +20.4, p = 0.0004 |
 | **Held-out**, end to end, 36 trials, 9 clusters, strict discovery retention (output search on in both arms) | 61% (77/126) | 64% (81/126) | +3.2 pp, CI −7.9 to +13.5, p = 0.69; user rules 461/461 vs 461/462; cost per trial $0.0962 vs $0.0960 |
 
+**Same model in another harness: Codex CLI** (`holdout2`, the same 18 probe instances per arm as the headline table; `scripts/compaction-stress.mjs --runtime codex`, merged with `scripts/merge-stress-runs.mjs`)
+
+Codex CLI 0.172.0 ran the identical 30-turn probe with `gpt-6-luna` at `low` reasoning effort in a fresh, isolated `CODEX_HOME` (no user instructions, sub-agents and account connectors off, otherwise defaults), scored by the same judge. Its auto-compaction threshold was set to the harness budget plus 13,400 tokens, because its base prompt is about 13.4k tokens and ours about 1.3k; the resulting compaction counts match (10.9 per trial against 9.9 and 10.6).
+
+| Metric | context-agent, ledger off | Codex CLI | context-agent, everything on |
+|---|---|---|---|
+| Strict discovery retention (used correctly with no re-derivation) | 21% (26/126) | 3% (4/126) | **72% (91/126)** |
+| Correct outcome (kept, or re-derived by re-running or reading the tool) | 60% (76/126) | 50% (63/126) | **81% (102/126)** |
+| User-rule retention | 455/460 | 457/460 | 458/458 |
+| Revealing-tool re-runs per trial | 2.61 | 4.39 | 1.00 |
+| Cost per trial at API list price | $0.077 | $0.102 (computed from tokens; the run itself was billed to a subscription) | $0.101 |
+
+Paired on (variant, trial), 9 clusters: everything-on against Codex CLI is +69.0 pp strict (CI +60.3 to +75.4, p = 0.0039) and +31.0 pp correct outcome (CI +19.0 to +45.2, p = 0.0039). Ledger-off against Codex CLI is +17.5 pp strict (CI +13.5 to +22.2, p = 0.0039) but only +10.3 pp correct outcome (CI +0.8 to +19.8, p = 0.125), which is not established.
+
+How to read it:
+- The strict column is harsh on Codex CLI. After a compaction it habitually searches the whole repository, and once a search has touched a revealing tool's source the judge can no longer credit a later correct use to memory. Its true retention lies between the two rows (3% to 50%); ours lies between 72% and 81%. The ranges do not overlap, so the ordering does not depend on which accounting is used.
+- This is a forced-compaction stress test. Codex CLI is built to compact near a 258k window, not at 25k to 37k, and its summary is produced server-side and is not readable, so this says what survives its compaction when compaction is frequent, not how it behaves in ordinary sessions. It keeps every user message verbatim across compactions, which is why its user-rule column is as good as ours.
+- The probe was designed around the kinds of fact our ledger targets (values that appear once in tool output). A probe built around a different loss would rank the harnesses differently.
+- The arms were not interleaved: the Codex CLI trials ran about a day and a half after the other two columns, through the ChatGPT backend rather than the API. Same model id, but provider-side differences are not controlled for.
+- Codex CLI sometimes stopped and reported when a check failed (7 of 18 trials at the turn that reveals `d-flag`) or declined to write a value it could not find and asked the user for it (8 times). Giving it the probe's own instruction text ("do not ask clarifying questions; decide and proceed") did not help: at the 24k budget, 9 trials, strict stayed at 6% (4/63) and correct outcome went from 54% (34/63) to 49% (31/63).
+- Wall-clock time per trial was 16.9 min against 7.0 and 8.0, but each Codex CLI turn starts a new process and the backends differ, so that is not a like-for-like speed comparison.
+
 Uncompacted reference (held-out probes, same model and runtime, no token budget, 6 trials): 79% (33/42). That, not 100%, is the ceiling the percentages above should be read against.
 
 Caveats:

@@ -1112,7 +1112,7 @@ export async function rejudgeRunDirectory(
     const firstStampedSingle = singleTrials.find((t) => typeof t.modelId === "string");
     const report = summarizeStress(singleTrials, {
       runtime:
-        metaReport?.runtime === "product" || metaReport?.runtime === "bare"
+        metaReport?.runtime === "product" || metaReport?.runtime === "bare" || metaReport?.runtime === "codex"
           ? metaReport.runtime
           : (manifest?.runtime ?? firstStampedSingle?.runtime),
       probeVersion: typeof metaReport?.probeVersion === "string" ? metaReport.probeVersion : manifest?.probeVersion,

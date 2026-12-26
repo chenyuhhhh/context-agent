@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type ManifestRunKind = "compaction-stress" | "cross-session";
-export type ManifestRuntime = "bare" | "product";
+export type ManifestRuntime = "bare" | "product" | "codex";
 export type ManifestBudget = number | "unbounded";
 
 export interface RunManifest {

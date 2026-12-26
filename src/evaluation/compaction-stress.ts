@@ -101,7 +101,7 @@ export { JUDGE_VERSION, LEGACY_JUDGE_VERSION, PROBE_VERSION, type DiscoveryKeptV
  * survives each one.
  */
 
-export type StressRuntime = "bare" | "product";
+export type StressRuntime = "bare" | "product" | "codex";
 
 export type ContextBudget = number | "unbounded";
 
@@ -110,6 +110,7 @@ export const NO_REVEAL_ARM = "no-reveal";
 export const PROD_BASELINE_ARM = "prod-baseline";
 export const PROD_LEDGER_ARM = "prod-ledger";
 export const PROD_NO_REVEAL_ARM = "prod-no-reveal";
+export const CODEX_CLI_ARM = "codex-cli";
 
 export function isNoRevealArm(arm: string): boolean {
   return arm === NO_REVEAL_ARM || arm === PROD_NO_REVEAL_ARM;

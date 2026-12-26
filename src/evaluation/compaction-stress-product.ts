@@ -4,6 +4,7 @@ import {
   validateArmName,
 } from "./compaction-stress-pi.js";
 import {
+  CODEX_CLI_ARM,
   PROD_BASELINE_ARM,
   PROD_LEDGER_ARM,
   PROD_NO_REVEAL_ARM,
@@ -84,8 +85,8 @@ export function resolveProductStressArm(
 }
 
 /**
- * Validate an arm name against the chosen single-session stress runtime (`bare` vs `product`),
- * emitting a clear mismatch message when a bare arm is passed with `--runtime product` or vice versa.
+ * Validate an arm name against the chosen single-session stress runtime (`bare`, `product`, or `codex`),
+ * emitting a clear mismatch message when an arm belongs to a different runtime.
  */
 export function validateStressArmForRuntime(
   runtime: StressRuntime,
@@ -104,6 +105,12 @@ export function validateStressArmForRuntime(
 
   if (runtime === "bare") {
     if (!Object.prototype.hasOwnProperty.call(bareRegistry, arm)) {
+      if (arm === CODEX_CLI_ARM) {
+        throw new Error(
+          `Arm "${arm}" is a codex-runtime arm and cannot be used with --runtime bare ` +
+            `(pass --runtime codex, or choose a bare arm: ${Object.keys(bareRegistry).join(", ")})`,
+        );
+      }
       if (Object.prototype.hasOwnProperty.call(productRegistry, arm)) {
         throw new Error(
           `Arm "${arm}" is a product-runtime arm and cannot be used with --runtime bare ` +
@@ -117,6 +124,12 @@ export function validateStressArmForRuntime(
 
   if (runtime === "product") {
     if (!Object.prototype.hasOwnProperty.call(productRegistry, arm)) {
+      if (arm === CODEX_CLI_ARM) {
+        throw new Error(
+          `Arm "${arm}" is a codex-runtime arm and cannot be used with --runtime product ` +
+            `(pass --runtime codex, or choose a product arm: ${Object.keys(productRegistry).join(", ")})`,
+        );
+      }
       if (Object.prototype.hasOwnProperty.call(bareRegistry, arm)) {
         throw new Error(
           `Arm "${arm}" is a bare-runtime arm and cannot be used with --runtime product ` +
@@ -128,7 +141,26 @@ export function validateStressArmForRuntime(
     return;
   }
 
-  throw new Error(`Invalid runtime "${String(runtime)}" (expected bare or product)`);
+  if (runtime === "codex") {
+    if (arm === CODEX_CLI_ARM) {
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(productRegistry, arm)) {
+      throw new Error(
+        `Arm "${arm}" is a product-runtime arm and cannot be used with --runtime codex ` +
+          `(pass --runtime product, or choose the codex arm: ${CODEX_CLI_ARM})`,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(bareRegistry, arm)) {
+      throw new Error(
+        `Arm "${arm}" is a bare-runtime arm and cannot be used with --runtime codex ` +
+          `(pass --runtime bare, or choose the codex arm: ${CODEX_CLI_ARM})`,
+      );
+    }
+    throw new Error(`Unknown codex arm: ${arm} (registered: ${CODEX_CLI_ARM})`);
+  }
+
+  throw new Error(`Invalid runtime "${String(runtime)}" (expected bare, product, or codex)`);
 }
 
 export interface ProductStressSessionOptions extends BaseProductProbeSessionOptions {

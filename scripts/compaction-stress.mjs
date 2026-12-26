@@ -12,6 +12,13 @@ import {
   modelContextWindow,
 } from "../dist/evaluation/compaction-stress-pi.js";
 import {
+  CODEX_CLI_ARM,
+  codexAutoCompactLimit,
+  createCodexCliSessionFactory,
+  DEFAULT_CODEX_LIMIT_OFFSET,
+  preflightCodexCli,
+} from "../dist/evaluation/compaction-stress-codex.js";
+import {
   buildProductProbeRuntimeOptions,
   createProductStressSessionFactory,
   modelContextWindowForProduct,
@@ -49,8 +56,36 @@ function option(name, fallback) {
 }
 
 const runtime = option("runtime", "bare");
-if (runtime !== "bare" && runtime !== "product") {
-  throw new Error(`Invalid --runtime value "${runtime}" (expected bare or product)`);
+if (runtime !== "bare" && runtime !== "product" && runtime !== "codex") {
+  throw new Error(`Invalid --runtime value "${runtime}" (expected bare, product, or codex)`);
+}
+
+function expandHomePath(rawPath) {
+  if (rawPath === "~") return homedir();
+  if (rawPath.startsWith("~/")) return path.join(homedir(), rawPath.slice(2));
+  return rawPath;
+}
+
+const codexBin = option("codex-bin", "codex");
+const codexAuthFile = path.resolve(expandHomePath(option("codex-auth-file", path.join(homedir(), ".codex", "auth.json"))));
+const codexLimitOffsetRaw = option("codex-limit-offset", String(DEFAULT_CODEX_LIMIT_OFFSET));
+const codexLimitOffset = Number(codexLimitOffsetRaw);
+if (runtime === "codex" && !Number.isInteger(codexLimitOffset)) {
+  throw new Error(`Invalid --codex-limit-offset value "${codexLimitOffsetRaw}" (expected integer)`);
+}
+const hasExplicitContextWindow = args.includes("--context-window");
+if (hasExplicitContextWindow && runtime !== "codex") {
+  throw new Error("--context-window is only supported with --runtime codex");
+}
+const codexContextWindowRaw = option("context-window", "258400");
+const codexContextWindow = Number(codexContextWindowRaw);
+if (runtime === "codex" && (!Number.isInteger(codexContextWindow) || codexContextWindow <= 0)) {
+  throw new Error(`Invalid --context-window value "${codexContextWindowRaw}" (expected positive integer)`);
+}
+const priceModel = option("price-model", "openai/gpt-6-luna");
+const codexDeveloperInstructions = option("codex-developer-instructions", "none");
+if (runtime === "codex" && codexDeveloperInstructions !== "none" && codexDeveloperInstructions !== "probe") {
+  throw new Error(`Invalid --codex-developer-instructions value "${codexDeveloperInstructions}" (expected none or probe)`);
 }
 
 const split = option("split", "dev");
@@ -83,7 +118,8 @@ if (!Number.isFinite(transientWaitS) || transientWaitS < 0) {
   throw new Error(`Invalid --transient-wait-s value "${option("transient-wait-s", "300")}" (expected non-negative number)`);
 }
 const transientWaitMs = Math.round(transientWaitS * 1000);
-const defaultArm = runtime === "product" ? PROD_BASELINE_ARM : BASELINE_ARM;
+const defaultArm =
+  runtime === "product" ? PROD_BASELINE_ARM : runtime === "codex" ? CODEX_CLI_ARM : BASELINE_ARM;
 const armNames = [
   ...new Set(
     option("arm", defaultArm)
@@ -116,7 +152,8 @@ const binding = {
   modelId: option("model", "gpt-6-luna"),
   thinkingLevel: option("thinking", "low"),
 };
-const fullModelId = `${binding.provider}/${binding.modelId}`;
+const fullModelId =
+  runtime === "codex" ? `codex-cli/${binding.modelId}` : `${binding.provider}/${binding.modelId}`;
 const defaultModelsStorePath = path.join(homedir(), ".pi", "agent", "models-store.json");
 const modelsStoreIdx = args.indexOf("--models-store");
 const modelsStorePath =
@@ -166,6 +203,7 @@ const baseExpectedProvenance = {
   runtime,
   modelId: fullModelId,
   ...(runtime === "product" ? { memoryModelId: fullModelId, armMemoryThinking } : {}),
+  ...(runtime === "codex" ? { contextWindow: codexContextWindow } : {}),
   thinkingLevel: binding.thinkingLevel,
   keepRecentTokens,
   probeVersion: PROBE_VERSION,
@@ -214,6 +252,14 @@ const trialCount = armNames.length * budgets.length * variants.length * trialsPe
 const stepsPerTrial = buildSteps(instantiateProbe(variants[0], 1)).length;
 
 if (!args.includes("--live")) {
+  const codexBudgetLines =
+    runtime === "codex"
+      ? budgets.map((budget) => {
+          const plan = compactionPlanForBudget(budget, codexContextWindow, keepRecentTokens);
+          const limit = codexAutoCompactLimit(plan, codexContextWindow, codexLimitOffset);
+          return `  - budget ${budget}: model_auto_compact_token_limit=${limit === undefined ? "unset (unbounded)" : limit}`;
+        })
+      : [];
   const lines =
     runtime === "product"
       ? [
@@ -243,11 +289,19 @@ if (!args.includes("--live")) {
             return `  - ${name}: ${cfg.description} [memory=${cfg.features.memory}, compactionLedger=${effectiveCompactionLedger}, memoryThinking=${memThinking}, delegation=${cfg.features.delegation}, revealMode=${cfg.revealMode}]`;
           }),
         ]
-      : [
-          `Plan: ${trialCount} trials = ${variants.length} probe(s) [split=${split}: ${variants.map((v) => v.id).join(", ")}] x ${budgets.length} budget(s) x ${trialsPerCell} trial(s) x ${armNames.length} arm(s) [${armNames.join(", ")}], ${stepsPerTrial} user turns each.`,
-          `Model: ${fullModelId} (thinking=${binding.thinkingLevel}), keepRecentTokens=${keepRecentTokens}, concurrency=${concurrency}.`,
-          `Budgets: ${budgets.join(", ")}`,
-        ];
+      : runtime === "codex"
+        ? [
+            `Plan: ${trialCount} trials = ${variants.length} probe(s) [split=${split}: ${variants.map((v) => v.id).join(", ")}] x ${budgets.length} budget(s) x ${trialsPerCell} trial(s) x ${armNames.length} arm(s) [${armNames.join(", ")}], ${stepsPerTrial} user turns each.`,
+            `Runtime: codex (binary=${codexBin}, authFile=${codexAuthFile}).`,
+            `Model: ${fullModelId} (reasoningEffort=${binding.thinkingLevel}, contextWindow=${codexContextWindow}, limitOffset=${codexLimitOffset}, developerInstructions=${codexDeveloperInstructions}, priceModel=${priceModel}), keepRecentTokens=${keepRecentTokens}, concurrency=${concurrency}.`,
+            `Budgets: ${budgets.join(", ")}`,
+            ...codexBudgetLines,
+          ]
+        : [
+            `Plan: ${trialCount} trials = ${variants.length} probe(s) [split=${split}: ${variants.map((v) => v.id).join(", ")}] x ${budgets.length} budget(s) x ${trialsPerCell} trial(s) x ${armNames.length} arm(s) [${armNames.join(", ")}], ${stepsPerTrial} user turns each.`,
+            `Model: ${fullModelId} (thinking=${binding.thinkingLevel}), keepRecentTokens=${keepRecentTokens}, concurrency=${concurrency}.`,
+            `Budgets: ${budgets.join(", ")}`,
+          ];
   if (comparisons.length > 0) {
     lines.push(`Comparisons: ${comparisons.map((pair) => `${pair.candidateArm} vs ${pair.baselineArm}`).join(", ")}`);
   }
@@ -289,8 +343,9 @@ const modelRuntime = await ModelRuntime.create({
   authPath: option("auth-file", path.join(piDir, "auth.json")),
   modelsPath: path.join(piDir, "models.json"),
   modelsStorePath,
+  ...(runtime === "codex" ? { allowModelNetwork: false } : {}),
 });
-if (refreshModels) {
+if (refreshModels && runtime !== "codex") {
   const refreshResult = await modelRuntime.refresh({ allowNetwork: true });
   if (refreshResult?.aborted) {
     process.stderr.write("Model catalog refresh aborted.\n");
@@ -305,8 +360,35 @@ if (refreshModels) {
 }
 const sessionOptions = { modelRuntime, binding };
 const contextWindow =
-  runtime === "product" ? modelContextWindowForProduct(sessionOptions) : modelContextWindow(sessionOptions);
-for (const budget of budgets) compactionPlanForBudget(budget, contextWindow, keepRecentTokens);
+  runtime === "product"
+    ? modelContextWindowForProduct(sessionOptions)
+    : runtime === "codex"
+      ? codexContextWindow
+      : modelContextWindow(sessionOptions);
+for (const budget of budgets) {
+  const plan = compactionPlanForBudget(budget, contextWindow, keepRecentTokens);
+  if (runtime === "codex") {
+    codexAutoCompactLimit(plan, contextWindow, codexLimitOffset);
+  }
+}
+
+let codexPricing;
+if (runtime === "codex") {
+  const slashIdx = priceModel.indexOf("/");
+  const priceProvider = slashIdx > 0 ? priceModel.slice(0, slashIdx) : "";
+  const priceModelId = slashIdx > 0 ? priceModel.slice(slashIdx + 1) : "";
+  const priceEntry =
+    priceProvider && priceModelId ? modelRuntime.getModel(priceProvider, priceModelId) : undefined;
+  if (priceEntry?.cost) {
+    codexPricing = {
+      inputPerMTok: priceEntry.cost.input ?? 0,
+      cachedInputPerMTok: priceEntry.cost.cacheRead ?? 0,
+      outputPerMTok: priceEntry.cost.output ?? 0,
+    };
+  } else {
+    process.stderr.write(`Warning: pricing model "${priceModel}" not found in ModelRuntime; running with cost 0.\n`);
+  }
+}
 
 if (resumeDir) {
   try {
@@ -323,30 +405,40 @@ if (resumeDir) {
 const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}${label ? `-${label}` : ""}`;
 const outDir = resumeDir ? path.resolve(resumeDir) : path.join(root, "benchmark-results", "compaction-stress", runId);
 
-try {
-  await preflightProviderBindingWithRetry({
-    modelRuntime,
-    binding,
-    cwd: root,
-    maxRetries: transientRetries,
-    waitMs: transientWaitMs,
-    onRetry: ({ attempt, maxAttempts, waitMs, errorMessage }) => {
-      process.stderr.write(
-        `${new Date().toISOString().slice(11, 19)} preflight transient provider error (attempt ${attempt}/${maxAttempts}): ${errorMessage}; waiting ${Math.round(waitMs / 1000)}s before retry\n`,
-      );
-    },
-  });
-} catch (error) {
-  const detail = error instanceof Error ? error.message : String(error);
-  const resumeHint = resumeDir ? ` Continue later with: --resume ${outDir}` : "";
-  if (isQuotaError(error)) {
-    process.stderr.write(`Stopped before starting trials on provider usage limit: ${detail}.${resumeHint}\n`);
-  } else if (isTransientProviderError(error)) {
-    process.stderr.write(`Stopped before starting trials on transient provider error: ${detail}.${resumeHint}\n`);
-  } else {
+if (runtime === "codex") {
+  try {
+    await preflightCodexCli({ codexBin, authFile: codexAuthFile });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     process.stderr.write(`Preflight check failed for ${fullModelId}: ${detail}\n`);
+    process.exit(1);
   }
-  process.exit(1);
+} else {
+  try {
+    await preflightProviderBindingWithRetry({
+      modelRuntime,
+      binding,
+      cwd: root,
+      maxRetries: transientRetries,
+      waitMs: transientWaitMs,
+      onRetry: ({ attempt, maxAttempts, waitMs, errorMessage }) => {
+        process.stderr.write(
+          `${new Date().toISOString().slice(11, 19)} preflight transient provider error (attempt ${attempt}/${maxAttempts}): ${errorMessage}; waiting ${Math.round(waitMs / 1000)}s before retry\n`,
+        );
+      },
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const resumeHint = resumeDir ? ` Continue later with: --resume ${outDir}` : "";
+    if (isQuotaError(error)) {
+      process.stderr.write(`Stopped before starting trials on provider usage limit: ${detail}.${resumeHint}\n`);
+    } else if (isTransientProviderError(error)) {
+      process.stderr.write(`Stopped before starting trials on transient provider error: ${detail}.${resumeHint}\n`);
+    } else {
+      process.stderr.write(`Preflight check failed for ${fullModelId}: ${detail}\n`);
+    }
+    process.exit(1);
+  }
 }
 
 await mkdir(path.join(outDir, "trials"), { recursive: true });
@@ -354,7 +446,19 @@ await mkdir(path.join(outDir, "trials"), { recursive: true });
 const createSession =
   runtime === "product"
     ? createProductStressSessionFactory(sessionOptions)
-    : createPiProbeSessionFactory(sessionOptions);
+    : runtime === "codex"
+      ? createCodexCliSessionFactory({
+          codexBin,
+          authFile: codexAuthFile,
+          homesDir: path.join(outDir, "codex-homes"),
+          modelId: binding.modelId,
+          reasoningEffort: binding.thinkingLevel,
+          contextWindow,
+          limitOffset: codexLimitOffset,
+          developerInstructions: codexDeveloperInstructions,
+          ...(codexPricing ? { pricing: codexPricing } : {}),
+        })
+      : createPiProbeSessionFactory(sessionOptions);
 
 const report = await runCompactionStress({
   runtime,
@@ -390,8 +494,14 @@ const report = await runCompactionStress({
     const armCost = trial.armUsage?.cost ?? 0;
     const totalCost = trial.usage.cost + trial.compactionUsage.cost + armCost;
     const armCostSuffix = armCost > 0 ? ` (arm=$${armCost.toFixed(4)})` : "";
+    let rateLimitSuffix = "";
+    if (runtime === "codex") {
+      const codexStat = [...(trial.armStats ?? [])].reverse().find((entry) => entry.source === CODEX_CLI_ARM);
+      const pct = codexStat?.stats?.rateLimitPrimaryUsedPercent;
+      rateLimitSuffix = `, rateLimitPrimary=${typeof pct === "number" ? `${pct}%` : "n/a"}`;
+    }
     process.stderr.write(
-      `${new Date().toISOString().slice(11, 19)} finished ${trial.id}: ${trial.status}, compactions=${trial.compactions.length}, peak=${trial.peakContextTokens}, cost=$${totalCost.toFixed(4)}${armCostSuffix}${trial.errorMessage ? `, error=${trial.errorMessage}` : ""}\n`,
+      `${new Date().toISOString().slice(11, 19)} finished ${trial.id}: ${trial.status}, compactions=${trial.compactions.length}, peak=${trial.peakContextTokens}, cost=$${totalCost.toFixed(4)}${armCostSuffix}${rateLimitSuffix}${trial.errorMessage ? `, error=${trial.errorMessage}` : ""}\n`,
     );
   },
 });

@@ -56,10 +56,10 @@ const TRANSIENT_TEXT_RE = new RegExp(
     String.raw`\b(?:service[\s_-]+unavailable|bad[\s_-]+gateway|gateway[\s_-]+timeout|internal[\s_-]+server[\s_-]+error|internal[\s_-]+error|server[\s_-]+error|provider[\s_-]+returned[\s_-]+error)\b`,
     // Network / connection / fetch failures
     String.raw`\b(?:econnreset|econnrefused|etimedout|enotfound|eai_again|ehostunreach|enetunreach|epipe|econnaborted)\b`,
-    String.raw`\b(?:socket\s+hang\s+up|socket\s+(?:connection\s+was\s+)?closed|other\s+side\s+closed|upstream[\s_-]+connect|reset\s+before\s+headers|fetch\s+failed|network\s+error|getaddrinfo)\b`,
+    String.raw`\b(?:socket\s+hang\s+up|socket\s+(?:connection\s+was\s+)?closed|other\s+side\s+closed|upstream[\s_-]+connect|reset\s+before\s+headers|fetch\s+failed|error\s+sending\s+request\s+for\s+url|network\s+error|getaddrinfo)\b`,
     String.raw`\bconnection\s+(?:reset|refused|lost|closed|error|timed?\s*out)\b`,
     // Premature stream / transport drops
-    String.raw`\b(?:stream\s+(?:ended|closed|dropped|reset|terminated|interrupted)|ended\s+without|premature\s+close|websocket[\s_-]+(?:closed|error)|http2\s+request\s+did\s+not\s+get\s+a\s+response|unexpected\s+eof)\b`,
+    String.raw`\b(?:stream\s+(?:ended|closed|dropped|reset|terminated|interrupted|disconnected)|ended\s+without|premature\s+close|websocket[\s_-]+(?:closed|error)|http2\s+request\s+did\s+not\s+get\s+a\s+response|unexpected\s+eof)\b`,
     // Timeouts (requires actual timeout context; avoids bare parameter names like "Invalid parameter 'timeout'")
     String.raw`\b(?:timed\s*out|time\s+out)\b`,
     String.raw`\b(?:request|connection|connect|read|write|headers?|body|socket|network|gateway|upstream|stream|idle|model|step|call|execution)\s+timeout\b`,
