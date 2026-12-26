@@ -1,12 +1,13 @@
-import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime } from "../src/app-shell/runtime.js";
 import { consolidateMemory } from "../src/memory/consolidate.js";
 import { MemoryStore } from "../src/memory/memory-store.js";
+import { addUserRule } from "../src/memory/user-rules.js";
 import { TrustStore } from "../src/app-shell/trust.js";
 import { createHermeticModelRuntime } from "./helpers/hermetic-model-runtime.js";
 
@@ -125,6 +126,103 @@ describe("product runtime task lifecycle", () => {
 });
 
 describe("product runtime memory integration", () => {
+  it.each(["legacy-flush", "dream"] as const)("drops forgotten %s memory on the next model call mid-turn", async (memoryMode) => {
+    const { workspace, paths } = await harness();
+    const other = new MemoryStore(paths.memoryDir, workspace);
+    await other.ensureScaffold();
+    await other.appendMemory("global", "Global fact marker");
+    await other.appendMemory("workspace", "Workspace fact marker");
+    await addUserRule(other, "global", { text: "Keep the global rule marker." });
+    await addUserRule(other, "workspace", { text: "Keep the workspace rule marker." });
+    await other.writeSessionNote("prior", "## Prior\n- Recent note marker");
+    await writeFile(path.join(workspace, "check.txt"), "ok");
+
+    const { modelRuntime, provider, model } = await fakeModelRuntime({ assistant: "Done" });
+    const calls: string[] = [];
+    const read = () => fauxAssistantMessage(fauxToolCall("read", { path: "check.txt" }));
+    // Read-only tools keep the same cached context. No new input or workspace edit forces a reload.
+    provider.setResponses([
+      async ({ messages }) => {
+        calls.push(JSON.stringify(messages));
+        await other.forget("global");
+        return read();
+      },
+      async ({ messages }) => {
+        calls.push(JSON.stringify(messages));
+        await other.forget("workspace");
+        return read();
+      },
+      ({ messages }) => {
+        calls.push(JSON.stringify(messages));
+        return fauxAssistantMessage("Done");
+      },
+      fauxAssistantMessage("NO_REPLY"),
+    ]);
+    const runtime = await createProductRuntime({
+      cwd: workspace, paths, modelRuntime, memoryMode, safetyMode: "guarded", persistent: false,
+      model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+    });
+    try {
+      await runtime.session.prompt("Read check.txt twice.");
+      expect(calls).toHaveLength(3);
+      expect(calls[0]).toContain("Global fact marker");
+      expect(calls[0]).toContain("global rule marker");
+      expect(calls[1]).not.toContain("Global fact marker");
+      expect(calls[1]).not.toContain("global rule marker");
+      expect(calls[1]).toContain("Workspace fact marker");
+      expect(calls[1]).toContain("workspace rule marker");
+      if (memoryMode === "dream") expect(calls[1]).toContain("Recent note marker");
+      expect(calls[2]).not.toContain("Workspace fact marker");
+      expect(calls[2]).not.toContain("workspace rule marker");
+      expect(calls[2]).not.toContain("Recent note marker");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("reports grounding drift by topic and counts shared paths and symbols once", async () => {
+    const { workspace, paths } = await harness();
+    const { modelRuntime, model } = await fakeModelRuntime({ assistant: "Done" });
+    const runtime = await createProductRuntime({
+      cwd: workspace, paths, modelRuntime, safetyMode: "guarded", persistent: false,
+      model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+    });
+    try {
+      const store = new MemoryStore(paths.memoryDir, workspace);
+      const command = runtime.session.extensionRunner.getCommand("memory")!;
+      const grounding = async () => {
+        let output = "";
+        const notify = (text: string) => { output = text; };
+        await command.handler("grounding", { hasUI: true, ui: { notify } } as never);
+        return output;
+      };
+      await mkdir(store.topicsDir, { recursive: true });
+      await writeFile(path.join(store.topicsDir, "empty.md"), "  ");
+      expect(await grounding()).toBe("Workspace memory is empty; nothing to verify.");
+
+      await mkdir(path.join(workspace, "src"));
+      await writeFile(path.join(workspace, "src/live.ts"), "export const presentSymbol = true;");
+      const clean = "See `src/live.ts` for `presentSymbol`.";
+      const stale = "See `src/live.ts` for `removedSymbol`.";
+      await writeFile(path.join(store.topicsDir, "clean.md"), clean);
+      await writeFile(path.join(store.topicsDir, "api.md"), stale);
+      await writeFile(path.join(store.topicsDir, "old.md"), "See `src/gone.ts`.");
+      await writeFile(path.join(store.topicsDir, "both.md"), stale + "\nSee `src/gone.ts`.");
+      const summary = [
+        "Checked 2 code reference(s) in workspace memory:",
+        "Verified paths: src/live.ts",
+        "Missing paths: src/gone.ts",
+        "Missing symbols: src/live.ts#removedSymbol",
+        "Topics with drift: topics/api.md, topics/both.md, topics/old.md",
+      ].join("\n");
+      expect(await grounding()).toBe(summary);
+      await writeFile(store.consolidatedFile, clean);
+      expect(await grounding()).toBe(summary);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
   it("enables memory in an ordinary product run", async () => {
     const context = await harness();
     const { modelRuntime, model } = await fakeModelRuntime({ assistant: "acknowledged" });

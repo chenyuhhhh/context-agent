@@ -199,7 +199,7 @@ export interface CreateProductRuntimeOptions {
    *
    * Turns itself off automatically when:
    * - no usable memory model can be resolved (`MemoryModelResolver` resolves to `"disabled"`,
-   *   omitting the extension and logging `memory_disabled` once), or
+   *   pausing ledger work until a usable model is selected and logging `memory_disabled` once), or
    * - the active model's usable context window (`contextWindow - reserveTokens` when compaction is
    *   enabled, else `contextWindow`) is below `MIN_LEDGER_USABLE_CONTEXT_TOKENS` (8,000 tokens),
    *   skipping extraction/injection, hiding `recall_output`, and logging `ledger_disabled` once
@@ -594,7 +594,7 @@ export async function createProductRuntime(
 
     const wantsMemoryWork = runtimeFeatures.memory || useInSessionCompactionLedger;
     let resolvedMemoryModel = await memoryModelResolver.resolve();
-    const memoryWorkEnabled = resolvedMemoryModel.source !== "disabled";
+    const memoryWorkEnabled = () => (memoryModelResolver.peek() ?? resolvedMemoryModel).source !== "disabled";
     if (wantsMemoryWork && resolvedMemoryModel.unavailableReason) {
       const safeReason = redactSecrets(resolvedMemoryModel.unavailableReason).content;
       const level = resolvedMemoryModel.source === "explicit" ? "error" : "warning";
@@ -654,7 +654,14 @@ export async function createProductRuntime(
       onTrustChanged: () => {
         safeInvalidate();
       },
-      dream: runtimeFeatures.memory && memoryWorkEnabled ? (preview) => runDream({ force: true, preview }) : undefined,
+      dream: runtimeFeatures.memory
+        ? async (preview) => {
+            if ((await memoryModelResolver.resolve()).source === "disabled") {
+              throw new Error("Dreaming needs a memory model; configure one or pass --memory-model.");
+            }
+            return runDream({ force: true, preview });
+          }
+        : undefined,
       onMemoryChanged: () => {
         safeInvalidate();
       },
@@ -922,7 +929,7 @@ export async function createProductRuntime(
       ...(runtimeFeatures.contextPacket === false
         ? []
         : [{ name: "context-agent-envelope", factory: contextExtension, hidden: true }]),
-      ...(runtimeFeatures.memory && memoryWorkEnabled
+      ...(runtimeFeatures.memory
         ? useLedgerMemory
           ? [
               {
@@ -935,6 +942,7 @@ export async function createProductRuntime(
                   resolveMaxSpanChars: () =>
                     memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
                   maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                  isEnabled: memoryWorkEnabled,
                   resolveMaxTokens: resolveLedgerMaxTokens,
                   recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
                   recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
@@ -1037,7 +1045,7 @@ export async function createProductRuntime(
               },
             ]
         : []),
-      ...(useInSessionCompactionLedger && memoryWorkEnabled
+      ...(useInSessionCompactionLedger
         ? [
             {
               name: "context-agent-compaction-ledger",
@@ -1049,6 +1057,7 @@ export async function createProductRuntime(
                 resolveMaxSpanChars: () =>
                   memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
                 maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                isEnabled: memoryWorkEnabled,
                 resolveMaxTokens: resolveLedgerMaxTokens,
                 timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
                 ...(runtimeFeatures.memory ? { memoryStore } : {}),
@@ -1206,7 +1215,7 @@ export async function createProductRuntime(
     if (useLedgerMemory && observationStore && !options.evaluation) {
       // Reconciling notes from the store needs no model call, so it does not depend on the cap.
       await memoryStore.reconcileSessionNotesFromStore().catch(() => undefined);
-      if (memoryWorkEnabled && startupLedgerMaxTokens > 0) {
+      if (memoryWorkEnabled() && startupLedgerMaxTokens > 0) {
         const drainRes = await drainPendingExtractions({
           complete: ledgerComplete,
           memoryStore,
@@ -1243,7 +1252,7 @@ export async function createProductRuntime(
       }
     }
 
-    if (runtimeFeatures.memory && memoryWorkEnabled && !options.evaluation) {
+    if (runtimeFeatures.memory && memoryWorkEnabled() && !options.evaluation) {
       trackBackground(
         memoryStore
           .readCurated("global")

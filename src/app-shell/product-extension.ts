@@ -63,7 +63,7 @@ export interface ProductExtensionOptions {
   userRules?: boolean;
   startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
   onTrustChanged?: () => Promise<void> | void;
-  /** Runs a dreaming pass now; absent when no memory model is available. */
+  /** Runs a dreaming pass after checking the current memory model. */
   dream?: (preview: boolean) => Promise<DreamOutcome>;
   onMemoryChanged?: () => Promise<void> | void;
   onMemoryForget?: (scope: MemoryScope, ctx: ExtensionContext) => Promise<void> | void;
@@ -91,6 +91,35 @@ function describeAgents(state: ProductUiState, status?: AgentStatus): string {
     `Memory: ${model(memory?.binding)}${memorySource ? ` (${memorySource})` : ""}`,
     `Active delegated runs: ${runs || "none"}`,
     ...(status?.budget ? [`Delegation budget: ${status.budget.used}/${status.budget.limit} for this task`] : []),
+  ].join("\n");
+}
+
+async function describeGrounding(memory: MemoryStore, projectId: string): Promise<string> {
+  const [curated, topics] = await Promise.all([memory.readCurated("workspace"), memory.listTopics()]);
+  const documents = [{ slug: undefined, content: curated }, ...topics].filter(({ content }) => content.trim());
+  if (!documents.length) return "Workspace memory is empty; nothing to verify.";
+
+  const verified = new Set<string>();
+  const missing = new Set<string>();
+  const symbols = new Set<string>();
+  const staleTopics: string[] = [];
+  for (const { slug, content } of documents) {
+    const report = verifyMemoryGrounding(content, projectId);
+    for (const file of report.verifiedPaths) verified.add(file);
+    for (const file of report.missingPaths) missing.add(file);
+    for (const { path, identifier } of report.missingIdentifiers) symbols.add(`${path}#${identifier}`);
+    if (slug && (report.missingPaths.length || report.missingIdentifiers.length)) {
+      staleTopics.push(`topics/${slug}.md`);
+    }
+  }
+
+  const list = (items: Set<string>) => [...items].sort().join(", ") || "none";
+  return [
+    `Checked ${verified.size + missing.size} code reference(s) in workspace memory:`,
+    `Verified paths: ${list(verified)}`,
+    `Missing paths: ${list(missing)}`,
+    `Missing symbols: ${list(symbols)}`,
+    ...(staleTopics.length ? [`Topics with drift: ${staleTopics.join(", ")}`] : []),
   ].join("\n");
 }
 
@@ -313,20 +342,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               ? topics.map((t) => `- ${t.slug} (${t.content.length} chars) -> ${t.file}`).join("\n")
               : "No workspace topic files.";
           } else if (action === "grounding") {
-            const curated = await memory.readCurated("workspace");
-            if (!curated.trim()) {
-              output = "Workspace memory is empty; nothing to verify.";
-            } else {
-              const report = verifyMemoryGrounding(curated, options.projectId);
-              output = [
-                `Checked ${report.checkedPaths} code reference(s) in workspace memory:`,
-                `Verified paths: ${report.verifiedPaths.join(", ") || "none"}`,
-                `Missing paths: ${report.missingPaths.join(", ") || "none"}`,
-                `Missing symbols: ${
-                  report.missingIdentifiers.map((i) => `${i.path}#${i.identifier}`).join(", ") || "none"
-                }`,
-              ].join("\n");
-            }
+            output = await describeGrounding(memory, options.projectId);
           } else if (action === "sessions") {
             const notes = await memory.listSessionNotes();
             const notesSection = notes.length

@@ -448,6 +448,82 @@ describe("H1 — Memory model resolution, offline usability, deduplication, and 
     expect(logged.filter((e) => e.type === "memory_consolidation")).toHaveLength(0);
   });
 
+  it.each(["legacy-flush", "ledger"] as const)("recovers %s memory work after selecting an authenticated model", async (memoryMode) => {
+    const workspace = await makeTempDir();
+    const home = await makeTempDir();
+    const paths = pathsForHome(home);
+    const modelRuntime = await createHermeticModelRuntime({ directory: home });
+    const onLedgerExtraction = vi.fn();
+    const onFlush = vi.fn();
+    const onUserRules = vi.fn();
+    const onDream = vi.fn();
+    const runtime = await createProductRuntime({
+      cwd: workspace,
+      paths,
+      persistent: false,
+      safetyMode: "guarded",
+      modelRuntime,
+      memoryMode,
+      collectUserRules: true,
+      compaction: { enabled: true, reserveTokens: 4_000, keepRecentTokens: 1 },
+      features: { delegation: false, memory: true },
+      model: { provider: "anthropic", modelId: "claude-sonnet-4-5", thinkingLevel: "off" },
+      observer: { onLedgerExtraction, onFlush, onUserRules, onDream },
+    });
+    const { session } = runtime;
+    try {
+      await session.bindExtensions({});
+      expect(session.getActiveToolNames()).not.toContain("recall_output");
+      const notify = vi.fn();
+      const dream = () => session.extensionRunner.getCommand("memory")!.handler(
+        "dream preview", { ui: { notify }, hasUI: true } as never,
+      );
+      await dream();
+      expect(notify).toHaveBeenLastCalledWith("Dreaming needs a memory model; configure one or pass --memory-model.", "error");
+      expect(onDream).not.toHaveBeenCalled();
+
+      const provider = fauxProvider({ provider: `recovered-${crypto.randomUUID()}` });
+      provider.setResponses(Array.from({ length: 20 }, () => ({ systemPrompt = "" }: { systemPrompt?: string }) => {
+        if (systemPrompt.includes("memory while it is idle")) return fauxAssistantMessage('{"edits":[]}');
+        if (systemPrompt.includes("standing rules") || systemPrompt.includes("standing instructions")) {
+          return fauxAssistantMessage("[]");
+        }
+        if (systemPrompt.includes("memory assistant")) return fauxAssistantMessage("NO_REPLY");
+        if (systemPrompt.includes("observation ledger")) {
+          return fauxAssistantMessage(JSON.stringify({
+            observations: [{ kind: "env", claim: "Recovery works.", anchors: [], durability: "session" }],
+          }));
+        }
+        return fauxAssistantMessage("Reply.");
+      }));
+      modelRuntime.registerNativeProvider(provider.provider);
+      await modelRuntime.refresh({ allowNetwork: false });
+      await session.setModel(provider.getModel());
+      expect(session.getActiveToolNames()).toContain("recall_output");
+      await session.prompt("First turn after switching.");
+      await session.prompt("Second turn after switching.");
+      await session.compact();
+      expect(onLedgerExtraction).toHaveBeenCalledWith(expect.objectContaining({ entriesAdded: 1 }));
+      if (memoryMode === "legacy-flush") {
+        expect(onFlush).toHaveBeenCalledWith(expect.objectContaining({ trigger: "compaction", status: "nothing-to-store" }));
+        expect(onUserRules).toHaveBeenCalledWith(expect.objectContaining({ trigger: "compaction", status: "completed" }));
+      }
+
+      const timestamp = new Date().toISOString();
+      await writeFile(path.join(paths.sessionsDir, "prior.jsonl"), [
+        JSON.stringify({ type: "session", version: 3, id: "prior", timestamp, cwd: workspace }),
+        JSON.stringify({ type: "message", id: "msg", timestamp, message: { role: "user", content: "Prior turn" } }),
+      ].join("\n") + "\n");
+      await dream();
+      expect(onDream).toHaveBeenCalledWith(expect.objectContaining({ status: "unchanged" }));
+    } finally {
+      await runtime.dispose();
+    }
+    const log = await readEventLog(paths.logsDir);
+    expect(log.filter((event) => event.type === "memory_disabled")).toHaveLength(1);
+    expect(log.filter((event) => event.type === "ledger_disabled")).toHaveLength(0);
+  });
+
   it("H1 maxSpanChars scaling: caps ledger extraction, legacy flush, and consolidation payloads to the resolved memory model's window", async () => {
     const workspace = await makeTempDir("h1-maxspan-ws-");
     const home = await makeTempDir("h1-maxspan-home-");

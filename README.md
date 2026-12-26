@@ -48,6 +48,30 @@ Interactive slash commands: `/context`, `/memory [show|rules|topics|grounding|se
 
 ---
 
+## Hybrid Planner–Executor pairing
+
+The Planner (Orchestrator) handles small edits directly and verifies the final result. It can send broad searches to read-only Research and multi-step implementation and test loops to an Executor. By default both follow the active main model across `/model` switches ([ADR-0026](./docs/adr/0026-require-cross-provider-data-routing-consent.md)), with `medium` thinking for execution and `low` for research.
+
+Use `--thinking high` on its own to set Planner thinking. Pin either role with `--executor-model` or `--research-model` using `provider/modelId[:thinking]`. CLI pins stay in force even if a model is unavailable. For persistent defaults, edit `config.json` (on Linux, `~/.config/context-agent/config.json` unless `XDG_CONFIG_HOME` is set).
+
+```json
+{
+  "orchestrator": {
+    "planner": "anthropic/claude-sonnet-4-5:high",
+    "executor": "anthropic/claude-haiku-4-5:medium",
+    "research": { "provider": "anthropic", "modelId": "claude-haiku-4-5", "thinkingLevel": "low" },
+    "memory": "anthropic/claude-haiku-4-5:low",
+    "maxDelegationsPerTask": 8
+  }
+}
+```
+
+All fields are optional. CLI flags override the file. An unavailable configured Planner falls back to normal session selection. Unavailable configured subagents fall back to the active main model with a warning. Evaluation runs ignore this file.
+
+Use `--max-delegations N` to set the shared per-task limit (default 8, range 1–100). Parallel calls each use a slot. Applying a finished worktree run uses none. Check `/agents` for live model bindings, active runs and budget usage.
+
+When the ledger is enabled and the model has enough context, each Executor gets its own in-session compaction ledger and `recall_output` without writing workspace observations. Use `/memory grounding` to check workspace memory and pinpoint topic pages with missing paths or symbols.
+
 ## User rules
 
 Save a lasting rule with `/memory rules add New functions must start with px_`, and every later session on the project gets it word for word as an instruction. See [ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md).
@@ -105,7 +129,7 @@ When a session compacts under the default `legacy-flush` memory mode, the in-ses
 - **When it disables itself**:
   - When `--eval-variant` (or `createProductRuntime({ evaluation })`) is set without an explicit `--compaction-ledger` / `compactionLedger: true` override (the ledger is off by default under `--eval-variant`).
   - When `--memory-mode ledger` is active with `features.memory` enabled (the cross-session ledger extension already provides it).
-  - When no usable memory model can be resolved (no explicit `--memory-model`, default memory model unavailable or unauthenticated, and active main model unavailable or unauthenticated).
+  - When no usable memory model can be resolved. Switching to an authenticated model with `/model` restores ledger work, flush and `/memory dream` in the same session when their features are enabled.
   - When the active model's usable context window (`contextWindow - reserveTokens` with compaction enabled, or `contextWindow` with compaction disabled) is below 8,000 tokens (`MIN_LEDGER_USABLE_CONTEXT_TOKENS`).
 - **How to turn it off**: Pass `--no-compaction-ledger` on the CLI (or `compactionLedger: false` to `createProductRuntime`). `--compaction-ledger` re-enables it under `--eval-variant` (and remains accepted as a no-op outside `--eval-variant`), subject to the auto-disable conditions above (`--memory-mode ledger`, usable memory model, and ≥ 8,000 usable context tokens).
 

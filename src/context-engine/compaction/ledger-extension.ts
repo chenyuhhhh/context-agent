@@ -158,6 +158,8 @@ export interface LedgerExtensionOptions {
   resolveMaxSpanChars?: () => number | undefined;
   maxUserChars?: number;
   maxTokens?: number;
+  /** Pause ledger work and recall without reporting a context-window failure. */
+  isEnabled?: () => boolean;
   resolveMaxTokens?: (contextWindow: number | undefined) => number;
   maxEntries?: number;
   recentObservationsMaxTokens?: number;
@@ -3367,6 +3369,7 @@ export function createLedgerExtension(options: LedgerExtensionOptions): Extensio
   }
 
   const effectiveMaxTokens = (contextWindow?: number): number => {
+    if (options.isEnabled?.() === false) return 0;
     if (options.resolveMaxTokens) {
       const resolved = options.resolveMaxTokens(contextWindow);
       if (typeof resolved === "number" && Number.isFinite(resolved)) {
@@ -3426,7 +3429,7 @@ export function createLedgerExtension(options: LedgerExtensionOptions): Extensio
           pi.setActiveTools(pi.getActiveTools().filter((name) => name !== RECALL_OUTPUT_TOOL_NAME));
           recallDeactivatedByBudget = true;
         }
-        if (!disabledNotified) {
+        if (!disabledNotified && options.isEnabled?.() !== false) {
           disabledNotified = true;
           options.onDisabled?.({
             reason: "Usable context window is below the minimum ledger threshold; observation ledger and recall_output disabled.",
