@@ -15,7 +15,9 @@ import type { DelegatedRole } from "../agent-runtime/contracts.js";
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import type { ThinkingLevel } from "../agent-runtime/model-bindings.js";
 import {
+  COMPACTION_LEDGER_TIMEOUT_MS,
   createPiRunSessionFactory,
+  resolveCompactionLedgerMaxTokens,
   resolveRuntimeRetrySettings,
   type RuntimeRetryOptions,
 } from "../agent-runtime/pi-session-factory.js";
@@ -91,8 +93,7 @@ const CONSOLIDATION_TIMEOUT_MS = 120_000;
 const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
 const SHUTDOWN_SETTLE_TIMEOUT_MS = 2_000;
 const EVENT_LOG_FLUSH_TIMEOUT_MS = 2_000;
-/** Default extraction timeout for in-session `compactionLedger` (30 s, bounding combined flush+ledger compaction delay to 60 s). */
-export const COMPACTION_LEDGER_TIMEOUT_MS = 30_000;
+export { COMPACTION_LEDGER_TIMEOUT_MS };
 
 export type ProductMemoryMode = "ledger" | "legacy-flush" | "dream";
 
@@ -370,18 +371,7 @@ export async function createProductRuntime(
       // non-positive) window after a model switch must never fall back to a previous model's window.
       const effectiveWindow =
         contextWindow ?? (currentSession?.model ? currentSession.model.contextWindow : activeContextWindow);
-      // A non-positive window is Pi's placeholder for a model it could not resolve: that is
-      // "unknown", not "small", so it must not disable the ledger.
-      if (typeof effectiveWindow === "number" && Number.isFinite(effectiveWindow) && effectiveWindow > 0) {
-        const usable = compactionSettings.enabled
-          ? effectiveWindow - compactionSettings.reserveTokens
-          : effectiveWindow;
-        if (usable < MIN_LEDGER_USABLE_CONTEXT_TOKENS) return 0;
-        return compactionSettings.enabled
-          ? Math.min(DEFAULT_LEDGER_MAX_TOKENS, Math.floor(0.1 * usable))
-          : DEFAULT_LEDGER_MAX_TOKENS;
-      }
-      return DEFAULT_LEDGER_MAX_TOKENS;
+      return resolveCompactionLedgerMaxTokens(effectiveWindow, compactionSettings);
     };
     const maskedDirectories = [paths.configDir, paths.dataDir];
     const maskedFiles = [paths.authFile];
@@ -482,7 +472,24 @@ export async function createProductRuntime(
         maskedFiles,
         memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
         memoryIndex: runtimeFeatures.memory ? memoryIndex : undefined,
+        memoryLedgerMode: useLedgerMemory,
+        ...(useDreamMemory ? { transcripts } : {}),
         retry: delegatedRetrySettings,
+        // Delegates start after runtime initialization. Resolve availability afresh for each execution.
+        ...(useInSessionCompactionLedger || useLedgerMemory
+          ? {
+              compactionLedger: {
+                complete: (...args) => ledgerComplete(...args),
+                isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
+                resolveMaxSpanChars: () => memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
+                memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
+                onExtraction: (record) => recordLedgerExtraction(record),
+                onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
+                onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
+              },
+            }
+          : {}),
       }),
       measurement: createLocalRunMeasurement(effectiveCwd, {
         includeTaskAbsolutePaths: safetyMode === "external-isolated",

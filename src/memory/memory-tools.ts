@@ -13,7 +13,7 @@ export interface MemoryToolContext {
   index?: MemorySearchIndex;
   projectId: string;
   sessionId: string;
-  /** When true (e.g. inside Research subagents), only `search_memory` and `get_memory` are exposed. */
+  /** Research can read available memory and transcripts, but cannot remember or take notes. */
   readOnly?: boolean;
   /** When true (ledger memory mode), enables archived session-note search and `get_memory(session)`. Default false. */
   ledgerMode?: boolean;
@@ -285,6 +285,6 @@ export function createMemoryTools(context: MemoryToolContext) {
       ]
     : [];
 
-  if (context.readOnly) return [searchMemory, getMemory];
+  if (context.readOnly) return [searchMemory, getMemory, ...transcriptTools];
   return [remember, searchMemory, getMemory, ...(transcripts ? [takeNote, ...transcriptTools] : [])];
 }

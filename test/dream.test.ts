@@ -164,7 +164,11 @@ describe("transcripts", () => {
     expect(await store.readSessionNote("s9")).toContain("retry deploys once");
     await expect(run("take_note", { content: "ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH" })).rejects.toThrow(/credentials/);
     const readOnly = createMemoryTools({ store, transcripts, projectId: CWD, sessionId: "r", readOnly: true });
-    expect(readOnly.map((tool) => tool.name)).toEqual(["search_memory", "get_memory"]);
+    expect(readOnly.map((tool) => tool.name)).toEqual([
+      "search_memory", "get_memory", "search_transcripts", "read_transcript",
+    ]);
+    const withoutTranscripts = createMemoryTools({ store, projectId: CWD, sessionId: "research", readOnly: true });
+    expect(withoutTranscripts.map((tool) => tool.name)).toEqual(["search_memory", "get_memory"]);
   });
 });
 
