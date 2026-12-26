@@ -40,8 +40,13 @@ npm run eval:memory
 Run interactively or one-shot:
 
 ```bash
+# Use any standard provider API key directly via environment variables
+OPENAI_API_KEY=... node dist/cli.js --provider openai --model gpt-5.4 --sandbox --print "Summarize this repository"
+
+# Or store an API key in context-agent's own auth.json (mode 0600, no ~/.pi/agent needed)
+node dist/cli.js auth set openrouter --key-env OPENROUTER_API_KEY
+node dist/cli.js auth list
 node dist/cli.js --help
-node dist/cli.js --sandbox --print "Summarize this repository"
 ```
 
 Interactive slash commands: `/context`, `/memory [show|rules|topics|grounding|sessions|dream [preview]|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.

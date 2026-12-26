@@ -6,6 +6,13 @@ export {
   type ProductRuntimeObserver,
 } from "./app-shell/runtime.js";
 export {
+  listProviderAuth,
+  removeProviderAuth,
+  setProviderApiKey,
+  type ProviderAuthStatus,
+  type StoredProviderAuthSummary,
+} from "./app-shell/auth.js";
+export {
   importPiConfiguration,
   type ImportPiConfigurationOptions,
   type ImportPiConfigurationResult,

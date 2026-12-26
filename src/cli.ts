@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { InteractiveMode, runPrintMode } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
+import { listProviderAuth, removeProviderAuth, setProviderApiKey } from "./app-shell/auth.js";
 import {
   MAX_ALLOWED_DELEGATIONS_PER_TASK,
   parseModelSpec,
@@ -23,6 +24,13 @@ const HELP = `context-agent ${VERSION}
 
 Usage:
   context-agent [options] [message]
+  context-agent auth <list|set <provider> [--key-env VAR]|remove <provider>>
+
+Auth:
+  Standard provider environment variables (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY,
+  OPENROUTER_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY) work directly with zero setup.
+  Use "context-agent auth set <provider>" (reads --key-env, stdin, or hidden TTY prompt)
+  to store a key in context-agent's own auth.json without installing or importing Pi.
 
 Options:
   -p, --print <message>  Run a single prompt and exit
@@ -67,8 +75,14 @@ Options:
 Model and delegation defaults can also be set under "orchestrator" in config.json.
 `;
 
+export type AuthCliCommand =
+  | { action: "list" }
+  | { action: "set"; provider: string; keyEnv?: string }
+  | { action: "remove"; provider: string };
+
 export interface CliOptions {
   message?: string;
+  auth?: AuthCliCommand;
   continueRecent: boolean;
   persistent: boolean;
   debug?: boolean;
@@ -90,6 +104,39 @@ export interface CliOptions {
 
 export function parseArgs(args: string[]): CliOptions | "help" | "version" {
   const options: CliOptions = { continueRecent: false, persistent: true };
+  if (args[0] === "auth") {
+    const action = args[1];
+    if (!action || action === "-h" || action === "--help") return "help";
+    if (action === "list" || action === "status") {
+      if (args.length > 2) throw new Error(`Unexpected argument for auth ${action}: ${args[2]}`);
+      options.auth = { action: "list" };
+      return options;
+    }
+    if (action === "remove") {
+      const provider = args[2];
+      if (!provider || provider.startsWith("-")) throw new Error("auth remove requires <provider>");
+      if (args.length > 3) throw new Error(`Unexpected argument for auth remove: ${args[3]}`);
+      options.auth = { action: "remove", provider };
+      return options;
+    }
+    if (action === "set") {
+      const provider = args[2];
+      if (!provider || provider.startsWith("-")) throw new Error("auth set requires <provider> [--key-env VAR]");
+      let keyEnv: string | undefined;
+      for (let i = 3; i < args.length; i += 1) {
+        if (args[i] === "--key-env") {
+          keyEnv = args[i + 1];
+          if (!keyEnv) throw new Error("--key-env requires an environment variable name");
+          i += 1;
+        } else {
+          throw new Error(`Unknown auth set option: ${args[i]}`);
+        }
+      }
+      options.auth = { action: "set", provider, ...(keyEnv ? { keyEnv } : {}) };
+      return options;
+    }
+    throw new Error(`Unknown auth command: ${action} (expected list|set|remove)`);
+  }
   const positional: string[] = [];
   let provider: string | undefined;
   let modelId: string | undefined;
@@ -207,6 +254,62 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
   return options;
 }
 
+async function readApiKeyFromInput(provider: string, keyEnv?: string): Promise<string> {
+  if (keyEnv) {
+    const value = process.env[keyEnv]?.trim();
+    if (!value) throw new Error(`Environment variable ${keyEnv} is not set or empty`);
+    return value;
+  }
+  if (!process.stdin.isTTY) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    }
+    const value = Buffer.concat(chunks).toString("utf8").trim();
+    if (!value) throw new Error("No API key received on stdin");
+    return value;
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const stdin = process.stdin;
+    const stderr = process.stderr;
+    stderr.write(`API key for ${provider} (input hidden): `);
+    let buffer = "";
+    const wasRaw = stdin.isRaw;
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    const cleanup = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode?.(Boolean(wasRaw));
+      stdin.pause();
+    };
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      for (const ch of text) {
+        if (ch === "\u0003") {
+          cleanup();
+          stderr.write("\n");
+          reject(new Error("Aborted"));
+          return;
+        }
+        if (ch === "\r" || ch === "\n") {
+          cleanup();
+          stderr.write("\n");
+          const trimmed = buffer.trim();
+          if (!trimmed) reject(new Error("API key cannot be empty"));
+          else resolve(trimmed);
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          buffer = buffer.slice(0, -1);
+        } else if (ch >= " ") {
+          buffer += ch;
+        }
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
 export async function main(args = process.argv.slice(2)): Promise<void> {
   const options = parseArgs(args);
   if (options === "help") {
@@ -215,6 +318,36 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
   if (options === "version") {
     process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+
+  if (options.auth) {
+    const paths = resolveProductPaths();
+    await ensureProductDirectories(paths);
+    if (options.auth.action === "list") {
+      const status = await listProviderAuth(paths);
+      const lines = [
+        `Auth file: ${status.authFile}`,
+        `Stored providers: ${
+          status.stored.length ? status.stored.map((item) => `${item.provider} (${item.type})`).join(", ") : "none"
+        }`,
+        `Environment providers: ${status.environment.length ? status.environment.join(", ") : "none"}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+    if (options.auth.action === "set") {
+      const apiKey = await readApiKeyFromInput(options.auth.provider, options.auth.keyEnv);
+      const savedProvider = await setProviderApiKey(paths.authFile, options.auth.provider, apiKey);
+      process.stdout.write(`Saved API key for ${savedProvider} in ${paths.authFile}.\n`);
+      return;
+    }
+    const removed = await removeProviderAuth(paths.authFile, options.auth.provider);
+    process.stdout.write(
+      removed
+        ? `Removed stored credentials for ${options.auth.provider}.\n`
+        : `No stored credentials found for ${options.auth.provider}.\n`,
+    );
     return;
   }
 
