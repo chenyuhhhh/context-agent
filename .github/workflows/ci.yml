@@ -37,6 +37,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap ripgrep fd-find
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --unshare-pid true
+      - name: Remove the runner's system-wide Git LFS filter
+        # The tool policy protects .gitattributes while any filter driver is configured, and one test
+        # needs a machine without one.
+        run: sudo git config --system --remove-section filter.lfs
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build

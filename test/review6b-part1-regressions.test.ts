@@ -766,7 +766,8 @@ describe("Review 6b Part 1 regressions (D1–D7)", () => {
     const hEmptyInner = await wm.create("run-empty-nested-git");
     mkdirSync(path.join(hEmptyInner.worktreePath, "empty-inner"), { recursive: true });
     spawnSync("git", ["init", "-q"], { cwd: path.join(hEmptyInner.worktreePath, "empty-inner") });
-    await expect(hEmptyInner.finalize()).rejects.toThrow(/git add -N failed/);
+    // Newer git lets the empty repository through `add -N`, and the next step refuses it.
+    await expect(hEmptyInner.finalize()).rejects.toThrow(/git (?:add -N|diff --stat) failed/);
 
     const failingDiffWm = new WorktreeManager({
       projectRoot: repo,
