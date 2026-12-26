@@ -4,6 +4,7 @@ import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RunManager } from "../src/agent-runtime/run-manager.js";
 import { saveProductConfig } from "../src/app-shell/config.js";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime, type CreateProductRuntimeOptions } from "../src/app-shell/runtime.js";
@@ -76,7 +77,122 @@ function expectCompleted(runtime: AgentSessionRuntime, summaries: string[]) {
   }
 }
 
+async function agents(runtime: AgentSessionRuntime): Promise<string> {
+  const notify = vi.fn();
+  const command = runtime.session.extensionRunner.getCommand("agents")!;
+  await command.handler("", { hasUI: true, ui: { notify } } as never);
+  return notify.mock.calls[0][0];
+}
+
 describe("product orchestrator pairing", () => {
+  it("counts overlapping runs live, follows the main model and unsubscribes on shutdown", async () => {
+    const { paths, planner, fast, research, memory, start } = await fixture();
+    await saveProductConfig(paths.configFile, {
+      orchestrator: { executor: spec(fast), maxDelegationsPerTask: 3 },
+    });
+    const subscribe = RunManager.prototype.subscribe;
+    const detached = vi.fn();
+    vi.spyOn(RunManager.prototype, "subscribe").mockImplementation(function (this: RunManager, listener) {
+      const unsubscribe = subscribe.call(this, listener);
+      return () => { unsubscribe(); detached(); };
+    });
+
+    const releases: Array<() => void> = [];
+    const pending = () => new Promise<ReturnType<typeof submit>>((resolve) => {
+      releases.push(() => resolve(submit("finished")));
+    });
+    planner.setResponses([
+      fauxAssistantMessage([fauxToolCall("delegate_research", { task: "first" }), fauxToolCall("delegate_research", { task: "second" })]),
+      pending, pending, done(),
+    ]);
+    const runtime = await start({ model: spec(planner), memoryModel: spec(memory) });
+    let footer: string | undefined;
+    await runtime.session.bindExtensions({
+      uiContext: {
+        notify: () => {},
+        setStatus: (key: string, value: string | undefined) => {
+          if (key === "context-agent-roles") footer = value;
+        },
+        theme: { fg: (_color: string, text: string) => text },
+      } as never,
+    });
+    expect(await agents(runtime)).toContain("Delegation budget: 0/3");
+    const prompt = runtime.session.prompt("Explore in parallel");
+    try {
+      await expect.poll(() => releases.length).toBe(2);
+      const status = await agents(runtime);
+      expect(status).toContain(`Planner (Orchestrator): active ${spec(planner).provider}/planner:high`);
+      expect(status).toContain(`Executor: ${spec(fast).provider}/fast:high (config)`);
+      expect(status).toContain(`Research: ${spec(planner).provider}/planner:low (main)`);
+      expect(status).toContain(`Memory: ${spec(memory).provider}/memory:high (explicit)`);
+      expect(status).toMatch(/^Active delegated runs: research \(2\)$/m);
+      expect(status).toContain("Delegation budget: 2/3");
+      expect(footer).toBe("agents:research");
+      releases[0]();
+      await expect.poll(() => agents(runtime)).toMatch(/^Active delegated runs: research \(1\)$/m);
+      expect(footer).toBe("agents:research");
+    } finally {
+      releases.forEach((release) => release());
+      await prompt;
+    }
+    await runtime.session.waitForIdle();
+    expect(footer).toBeUndefined();
+    expect(await agents(runtime)).toContain("Active delegated runs: none");
+    await runtime.session.setModel(research.getModel());
+    const switched = await agents(runtime);
+    expect(switched).toContain(`Planner (Orchestrator): idle ${spec(research).provider}/research:high`);
+    expect(switched).toContain(`Research: ${spec(research).provider}/research:low (main)`);
+    expect(switched).toContain(`Executor: ${spec(fast).provider}/fast:high (config)`);
+    expect(detached).not.toHaveBeenCalled();
+    await runtime.dispose();
+    expect(detached).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses explicit limits over config, logs refused calls and resets usage on the next prompt", async () => {
+    const { paths, planner, fast, start } = await fixture();
+    await saveProductConfig(paths.configFile, { orchestrator: { maxDelegationsPerTask: 4 } });
+    const append = vi.spyOn(EventLog.prototype, "append");
+    planner.setResponses([delegate("execution"), delegate("research"), done(), done()]);
+    fast.setResponses([submit("done")]);
+    const runtime = await start({
+      model: spec(planner), orchestrator: { executor: spec(fast), maxDelegationsPerTask: 1 },
+    });
+    await runtime.session.prompt("Run until blocked");
+    const results = runtime.session.messages.filter((message) => message.role === "toolResult");
+    expect(results).toHaveLength(2);
+    expect(results[0].content[0]).toMatchObject({ text: expect.stringContaining(`[${spec(fast).provider}/fast:high]`) });
+    expect(results[1].isError).toBe(true);
+    expect(results[1].content[0]).toMatchObject({ text: expect.stringContaining("Delegation budget exhausted (1/1") });
+    const events = append.mock.calls.map(([event]) => event);
+    expect(events.filter((event) => event.type === "delegation_requested")).toHaveLength(1);
+    expect(events.find((event) => event.type === "delegation_budget_exhausted")).toMatchObject({
+      role: "research", taskId: `${runtime.session.sessionId}:1`, data: { used: 1, limit: 1 },
+    });
+    expect(await agents(runtime)).toContain("Delegation budget: 1/1");
+    await runtime.session.prompt("New task");
+    expect(await agents(runtime)).toContain("Delegation budget: 0/1");
+  });
+
+  it("reports unusable choices and the default product limit, leaving evaluation unlimited unless requested", async () => {
+    const { planner, start } = await fixture();
+    const unavailable = { provider: "missing", modelId: "model" };
+    const product = await start({
+      model: spec(planner), orchestrator: { executor: unavailable }, memoryModel: unavailable,
+    });
+    const status = await agents(product);
+    expect(status).toContain("Executor: missing/model:medium (explicit, unusable)");
+    expect(status).toContain("Memory: missing/model:low (explicit, disabled)");
+    expect(status).toContain("Delegation budget: 0/8");
+    await product.dispose();
+
+    const evaluation = { variant: "full" as const, seed: 0 };
+    const unlimited = await start({ model: spec(planner), evaluation });
+    expect(await agents(unlimited)).not.toContain("Delegation budget");
+    await unlimited.dispose();
+    const limited = await start({ model: spec(planner), evaluation, orchestrator: { maxDelegationsPerTask: 2 } });
+    expect(await agents(limited)).toContain("Delegation budget: 0/2");
+  });
+
   it("runs both tools on the non-Codex main model and forwards the custom bwrap executable", async () => {
     const { planner, start } = await fixture();
     const executable = "/custom/bin/bwrap";

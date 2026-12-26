@@ -2,10 +2,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { DelegatedRole } from "../agent-runtime/contracts.js";
+import type { ResolvedRoleModel } from "../agent-runtime/role-models.js";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import { verifyMemoryGrounding } from "../memory/grounding.js";
 import type { DreamOutcome } from "../memory/dream.js";
+import type { ResolvedMemoryModel } from "../memory/memory-model.js";
 import type { MemoryScope, MemoryStore } from "../memory/memory-store.js";
 import { WorkspaceObservationStore } from "../memory/observation-store.js";
 import { redactSecrets } from "../memory/redaction.js";
@@ -21,9 +24,20 @@ import {
 } from "../memory/user-rules.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { SafetyMode } from "../tool-policy/guarded-tools.js";
+import { formatModelSpec, type ModelSpec } from "./config.js";
+
+interface AgentStatus {
+  planner?: ModelSpec;
+  roles?: Record<DelegatedRole, ResolvedRoleModel>;
+  memory: Pick<ResolvedMemoryModel, "binding" | "source" | "usable">;
+  activeRuns: ReadonlyMap<string, DelegatedRole>;
+  budget?: { used: number; limit: number };
+}
 
 export interface ProductUiState extends ProductContextRuntimeState {
-  activeRoles: Set<string>;
+  activeRoles: ReadonlySet<DelegatedRole>;
+  orchestratorActive?: boolean;
+  refreshRoles?: () => void;
   recentEvents: ProductEvent[];
   safetyMode?: SafetyMode;
   sandboxStatus?: string;
@@ -38,6 +52,7 @@ export interface ProductExtensionOptions {
   eventLog: EventLog;
   exportsDirectory: string;
   state: ProductUiState;
+  getAgentStatus?: () => AgentStatus;
   trust?: {
     root: string;
     isTrusted: () => Promise<boolean>;
@@ -54,6 +69,29 @@ export interface ProductExtensionOptions {
   onMemoryForget?: (scope: MemoryScope, ctx: ExtensionContext) => Promise<void> | void;
   onModelSelect?: (model: Model<Api> | undefined) => Promise<void> | void;
   onSessionShutdown?: (reason?: string) => Promise<void>;
+}
+
+function describeAgents(state: ProductUiState, status?: AgentStatus): string {
+  const model = (spec?: ModelSpec): string => spec ? redactSecrets(formatModelSpec(spec)).content : "(unset)";
+  const delegated = (binding?: ResolvedRoleModel): string =>
+    binding ? `${model(binding)} (${binding.source}${binding.usable ? "" : ", unusable"})` : "(unset)";
+  const memory = status?.memory;
+  const memorySource = memory && !memory.usable && memory.source !== "disabled"
+    ? `${memory.source}, disabled`
+    : memory?.source;
+  const counts = new Map<DelegatedRole, number>();
+  for (const role of status?.activeRuns.values() ?? state.activeRoles) {
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+  }
+  const runs = [...counts].map(([role, count]) => `${role} (${count})`).join(", ");
+  return [
+    `Planner (Orchestrator): ${state.orchestratorActive ? "active" : "idle"} ${model(status?.planner)}`,
+    `Executor: ${delegated(status?.roles?.execution)}`,
+    `Research: ${delegated(status?.roles?.research)}`,
+    `Memory: ${model(memory?.binding)}${memorySource ? ` (${memorySource})` : ""}`,
+    `Active delegated runs: ${runs || "none"}`,
+    ...(status?.budget ? [`Delegation budget: ${status.budget.used}/${status.budget.limit} for this task`] : []),
+  ].join("\n");
 }
 
 function packetSummary(state: ProductUiState): string {
@@ -137,10 +175,16 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         ctx.ui.theme.fg(mode === "guarded" ? "warning" : "success", mode),
       );
       ctx.ui.setStatus("context-agent-task", options.state.taskId ? `task:${options.state.taskId}` : undefined);
-      ctx.ui.setStatus(
-        "context-agent-roles",
-        options.state.activeRoles.size ? `agents:${[...options.state.activeRoles].join(",")}` : undefined,
-      );
+      options.state.refreshRoles = () => {
+        const roles = [...options.state.activeRoles];
+        try {
+          ctx.ui.setStatus("context-agent-roles", roles.length ? `agents:${roles.join(",")}` : undefined);
+        } catch {
+          // A detached UI must not interrupt RunManager's synchronous lifecycle notifications.
+          options.state.refreshRoles = undefined;
+        }
+      };
+      options.state.refreshRoles();
       ctx.ui.setStatus(
         "context-agent-packet",
         options.state.packet ? `packet:${options.state.packet.id.slice(0, 8)}` : undefined,
@@ -152,12 +196,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       handler: async (_args, ctx) => ctx.ui.notify(packetSummary(options.state), "info"),
     });
     pi.registerCommand("agents", {
-      description: "Show active cognitive roles",
-      handler: async (_args, ctx) =>
-        ctx.ui.notify(
-          `Orchestrator: active\nDelegated roles: ${[...options.state.activeRoles].join(", ") || "none"}`,
-          "info",
-        ),
+      description: "Show model bindings, active delegated runs and the current task's delegation budget",
+      handler: async (_args, ctx) => ctx.ui.notify(describeAgents(options.state, options.getAgentStatus?.()), "info"),
     });
     pi.registerCommand("runs", {
       description: "Show recent structured lifecycle events",
@@ -443,7 +483,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       });
     });
     pi.on("agent_start", async (_event, ctx) => {
-      options.state.activeRoles.add("orchestrator");
+      options.state.orchestratorActive = true;
       updateUi(ctx);
       await record({
         category: "run",
@@ -454,7 +494,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       });
     });
     pi.on("agent_settled", async (_event, ctx) => {
-      options.state.activeRoles.delete("orchestrator");
+      options.state.orchestratorActive = false;
       updateUi(ctx);
       await record({
         category: "run",
@@ -486,6 +526,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       await options.onModelSelect?.(event.model);
     });
     pi.on("session_shutdown", async (event) => {
+      options.state.refreshRoles = undefined;
       await record({ category: "lifecycle", type: "session_shutdown", data: { reason: event.reason } });
       await options.onSessionShutdown?.(event.reason);
     });

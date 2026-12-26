@@ -11,6 +11,7 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import type { DelegatedRole } from "../agent-runtime/contracts.js";
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import type { ThinkingLevel } from "../agent-runtime/model-bindings.js";
 import {
@@ -72,14 +73,14 @@ import { redactSecrets, redactValueDeep } from "../memory/redaction.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
 import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
-import { createDelegationTools } from "../orchestration/delegation-tools.js";
+import { createDelegationTools, type DelegationBudgetSnapshot } from "../orchestration/delegation-tools.js";
 import { ExecutionLease } from "../orchestration/execution-lease.js";
 import { createTaskLifecycleExtension } from "../orchestration/task-lifecycle-extension.js";
 import { WorktreeManager } from "../orchestration/worktree-manager.js";
 import { BubblewrapSandbox, probeBubblewrap } from "../sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../sandbox/sandbox-tools.js";
 import { createGuardedToolDefinitions, type SafetyMode } from "../tool-policy/guarded-tools.js";
-import { loadProductConfig, type ModelSpec } from "./config.js";
+import { DEFAULT_MAX_DELEGATIONS_PER_TASK, formatModelSpec, loadProductConfig, type ModelSpec } from "./config.js";
 import { ensureProductDirectories } from "./directories.js";
 import { resolveProductPaths, type ProductPaths } from "./paths.js";
 import { createProductExtension, type ProductUiState } from "./product-extension.js";
@@ -279,6 +280,8 @@ export async function createProductRuntime(
   const modelConfig = options.evaluation?.models ?? OPENAI_CODEX_MODELS;
   const loadedConfig = options.evaluation ? undefined : await loadProductConfig(paths.configFile);
   const configured = loadedConfig?.config.orchestrator;
+  const maxDelegationsPerTask = options.orchestrator?.maxDelegationsPerTask ??
+    (options.evaluation ? undefined : configured?.maxDelegationsPerTask ?? DEFAULT_MAX_DELEGATIONS_PER_TASK);
   const configuredMemory = options.memoryModel ? undefined : configured?.memory;
   const defaultMemoryModel = configuredMemory ?? modelConfig.memory;
   let activeMainModel: Model<Api> | undefined;
@@ -410,8 +413,10 @@ export async function createProductRuntime(
       });
     }
 
+    let budget: DelegationBudgetSnapshot | undefined;
+    const activeDelegatedRuns = new Map<string, DelegatedRole>();
     const uiState: ProductUiState = {
-      activeRoles: new Set(),
+      get activeRoles() { return new Set(activeDelegatedRuns.values()); },
       recentEvents: [],
       safetyMode,
       sandboxStatus: mainSandbox
@@ -485,6 +490,13 @@ export async function createProductRuntime(
       verifyEvidence: createLocalEvidenceVerifier(effectiveCwd, {
         allowOutsideProject: safetyMode === "external-isolated",
       }),
+    });
+
+    const unsubscribeRuns = runManager.subscribe(({ runId, role, state }) => {
+      if (state === "starting") activeDelegatedRuns.set(runId, role);
+      else if (state === "settled") activeDelegatedRuns.delete(runId);
+      else return; // Retrying or cancelling a run does not change its active status.
+      uiState.refreshRoles?.();
     });
 
     const worktrees = new WorktreeManager({
@@ -613,6 +625,20 @@ export async function createProductRuntime(
       ledgerMode: useLedgerMemory,
       userRules: useUserRules,
       startupNotifications,
+      getAgentStatus: () => {
+        const main = currentSession?.model ?? activeMainModel;
+        const taskId = uiState.taskId ?? "adhoc-task";
+        return {
+          planner: main && { provider: main.provider, modelId: main.id, thinkingLevel: currentSession?.thinkingLevel },
+          roles: roleModels.snapshot(),
+          memory: memoryModelResolver.peek() ?? resolvedMemoryModel,
+          activeRuns: activeDelegatedRuns,
+          budget: maxDelegationsPerTask === undefined ? undefined : {
+            used: budget?.taskId === taskId ? budget.used : 0,
+            limit: maxDelegationsPerTask,
+          },
+        };
+      },
       trust: {
         root: effectiveCwd,
         isTrusted: () => trustStore.isTrusted(effectiveCwd),
@@ -640,6 +666,8 @@ export async function createProductRuntime(
       onSessionShutdown: async () => {
         sessionActive = false;
         invalidateContextSources = undefined;
+        unsubscribeRuns();
+        activeDelegatedRuns.clear();
         await runManager.cancelAll("session_replaced");
         // Invariant 9: session replacement (/new, /resume, /fork) waits ONLY for shutdown-critical
         // extraction work, never for workspace consolidation, and closes per-session resources.
@@ -1063,6 +1091,24 @@ export async function createProductRuntime(
           scheduler,
           projectId: effectiveCwd,
           taskId: () => uiState.taskId,
+          resolveRoleModel: (role) => {
+            const binding = roleModels.registry.get(role);
+            return binding && formatModelSpec(binding);
+          },
+          maxDelegationsPerTask,
+          onBudgetChange: (snapshot) => { budget = snapshot; },
+          onBudgetExhausted: async ({ taskId, used, limit }, role) => {
+            await eventLog.append({
+              category: "run",
+              type: "delegation_budget_exhausted",
+              projectId: effectiveCwd,
+              sessionId: sessionManager.getSessionId(),
+              taskId,
+              role,
+              status: "blocked",
+              data: { used, limit },
+            });
+          },
           contextPacket: () =>
             uiState.packet ? { id: uiState.packet.id, rendered: uiState.packet.rendered } : undefined,
           onDispatch: async (role, exchange) => {
