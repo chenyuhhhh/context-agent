@@ -41,6 +41,7 @@ Rules for edits, all checked by the program:
 - A write replaces the whole page, so repeat what should stay.
 - Quote evidence exactly from [user] or [tool] entries. [assistant] entries are claims, not proof.
 - Every number and every \`code span\` you add must appear in the quoted entries or in the pages you are replacing.
+- When a fact replaces an older one or may go stale, say when it was seen: the day of an entry you quote, written YYYY-MM-DD.
 - mergedFrom needs no evidence but may only combine what those pages already say; the other listed pages are removed.
 - Keep the overview short. Move detail into pages and link them with [[slug]]. The topic index is generated; do not write one.
 
@@ -131,22 +132,31 @@ function parseReply(text: string): Record<string, unknown> | undefined {
 
 const flat = (text: string): string => text.replace(/\s+/g, " ").trim();
 
+/** A day is checked as a whole: its parts must not vouch for an unrelated 12 or 20. */
+const DAY = /(?<!\d)(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)/g;
+
+/** Undefined when the log has no readable time, which `TranscriptEntry` stores as 0. */
+const dayOf = (entry: Pick<TranscriptEntry, "timestampMs">): string | undefined =>
+  entry.timestampMs > 0 ? new Date(entry.timestampMs).toISOString().slice(0, 10) : undefined;
+
 /** Values a reader would copy verbatim, and so the ones that must not be invented. */
 function hardTokens(text: string): string[] {
   const prose = text.replace(SOURCES_LINE, "").replace(/\[\[[^\]\n]*\]\]/g, " ");
   const spans = [...prose.matchAll(/`([^`\n]+)`/g)].map((match) => flat(match[1]!));
-  const numbers = prose.match(/\d+(?:[.:]\d+)*/g) ?? [];
-  return [...new Set([...spans, ...numbers])].filter(Boolean);
+  const days = prose.match(DAY) ?? [];
+  const numbers = prose.replace(DAY, " ").match(/\d+(?:[.:]\d+)*/g) ?? [];
+  return [...new Set([...spans, ...days, ...numbers])].filter(Boolean);
 }
 
 function hasToken(source: string, token: string): boolean {
   if (!/^[\d.:]+$/.test(token)) return source.includes(token);
   // 73 must not be accepted because the log mentions 731.
-  return new RegExp(`(?<![\\d.])${token.replace(/\./g, "\\.")}(?!\\d|\\.\\d)`).test(source);
+  return new RegExp(`(?<![\\d.])${token.replace(/\./g, "\\.")}(?!\\d|\\.\\d)`)
+    .test(source.replace(DAY, (day) => day.slice(0, 4)));
 }
 
 function digest(session: TranscriptSession, limit: number): string {
-  const lines: string[] = [`--- Session ${session.id} (${new Date(session.mtimeMs).toISOString().slice(0, 10)}) ---`];
+  const lines: string[] = [`--- Session ${session.id} ---`];
   const share = Math.max(160, Math.floor(limit / Math.max(1, session.entries.length)));
   let used = 0;
   // User turns and errors carry the most signal per character; the rest is there to be searched for.
@@ -159,8 +169,14 @@ function digest(session: TranscriptSession, limit: number): string {
     used += size;
     chosen.add(entry);
   }
+  let day: string | undefined;
   for (const entry of session.entries) {
     if (!chosen.has(entry)) continue;
+    // A resumed session spans days, and only the day of the quoted entry may date a fact.
+    if (dayOf(entry) !== day) {
+      day = dayOf(entry);
+      lines.push(`-- ${day ?? "unknown day"} --`);
+    }
     const text = flat(entry.text);
     lines.push(`(${entry.id}) [${entry.role}] ${text.length > share ? `${text.slice(0, share)}…` : text}`);
   }
@@ -223,9 +239,15 @@ async function applyEdits(
       if (!body) throw new Error("empty body");
 
       const replaced = edit.op === "overview" ? before.overview : before.pages[slug] ?? "";
-      const support = flat([replaced, ...merged.map((other) => before.pages[other]!), ...cited.map((entry) => entry.text)].join("\n"));
+      // The generated footer holds ids and check dates, which say nothing about the facts above it.
+      const support = flat([
+        ...[replaced, ...merged.map((other) => before.pages[other]!)].map((page) => page.replace(SOURCES_LINE, "")),
+        ...cited.map((entry) => entry.text),
+      ].join("\n"));
+      const seenOn = new Set(cited.map(dayOf));
       const title = flat(String(edit.title ?? "")).replace(/^#+\s*/, "") || slug;
-      const invented = hardTokens(edit.op === "write" ? `${title}\n${body}` : body).filter((token) => !hasToken(support, token));
+      const invented = hardTokens(edit.op === "write" ? `${title}\n${body}` : body)
+        .filter((token) => !seenOn.has(token) && !hasToken(support, token));
       if (invented.length > 0) throw new Error(`not supported by the cited entries: ${invented.slice(0, 6).join(", ")}`);
 
       if (edit.op === "overview") {
@@ -367,7 +389,7 @@ export async function dreamMemory(options: {
         const hits = await transcripts.search(String(query), 5);
         lookups.push(
           `=== Search: ${flat(String(query)).slice(0, 200)} ===\n${
-            hits.map((hit) => `session=${hit.sessionId} entry=${hit.entryId} [${hit.role}] ${hit.snippet}`).join("\n---\n") || "(nothing)"
+            hits.map((hit) => `session=${hit.sessionId} entry=${hit.entryId} ${dayOf(hit) ?? "unknown day"} [${hit.role}] ${hit.snippet}`).join("\n---\n") || "(nothing)"
           }`,
         );
       }
@@ -375,7 +397,7 @@ export async function dreamMemory(options: {
         const target = item as { session?: string; entry?: string };
         const entry = (await transcripts.read(String(target?.session ?? ""), String(target?.entry ?? "")))?.entries[0];
         lookups.push(
-          `=== Entry ${target?.session}/${target?.entry} ===\n${entry ? `[${entry.role}] ${entry.text.slice(0, MAX_READ_CHARS)}` : "(not found)"}`,
+          `=== Entry ${target?.session}/${target?.entry} ===\n${entry ? `${dayOf(entry) ?? "unknown day"} [${entry.role}] ${entry.text.slice(0, MAX_READ_CHARS)}` : "(not found)"}`,
         );
       }
       found.push(lookups.join("\n\n") || "=== Problem ===\nReply with search, read or edits.");

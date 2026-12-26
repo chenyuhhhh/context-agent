@@ -84,7 +84,7 @@ Adds the layers described in Anthropic's [The components of agent memory](https:
 
 `/memory dream` runs a pass in any mode, and `/memory dream preview` reports the edits without saving them. In dream mode a pass also runs in the background at startup, after 3 new sessions and at most once a day. A pass makes up to 6 memory-model calls, plus one if the last reply's edits are rejected.
 
-The model decides what to look up and change; the program decides whether an edit is supported. Evidence must be an exact quote from a user or tool entry, never from the assistant's own claims or from reading memory back. Every number and code span an edit adds must appear in that evidence or in the page it replaces. An unsupported edit gets one chance to be fixed and is then dropped. These checks do not catch a wrong conclusion drawn in plain words from a real quote.
+The model decides what to look up and change; the program decides whether an edit is supported. Evidence must be an exact quote from a user or tool entry, never from the assistant's own claims or from reading memory back. Every number and code span an edit adds must appear in that evidence or in the page it replaces. A fact may also be dated with the day of an entry it quotes. An unsupported edit gets one chance to be fixed and is then dropped. These checks do not catch a wrong conclusion drawn in plain words from a real quote.
 
 `node scripts/dream-eval.mjs --live --yes` runs a small paid check in which one stored note is wrong and one is right.
 

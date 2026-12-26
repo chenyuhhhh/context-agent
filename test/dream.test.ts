@@ -233,6 +233,48 @@ describe("dreaming", () => {
     expect((await pages()).auth).toContain("jwt");
   });
 
+  it("dates a fact only with the day of a quoted entry, and never lets a day vouch for another number", async () => {
+    const { log, pages, dream } = await setup();
+    const at = Date.parse("2026-12-20T10:00:00Z");
+    await log("session-early", [["tool", "make test passes with TIDE=1"]], CWD, at);
+    await log("session-later", [["tool", "make test passes without TIDE"]], CWD, at + 72 * HOUR);
+    const early = { session: "session-early", entry: "session-early-e0", quote: "make test passes with TIDE=1" };
+    const later = { session: "session-later", entry: "session-later-e0", quote: "make test passes without TIDE" };
+    const write = (body: string, evidence: object[]) => ({ edits: [{ op: "write", slug: "tests", title: "Tests", body, evidence }] });
+    const reject = async (body: string, evidence: object[], reason: string) =>
+      expect(await dream([write(body, evidence)]).outcome).toMatchObject({ applied: [], rejected: [{ reason: expect.stringContaining(reason) }] });
+
+    await reject("- needs `TIDE=1` (seen 2026-12-23)", [early], "2026-12-23");
+    await reject("- needs `TIDE=1` (seen 2026-12-20), at most 20 retries", [early], "cited entries: 20");
+
+    const first = dream([write("- needs `TIDE=1` (seen 2026-12-20)", [early])]);
+    expect(await first.outcome).toMatchObject({ applied: ["write tests"], rejected: [] });
+    expect(first.seen[0]).toContain("-- 2026-12-20 --");
+    expect(first.seen[0]).toContain("-- 2026-12-23 --");
+
+    // The page now holds a day and a dated footer; neither supports a loose number or another day.
+    const checked = new Date().toISOString().slice(0, 10);
+    expect((await pages()).tests).toContain(`(checked ${checked})`);
+    await reject("- needs `TIDE=1` (seen 2026-12-20), at most 20 retries", [later], "cited entries: 20");
+    await reject(`- needs \`TIDE=1\` (seen ${checked})`, [later], checked);
+
+    const body = "- no longer needs `TIDE=1` (2026-12-23; needed on 2026-12-20)";
+    expect(await dream([write(body, [later])]).outcome).toMatchObject({ applied: ["write tests"], rejected: [] });
+    expect((await pages()).tests).toContain(body);
+  });
+
+  it("shows the day of each entry it looks up", async () => {
+    const { log, dream } = await setup();
+    await log("session-early", [["tool", "make test passes with TIDE=1"]], CWD, Date.parse("2026-12-20T10:00:00Z"));
+    const { outcome, seen } = dream([
+      { search: ["TIDE"], read: [{ session: "session-early", entry: "session-early-e0" }] },
+      { edits: [] },
+    ]);
+    await outcome;
+    expect(seen[1]).toContain("entry=session-early-e0 2026-12-20 [tool]");
+    expect(seen[1]).toContain("=== Entry session-early/session-early-e0 ===\n2026-12-20 [tool]");
+  });
+
   it("merges pages without evidence but not with new facts, and repoints links to the merged page", async () => {
     const { log, seed, pages, dream } = await setup();
     await seed(`${AUTH}\n\n## Login\n<!-- topic: login -->\n- login issues a token`);
