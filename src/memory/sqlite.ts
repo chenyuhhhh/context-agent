@@ -74,6 +74,19 @@ const SCHEMA = `
   ) STRICT;
 `;
 
+const PACKET_AUDIT_COLUMNS = new Set([
+  "id",
+  "project_id",
+  "task_id",
+  "role",
+  "created_at",
+  "token_estimate",
+  "token_budget",
+  "selected_count",
+  "excluded_count",
+  "source_stats_json",
+]);
+
 function objectRow(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
@@ -87,6 +100,56 @@ export class NodeSqliteStore implements RetrievalStore {
     this.#database = new DatabaseSync(file);
     this.#database.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     this.#database.exec(SCHEMA);
+    this.#migrateLegacyPacketAudits();
+  }
+
+  #hasLegacyRequiredPacketAuditColumns(): boolean {
+    const columns = this.#database.prepare("PRAGMA table_info(packet_audits)").all().map(objectRow);
+    return columns.some(
+      (column) =>
+        !PACKET_AUDIT_COLUMNS.has(String(column.name)) &&
+        Number(column.notnull) === 1 &&
+        column.dflt_value === null,
+    );
+  }
+
+  /**
+   * Drop legacy NOT NULL columns (such as v0.1 `score_breakdown_json`) from `packet_audits` while
+   * preserving existing audit rows, so upgrades from earlier schemas never fail context-packet writes.
+   */
+  #migrateLegacyPacketAudits(): void {
+    if (!this.#hasLegacyRequiredPacketAuditColumns()) return;
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.#hasLegacyRequiredPacketAuditColumns()) {
+        this.#database.exec(`
+          CREATE TABLE packet_audits_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            token_estimate INTEGER NOT NULL,
+            token_budget INTEGER NOT NULL,
+            selected_count INTEGER NOT NULL,
+            excluded_count INTEGER NOT NULL,
+            source_stats_json TEXT NOT NULL
+          ) STRICT;
+          INSERT INTO packet_audits_v2(
+            id,project_id,task_id,role,created_at,token_estimate,token_budget,selected_count,excluded_count,source_stats_json
+          )
+          SELECT
+            id,project_id,task_id,role,created_at,token_estimate,token_budget,selected_count,excluded_count,source_stats_json
+          FROM packet_audits;
+          DROP TABLE packet_audits;
+          ALTER TABLE packet_audits_v2 RENAME TO packet_audits;
+        `);
+      }
+      this.#database.exec("COMMIT");
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   upsertArchiveArtifact(artifact: ArchiveArtifactRecord): void {

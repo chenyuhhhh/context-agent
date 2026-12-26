@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, open, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -47,6 +48,60 @@ describe("Working Notes", () => {
     expect(notes.list("t")).toHaveLength(0);
     expect(store.listArchiveArtifacts("p")).toHaveLength(1);
     store.close();
+  });
+
+  it("migrates legacy packet_audits tables with extra NOT NULL columns while preserving rows", async () => {
+    const dir = await temporary();
+    const dbFile = path.join(dir, "legacy.db");
+    const legacy = new DatabaseSync(dbFile);
+    legacy.exec(`
+      CREATE TABLE packet_audits (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        token_estimate INTEGER NOT NULL,
+        token_budget INTEGER NOT NULL,
+        selected_count INTEGER NOT NULL,
+        excluded_count INTEGER NOT NULL,
+        source_stats_json TEXT NOT NULL,
+        score_breakdown_json TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO packet_audits VALUES (
+        'old-1', 'p1', 't1', 'orchestrator', '2026-01-01T00:00:00.000Z',
+        100, 1000, 2, 0, '{"memory":1}', '{}'
+      );
+    `);
+    legacy.close();
+
+    const store = new NodeSqliteStore(dbFile);
+    try {
+      expect(() =>
+        store.savePacketAudit({
+          id: "new-2",
+          projectId: "p1",
+          taskId: "t2",
+          role: "orchestrator",
+          createdAt: "2026-12-26T00:00:00.000Z",
+          tokenEstimate: 120,
+          tokenBudget: 1000,
+          selectedCount: 3,
+          excludedCount: 0,
+          sourceStats: { memory: 1 },
+        }),
+      ).not.toThrow();
+    } finally {
+      store.close();
+    }
+
+    const verify = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      const ids = verify.prepare("SELECT id FROM packet_audits ORDER BY id").all() as Array<{ id: string }>;
+      expect(ids.map((row) => row.id)).toEqual(["new-2", "old-1"]);
+    } finally {
+      verify.close();
+    }
   });
 });
 
