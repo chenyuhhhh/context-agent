@@ -444,11 +444,19 @@ export async function createProductRuntime(
     });
     memoryIndexes.add(memoryIndex);
 
+    const evaluationUsesCustomModels =
+      Boolean(options.evaluation) &&
+      !options.evaluation?.models &&
+      Boolean(
+        options.orchestrator?.executor ||
+          options.orchestrator?.research ||
+          (options.model && options.model.provider !== OPENAI_CODEX_MODELS.orchestrator.provider),
+      );
     const roleModels = new RoleModelController({
       modelRuntime,
       explicit: { execution: options.orchestrator?.executor, research: options.orchestrator?.research },
       configured: configured && { execution: configured.executor, research: configured.research },
-      evaluationModels: options.evaluation ? modelConfig : undefined,
+      evaluationModels: options.evaluation && !evaluationUsesCustomModels ? modelConfig : undefined,
       getMainModel: () => currentSession?.model ?? activeMainModel,
       getMainThinkingLevel: () => currentSession?.thinkingLevel ?? options.model?.thinkingLevel ?? options.thinkingLevel,
     });

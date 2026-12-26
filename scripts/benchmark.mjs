@@ -43,9 +43,14 @@ function assertHarborSucceeded(jobsDir) {
   }
 }
 
-function runHarbor(args, jobsDir) {
+function runHarbor(args, jobsDir, { allowTrialErrors = false } = {}) {
   run(harbor, args);
-  assertHarborSucceeded(jobsDir);
+  try {
+    assertHarborSucceeded(jobsDir);
+  } catch (error) {
+    if (!allowTrialErrors) throw error;
+    process.stderr.write(`warning: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
 }
 
 function value(args, name, fallback) {
@@ -69,17 +74,43 @@ function prepare() {
   if (!existsSync(archive)) throw new Error(`Benchmark package was not created: ${archive}`);
 }
 
-function validateAuth(file) {
-  if (!file) throw new Error("Pass --auth-file pointing to a Pi auth.json with openai-codex credentials");
-  const resolved = path.resolve(file.replace(/^~(?=$|[\\/])/, homedir()));
+function defaultAuthFile() {
+  const candidate = path.join(homedir(), ".local", "share", "context-agent", "auth.json");
+  return existsSync(candidate) ? candidate : undefined;
+}
+
+function defaultModelsStoreFile() {
+  const candidate = path.join(homedir(), ".local", "share", "context-agent", "models-store.json");
+  return existsSync(candidate) ? candidate : undefined;
+}
+
+function providerOfSpec(spec) {
+  if (!spec || !spec.includes("/")) return undefined;
+  return spec.split("/", 1)[0].trim() || undefined;
+}
+
+function validateAuth(file, requiredProviders) {
+  const target = file ?? defaultAuthFile();
+  if (!target) throw new Error("Pass --auth-file pointing to an auth.json with credentials for the chosen provider");
+  const resolved = path.resolve(target.replace(/^~(?=$|[\\/])/, homedir()));
   const auth = JSON.parse(readFileSync(resolved, "utf8"));
-  if (!auth["openai-codex"]) throw new Error(`${resolved} has no openai-codex credential`);
+  for (const provider of requiredProviders) {
+    if (!auth[provider]) throw new Error(`${resolved} has no ${provider} credential`);
+  }
   return resolved;
 }
 
 function harborArgs({
   variant,
   authFile,
+  modelsStoreFile,
+  model = "openai-codex/gpt-5.6-sol",
+  thinking = "high",
+  executorModel,
+  researchModel,
+  memoryModel,
+  compactionLedger = false,
+  maxDelegations,
   installOnly = false,
   tasks = [fixture.tasks[8]],
   agentTimeoutMultiplier = 1,
@@ -93,13 +124,21 @@ function harborArgs({
     "-a",
     "evaluation.terminal_bench.harbor_agent:ContextAgentBench",
     "-m",
-    "openai-codex/gpt-5.6-sol",
+    model,
     "--agent-kwarg",
     `variant=${variant}`,
     "--agent-kwarg",
     `seed=${fixture.seeds[0]}`,
     "--agent-kwarg",
+    `thinking=${thinking}`,
+    "--agent-kwarg",
     `pi_auth_file=${authFile}`,
+    ...(modelsStoreFile ? ["--agent-kwarg", `models_store_file=${modelsStoreFile}`] : []),
+    ...(executorModel ? ["--agent-kwarg", `executor_model=${executorModel}`] : []),
+    ...(researchModel ? ["--agent-kwarg", `research_model=${researchModel}`] : []),
+    ...(memoryModel ? ["--agent-kwarg", `memory_model=${memoryModel}`] : []),
+    ...(compactionLedger ? ["--agent-kwarg", "compaction_ledger=true"] : []),
+    ...(maxDelegations ? ["--agent-kwarg", `max_delegations=${maxDelegations}`] : []),
     "--artifact",
     "/logs/artifacts",
     "--agent-timeout-multiplier",
@@ -118,7 +157,7 @@ function harborArgs({
   return args;
 }
 
-function check(authFile) {
+function check(runConfig) {
   if (!existsSync(harbor)) throw new Error("Harbor is not installed; run npm run benchmark:setup");
   if (!existsSync(archive)) throw new Error("Release archive is missing; run npm run benchmark:prepare");
   run(python, [
@@ -126,27 +165,58 @@ function check(authFile) {
     "from evaluation.terminal_bench.harbor_agent import ContextAgentBench; print(ContextAgentBench.name())",
   ]);
   run(harbor, [
-    ...harborArgs({ variant: "full", authFile, jobsDir: path.join(root, "benchmark-results", "check") }),
+    ...harborArgs({ ...runConfig, variant: "full", jobsDir: path.join(root, "benchmark-results", "check") }),
     "--print-config",
   ]);
+}
+
+function parseRunConfig(args) {
+  const model = value(args, "--model", "openai-codex/gpt-5.6-sol");
+  const mainProvider = providerOfSpec(model);
+  if (!mainProvider) throw new Error("--model must be <provider>/<modelId>");
+  const thinking = value(args, "--thinking", "high");
+  const executorModel = value(args, "--executor-model");
+  const researchModel = value(args, "--research-model");
+  const memoryModel = value(args, "--memory-model");
+  const compactionLedger = args.includes("--compaction-ledger");
+  const maxDelegations = value(args, "--max-delegations");
+  const modelsStoreFileRaw = value(args, "--models-store-file");
+  const modelsStoreFile = modelsStoreFileRaw
+    ? path.resolve(modelsStoreFileRaw.replace(/^~(?=$|[\\/])/, homedir()))
+    : defaultModelsStoreFile();
+  const requiredProviders = [
+    ...new Set([mainProvider, providerOfSpec(executorModel), providerOfSpec(researchModel), providerOfSpec(memoryModel)].filter(Boolean)),
+  ];
+  const authFile = validateAuth(value(args, "--auth-file"), requiredProviders);
+  return {
+    authFile,
+    modelsStoreFile,
+    model,
+    thinking,
+    executorModel,
+    researchModel,
+    memoryModel,
+    compactionLedger,
+    maxDelegations,
+  };
 }
 
 const [action = "help", ...args] = process.argv.slice(2);
 try {
   if (action === "setup") setup();
   else if (action === "prepare") prepare();
-  else if (action === "check") check(validateAuth(value(args, "--auth-file")));
+  else if (action === "check") check(parseRunConfig(args));
   else if (action === "install-smoke") {
-    const authFile = validateAuth(value(args, "--auth-file"));
-    check(authFile);
+    const runConfig = parseRunConfig(args);
+    check(runConfig);
     const jobsDir = path.join(root, "benchmark-results", "install-smoke");
-    runHarbor(harborArgs({ variant: "full", authFile, installOnly: true, jobsDir }), jobsDir);
+    runHarbor(harborArgs({ ...runConfig, variant: "full", installOnly: true, jobsDir }), jobsDir);
   } else if (action === "pilot") {
     if (!args.includes("--yes")) {
       throw new Error("Pilot makes paid/model-backed calls; repeat with --yes after reviewing the fixed task list");
     }
-    const authFile = validateAuth(value(args, "--auth-file"));
-    const variants = value(args, "--variants", "pi-baseline,single-agent,full").split(",").filter(Boolean);
+    const runConfig = parseRunConfig(args);
+    const variants = value(args, "--variants", "pi-baseline,full").split(",").filter(Boolean);
     if (variants.some((variant) => !allowedVariants.has(variant))) {
       throw new Error(`Unknown variant in --variants: ${variants.join(",")}`);
     }
@@ -157,12 +227,27 @@ try {
     if (!Number.isFinite(agentTimeoutMultiplier) || agentTimeoutMultiplier < 1 || agentTimeoutMultiplier > 4) {
       throw new Error("--agent-timeout-multiplier must be between 1 and 4");
     }
-    check(authFile);
+    const interleaved = args.includes("--interleaved");
+    check(runConfig);
     const runId = new Date().toISOString().replaceAll(":", "-");
     const resultsRoot = path.join(root, "benchmark-results", runId);
-    for (const variant of variants) {
-      const jobsDir = path.join(resultsRoot, variant);
-      runHarbor(harborArgs({ variant, authFile, tasks: requestedTasks, agentTimeoutMultiplier, jobsDir }), jobsDir);
+    if (interleaved) {
+      for (const task of requestedTasks) {
+        const taskSlug = task.replaceAll("/", "__");
+        for (const variant of variants) {
+          const jobsDir = path.join(resultsRoot, variant, taskSlug);
+          runHarbor(harborArgs({ ...runConfig, variant, tasks: [task], agentTimeoutMultiplier, jobsDir }), jobsDir, {
+            allowTrialErrors: true,
+          });
+        }
+      }
+    } else {
+      for (const variant of variants) {
+        const jobsDir = path.join(resultsRoot, variant);
+        runHarbor(harborArgs({ ...runConfig, variant, tasks: requestedTasks, agentTimeoutMultiplier, jobsDir }), jobsDir, {
+          allowTrialErrors: true,
+        });
+      }
     }
     run(process.execPath, [path.join(root, "scripts", "summarize-benchmark.mjs"), resultsRoot]);
   } else {
@@ -172,8 +257,10 @@ try {
         `  prepare        Verify, build, and pack context-agent\n` +
         `  check          Validate adapter and resolved Harbor config\n` +
         `  install-smoke  Build one task environment and install the adapter (no model call)\n` +
-        `  pilot          Run paired tasks; requires --yes and defaults to pi-baseline,single-agent,full\n\n` +
-        `Options: --auth-file FILE --variants LIST --tasks LIST --agent-timeout-multiplier N --yes\n`,
+        `  pilot          Run paired tasks; requires --yes and defaults to pi-baseline,full\n\n` +
+        `Options: --auth-file FILE --models-store-file FILE --model PROVIDER/ID --thinking LEVEL\n` +
+        `         --executor-model SPEC --research-model SPEC --memory-model SPEC --compaction-ledger\n` +
+        `         --max-delegations N --variants LIST --tasks LIST --interleaved --agent-timeout-multiplier N --yes\n`,
     );
   }
 } catch (error) {

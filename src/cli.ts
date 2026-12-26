@@ -383,9 +383,33 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     throw new Error("CONTEXT_AGENT_EVAL_SEED must be a uint32 integer");
   }
   const variant = options.evaluation?.variant ?? environmentVariant;
+  const envRetryMaxRaw = process.env.CONTEXT_AGENT_EVAL_RETRY_MAX_RETRIES;
+  const envRetryBaseRaw = process.env.CONTEXT_AGENT_EVAL_RETRY_BASE_DELAY_MS;
+  const parseEnvInt = (raw: string | undefined, name: string, min: number, max: number): number | undefined => {
+    if (raw === undefined || raw === "") return undefined;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`${name} must be an integer between ${min} and ${max}`);
+    }
+    return value;
+  };
+  const evalRetryMax = parseEnvInt(envRetryMaxRaw, "CONTEXT_AGENT_EVAL_RETRY_MAX_RETRIES", 0, 20);
+  const evalRetryBaseMs = parseEnvInt(envRetryBaseRaw, "CONTEXT_AGENT_EVAL_RETRY_BASE_DELAY_MS", 100, 60_000);
+  const evalRetry =
+    evalRetryMax !== undefined || evalRetryBaseMs !== undefined
+      ? {
+          ...(evalRetryMax !== undefined ? { maxRetries: evalRetryMax } : {}),
+          ...(evalRetryBaseMs !== undefined ? { baseDelayMs: evalRetryBaseMs } : {}),
+          delegated: {
+            ...(evalRetryMax !== undefined ? { maxRetries: Math.min(evalRetryMax, 4) } : {}),
+            ...(evalRetryBaseMs !== undefined ? { baseDelayMs: evalRetryBaseMs } : {}),
+          },
+        }
+      : undefined;
   const runtime = await createProductRuntime({
     ...options,
     headless: Boolean(options.message),
+    ...(evalRetry ? { retry: evalRetry } : {}),
     evaluation: variant ? { variant, seed: options.evaluation?.seed ?? environmentSeed ?? 0 } : undefined,
   });
   try {
