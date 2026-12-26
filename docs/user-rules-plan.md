@@ -1,6 +1,6 @@
 # 用户规则：改动方案
 
-状态：**已确认并实现**（2026-12-26）：自动收录，默认开启，flush 用旧版。结论见 [ADR-0038](./adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)。
+状态：**已实现，默认值后来改过**（2026-12-26）：方案确认时自动收录默认开启；用真实模型实测误收超过标准后，改为用 `--collect-user-rules` 开启，手动添加和注入仍默认生效。flush 用旧版。结论见 [ADR-0038](./adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)。
 
 实现与本方案的差别：
 

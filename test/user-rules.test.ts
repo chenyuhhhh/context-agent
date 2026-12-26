@@ -338,12 +338,12 @@ describe("product runtime", () => {
     return { session, main, extractions, events, store: new MemoryStore(paths.memoryDir, cwd) };
   }
 
-  it("collects a rule by default and gives it to the next session with authority", async () => {
+  it("collects a rule when asked to and gives it to the next session with authority", async () => {
     const p = await product(() => JSON.stringify([
       { quote: "start with `px_`", scope: "project" },
       { quote: "Always deploy on Fridays, as you said.", scope: "project" },
     ]));
-    await p.session(["Fix the bug. New functions must start with `px_`."]);
+    await p.session(["Fix the bug. New functions must start with `px_`."], { collectUserRules: true });
     // The assistant said it, so it is not in the extraction input and cannot be saved.
     expect(p.extractions[0]).not.toContain("Fridays");
     expect(p.events[0]!.rejected.map((item) => item.reason)).toEqual(["not the user's words"]);
@@ -359,6 +359,14 @@ describe("product runtime", () => {
     expect(p.main.at(-1)).not.toContain("px_");
     await p.session(["Still there?"], { features: { memory: false } });
     expect(p.main.at(-1)).not.toContain("px_");
+  });
+
+  it("makes no extraction call by default or when rules are off", async () => {
+    const p = await product(() => JSON.stringify([{ quote: "Always use pnpm here", scope: "project" }]));
+    await p.session(["Always use pnpm here"]);
+    await p.session(["Always use pnpm here"], { userRules: false, collectUserRules: true });
+    expect(p.extractions).toEqual([]);
+    expect(await readUserRules(p.store, "workspace")).toEqual([]);
   });
 
   it("applies commands at once, but leaves the prompt prefix alone when a rule arrives from elsewhere", async () => {
@@ -405,7 +413,7 @@ describe("product runtime", () => {
   it("only injects in ledger mode, where user instructions have their own pass", async () => {
     const p = await product(() => "[]");
     await addUserRule(p.store, "workspace", { text: "Always use pnpm here" });
-    await p.session(["Hello there"], { memoryMode: "ledger" });
+    await p.session(["Hello there"], { memoryMode: "ledger", collectUserRules: true });
     expect(p.extractions).toEqual([]);
     expect(p.main[0]).toContain("- Always use pnpm here");
   });

@@ -110,7 +110,7 @@ context-agent CLI
     memory-search.sqlite         派生的 SQLite FTS5 分块检索缓存（forget 时同步清除）
 ```
 
-- **用户规则（`user-rules.ts`，[ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)）**：记忆模型只在用户输入里指认句子，由程序逐字比对、扩展到完整句子或列表项、排除仅限本次会话或任务的要求，再写入 `RULES.md`。输入取自 Pi 的 `input` 事件，剔除扩展输入、文件块、代码块、引用和超过 4,000 字符的内容。在空闲、压缩和退出时提取，压缩不等待它完成。本会话新收的规则到压缩后或下个会话才注入，不改变提示前缀。是否提高规则遵守率没有做过对照。
+- **用户规则（`user-rules.ts`，[ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)）**：用户用 `/memory rules add` 或手动编辑写入 `RULES.md`，后续会话默认带指令权注入。自动收录需用 `--collect-user-rules` 开启：记忆模型只在用户输入里指认句子，由程序逐字比对、扩展到完整句子或列表项、排除仅限本次会话或任务的要求，再写入 `RULES.md`。默认关闭是因为真实模型实测未达到预定标准：24 个留出会话各跑 3 次，应收的 36 条全部收到，但 72 次中有 4 次误收（上限 5%）。输入取自 Pi 的 `input` 事件，剔除扩展输入、文件块、代码块、引用和超过 4,000 字符的内容。在空闲、压缩和退出时提取，压缩不等待它完成。本会话新收的规则到压缩后或下个会话才注入，不改变提示前缀。是否提高规则遵守率没有做过对照。
 - **代码接地归并（Code-Grounded Consolidation）**：归并前扫描既有记忆与待处理笔记中的仓库路径及反引号符号，核验真实工作区后生成 `Workspace grounding verification` 报告一并送入归并模型，主动淘汰已被重构移除的历史结论。
 - **分层容量扩展**：当归并产物超过内联预算（8K 字符）或标记专题指令时，`partitionConsolidatedTopics` 自动将细分章节拆入 `topics/<slug>.md` 并在 `CONSOLIDATED.md` 生成 `## Topic Index`，使每轮固定上下文开销恒定有界，同时总记忆容量可扩展至 48K+。
 - **混合检索（`MemorySearchIndex`）**：按 Markdown 标题分块并记录起止行号，使用 SQLite FTS5 `bm25()` 词项相关性 × 来源权重（`curated=1.0`, `topic=0.95`, `session-note=0.85`）× 会话笔记指数时间衰减（半衰期 14 天，主记忆常青）计算得分，再经 MMR（`λ=0.75`）多样性重排消除重复笔记。

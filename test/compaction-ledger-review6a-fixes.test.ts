@@ -957,7 +957,7 @@ describe("Review 6a M2: small context windows disable ledger cleanly and render 
         ],
       });
       provider.setResponses(
-        Array.from({ length: 25 }, () => (ctx: Context) => {
+        Array.from({ length: 15 }, () => (ctx: Context) => {
           const sys = ctx.systemPrompt ?? "";
           if (sys.includes("memory assistant")) return fauxAssistantMessage("NO_REPLY");
           if (sys.includes("observation ledger")) {

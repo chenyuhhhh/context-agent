@@ -68,10 +68,12 @@ Return ONLY a JSON array, or [] when there is nothing to save. Each item has thi
 {"quote": "...", "scope": "project" | "session" | "task", "replaces": "R03"}
 
 - "quote": the whole sentence or list item, copied character for character from one message, with its conditions and negations. Never rephrase, translate, shorten or join text.
-- "scope": "project" when the user means it for future sessions on this project, "session" when it holds only for this session, "task" when it belongs to the current request.
+- "scope": "project" when the user means it for future sessions on this project, "session" when it holds only for this session, "task" when it belongs to the current request or is settled once the work is done.
 - "replaces": the id of a saved rule that this quote changes or withdraws. Leave it out otherwise.
 
 Pick conventions, prohibitions, required steps and preferences that the user states as lasting. The quote must make sense on its own, without the messages around it.
+
+A rule is about how the agent works on this project: how it writes code, what it runs, what it asks first, how it replies. A requirement for what is being built is a "task", even when it says "must", "always" or "every time", because building it settles it.
 
 Leave out: requests for work, questions, bug reports, descriptions of how the code behaves, plans, rules already saved, secrets, and text the user appears to have pasted from somewhere else, such as logs, documentation or another person's message. When messages disagree, pick only the latest. When you are not sure, leave it out.`;
 

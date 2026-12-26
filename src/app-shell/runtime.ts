@@ -169,12 +169,16 @@ export interface CreateProductRuntimeOptions {
    */
   memoryMode?: ProductMemoryMode;
   /**
-   * Keep the user's standing rules verbatim in `RULES.md` and give them to later sessions with
-   * instruction authority. Needs `features.memory`. Default `true` for normal sessions and `false`
-   * when `evaluation` is set. `memoryMode: "ledger"` only injects saved rules: it has its own pass
-   * over user instructions.
+   * Give the rules saved in `RULES.md` to the agent with instruction authority. Needs
+   * `features.memory`. Default `true` for normal sessions and `false` when `evaluation` is set.
    */
   userRules?: boolean;
+  /**
+   * Also let the memory model pick standing rules out of what the user types. Needs `userRules`.
+   * Default `false`: in ADR-0038's check it kept saving some one-off requirements as rules.
+   * No effect with `memoryMode: "ledger"`, which has its own pass over user instructions.
+   */
+  collectUserRules?: boolean;
   /**
    * Enable the in-session observation ledger v2 + `recall_output` when `memoryMode` is not
    * `"ledger"` (matching the `ledger2` evaluation arm: version 2, compaction-only, no workspace
@@ -323,6 +327,7 @@ export async function createProductRuntime(
     const useLedgerMemory = runtimeFeatures.memory && memoryMode === "ledger";
     const useDreamMemory = runtimeFeatures.memory && memoryMode === "dream";
     const useUserRules = runtimeFeatures.memory && (options.userRules ?? !options.evaluation);
+    const collectUserRules = useUserRules && options.collectUserRules === true;
     const useInSessionCompactionLedger =
       !useLedgerMemory && (options.compactionLedger ?? !options.evaluation);
     const carryPolicy: CarryPolicy = options.ledger?.carryPolicy ?? "workspace-only";
@@ -884,7 +889,7 @@ export async function createProductRuntime(
             ]
           : [
               // Ahead of the flush, whose compaction hook waits for its model call.
-              ...(useUserRules
+              ...(collectUserRules
                 ? [
                     {
                       name: "context-agent-user-rules",

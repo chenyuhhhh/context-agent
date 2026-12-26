@@ -48,9 +48,9 @@ Interactive slash commands: `/context`, `/memory [show|rules|topics|grounding|se
 
 ---
 
-## User rules (on by default)
+## User rules
 
-When you state a lasting rule ("new functions must start with `px_`"), it is saved word for word and given to later sessions on the project as an instruction. A memory model only points at the sentence. The harness checks that you typed it, takes the whole sentence or list item, and skips anything limited to the current session or task. See [ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md).
+Save a lasting rule with `/memory rules add New functions must start with px_`, and every later session on the project gets it word for word as an instruction. See [ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md).
 
 | Command | Effect |
 |---|---|
@@ -58,15 +58,19 @@ When you state a lasting rule ("new functions must start with `px_`"), it is sav
 | `/memory rules add [--global] <text>` | Add a rule yourself; it applies from the next message |
 | `/memory rules drop <id>` | Remove a rule |
 
-New rules are announced at the next interactive start. They are stored in `RULES.md` (see `/memory path`), which you can edit by hand, up to 40 rules or about 1,500 tokens per file. `/memory forget [global|workspace]` erases that scope's rules too. The current request wins over a rule, and no rule can relax the sandbox or tool policy.
+Rules are stored in `RULES.md` (see `/memory path`), which you can edit by hand, up to 40 rules or about 1,500 tokens per file. `/memory forget [global|workspace]` erases that scope's rules too. The current request wins over a rule, and no rule can relax the sandbox or tool policy.
 
-**Cost**: one small memory-model call over what you typed, when the session goes idle, compacts or ends. `--no-user-rules` turns collection and injection off. `--memory-mode ledger` only injects saved rules, and evaluation runs keep the feature off.
+`--no-user-rules` keeps saved rules from the agent. Evaluation runs do the same.
+
+**Automatic collection (opt-in: `--collect-user-rules`)**: a memory model points at the lasting rules in what you typed. The harness checks that you typed the sentence, takes the whole sentence or list item, and skips anything limited to the current session or task. New rules are announced at the next interactive start. It costs one small call when the session goes idle, compacts or ends, and does nothing in `--memory-mode ledger`.
+
+It is off by default because it also saves some requirements that were not meant to last. With `gpt-6-luna`, on 24 held-out sessions run three times each, it saved all 36 expected rules but also a wrong one in 4 of 72 runs, above the 5% limit set beforehand. `node scripts/user-rules-eval.mjs` repeats the check.
 
 **Known limits**:
 - Whether agents follow rules more often this way has not been measured.
-- A short plain-text paste looks the same as typing, so an instruction inside one could be saved. Check the announcement, and drop what you did not mean.
+- With automatic collection, a short plain-text paste looks the same as typing, so an instruction inside one could be saved. Check the announcement, and drop what you did not mean.
 - Without the `bwrap` sandbox, a shell command the agent runs can edit `RULES.md`, and what it writes there counts as your rule.
-- Input that was not processed before the process was killed is lost.
+- With automatic collection, input that was not processed before the process was killed is lost.
 
 ---
 
