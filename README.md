@@ -28,7 +28,7 @@ A high-assurance coding agent harness built on the public Pi SDK (`@earendil-wor
 
 ## Quick Start
 
-Requires Node.js `>=22.19.0` (and `bubblewrap` on Linux for kernel sandboxing).
+Requires Node.js `>=22.19.0` (and `bubblewrap` on Linux for kernel sandboxing). The tests run offline, so they also need `ripgrep` and `fd` installed.
 
 ```bash
 npm install
