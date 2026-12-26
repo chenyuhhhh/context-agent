@@ -231,7 +231,8 @@ function makeMinimalSessionFactory(
   variant = PROBE_VARIANTS.find((v) => v.id === "inventory")!,
 ): ProbeSessionFactory {
   return async ({ workspace, arm, sessionNumber }) => {
-    const trialMatch = workspace.match(/-t(\d+)/);
+    // Anchored on the budget before it: a random mkdtemp suffix can itself start with "t3".
+    const trialMatch = workspace.match(/-(?:\d+|unbounded)-t(\d+)(?:-retry\d+)?$/);
     const trial = trialMatch ? Number(trialMatch[1]) : 1;
     const sessionPlan = sessionNumber ? "split" : "single";
     const instance = instantiateProbe(variant, trial, { sessionPlan });

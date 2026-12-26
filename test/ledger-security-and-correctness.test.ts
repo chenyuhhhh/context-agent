@@ -4214,10 +4214,11 @@ describe("M4: Stalls (compaction/shutdown abort in-flight idle, startup drain be
         memoryModel: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
       });
       await consStartedP;
-      const t0 = Date.now();
+      // Not Date.now(): under WSL the wall clock can jump by seconds.
+      const t0 = performance.now();
       await rt.dispose();
       // Must NOT wait 20s SHUTDOWN_WORK_TIMEOUT_MS on slow consolidation!
-      expect(Date.now() - t0).toBeLessThan(3_500);
+      expect(performance.now() - t0).toBeLessThan(3_500);
     }
   }, 60_000);
 
