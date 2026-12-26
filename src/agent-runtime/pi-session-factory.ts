@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createMemoryTools } from "../memory/memory-tools.js";
 import type { MemorySearchIndex } from "../memory/memory-index.js";
+import { clampThinkingLevelDown } from "../memory/memory-runner.js";
 import type { MemoryStore } from "../memory/memory-store.js";
 import { BubblewrapSandbox } from "../sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../sandbox/sandbox-tools.js";
@@ -128,6 +129,7 @@ export interface PiRunSessionFactoryOptions {
   agentDir?: string;
   safetyMode?: SafetyMode;
   sandboxNetwork?: boolean;
+  bwrapExecutable?: string;
   maskedDirectories?: readonly string[];
   maskedFiles?: readonly string[];
   memoryStore?: MemoryStore;
@@ -159,6 +161,7 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
       safetyMode === "bwrap"
         ? new BubblewrapSandbox({
             projectRoot: effectiveCwd,
+            executable: options.bwrapExecutable,
             mode: contract.role === "research" ? "read-only" : "workspace-write",
             networkEnabled: contract.role === "research" ? false : Boolean(options.sandboxNetwork),
             maskedDirectories: options.maskedDirectories,
@@ -218,7 +221,7 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
       agentDir: options.agentDir,
       modelRuntime: options.modelRuntime,
       model,
-      thinkingLevel: binding.thinkingLevel,
+      thinkingLevel: clampThinkingLevelDown(model, binding.thinkingLevel),
       tools: activeToolNames,
       noTools: "builtin",
       customTools,

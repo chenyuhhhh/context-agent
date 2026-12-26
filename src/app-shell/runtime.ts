@@ -18,6 +18,7 @@ import {
   resolveRuntimeRetrySettings,
   type RuntimeRetryOptions,
 } from "../agent-runtime/pi-session-factory.js";
+import { RoleModelController } from "../agent-runtime/role-models.js";
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
 import type { ContextPacket } from "../context-engine/context-packet.js";
 import {
@@ -38,7 +39,6 @@ import type {
 import { DEFAULT_USER_INSTRUCTIONS_MAX_CHARS } from "../context-engine/compaction/span-serializer.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
 import {
-  createEvaluationBindings,
   OPENAI_CODEX_MODELS,
   type EvaluationModelConfiguration,
   type EvaluationVariant,
@@ -48,6 +48,7 @@ import { consolidateMemory, MAX_GLOBAL_CHARS, type ConsolidationOutcome } from "
 import { createFlushExtension, type FlushEvent } from "../memory/flush-extension.js";
 import { MemorySearchIndex } from "../memory/memory-index.js";
 import {
+  checkProviderUsableOffline,
   isMemoryModelUnavailableError,
   MemoryModelResolver,
 } from "../memory/memory-model.js";
@@ -78,6 +79,7 @@ import { WorktreeManager } from "../orchestration/worktree-manager.js";
 import { BubblewrapSandbox, probeBubblewrap } from "../sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../sandbox/sandbox-tools.js";
 import { createGuardedToolDefinitions, type SafetyMode } from "../tool-policy/guarded-tools.js";
+import { loadProductConfig, type ModelSpec } from "./config.js";
 import { ensureProductDirectories } from "./directories.js";
 import { resolveProductPaths, type ProductPaths } from "./paths.js";
 import { createProductExtension, type ProductUiState } from "./product-extension.js";
@@ -146,7 +148,9 @@ export interface CreateProductRuntimeOptions {
    */
   safetyMode?: SafetyMode;
   sandbox?: { networkEnabled?: boolean; bwrapExecutable?: string };
-  model?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
+  model?: Required<ModelSpec>;
+  thinkingLevel?: ThinkingLevel;
+  orchestrator?: { executor?: ModelSpec; research?: ModelSpec; maxDelegationsPerTask?: number };
   evaluation?: {
     variant: Exclude<EvaluationVariant, "pi-baseline">;
     seed: number;
@@ -273,12 +277,16 @@ export async function createProductRuntime(
 
   const { main: mainRetrySettings, delegated: delegatedRetrySettings } = resolveRuntimeRetrySettings(options.retry);
   const modelConfig = options.evaluation?.models ?? OPENAI_CODEX_MODELS;
+  const loadedConfig = options.evaluation ? undefined : await loadProductConfig(paths.configFile);
+  const configured = loadedConfig?.config.orchestrator;
+  const configuredMemory = options.memoryModel ? undefined : configured?.memory;
+  const defaultMemoryModel = configuredMemory ?? modelConfig.memory;
   let activeMainModel: Model<Api> | undefined;
   let currentSession: AgentSession | undefined;
   const memoryModelResolver = new MemoryModelResolver({
     modelRuntime,
     explicitMemoryModel: options.memoryModel,
-    defaultMemoryModel: modelConfig.memory,
+    defaultMemoryModel,
     authFilePath: paths.authFile,
     getMainModel: () => currentSession?.model ?? activeMainModel,
   });
@@ -293,11 +301,33 @@ export async function createProductRuntime(
       retry: mainRetrySettings,
     });
     const compactionSettings = settingsManager.getCompactionSettings();
-    const selectedModel = options.model
+    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
+    const warn = (warning: string): void => {
+      const message = redactSecrets(warning).content;
+      if (runtimeDiagnostics.some((entry) => entry.type === "warning" && entry.message === message)) return;
+      runtimeDiagnostics.push({ type: "warning", message });
+      startupNotifications.push({ message, level: "warning" });
+    };
+    loadedConfig?.warnings.forEach(warn);
+
+    let selectedModel = options.model
       ? modelRuntime.getModel(options.model.provider, options.model.modelId)
       : undefined;
     if (options.model && !selectedModel) {
       throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
+    }
+    let resolvedConfigPlannerThinking: ThinkingLevel | undefined;
+    const planner = configured?.planner;
+    if (!options.model && planner) {
+      const candidate = modelRuntime.getModel(planner.provider, planner.modelId);
+      if (candidate && await checkProviderUsableOffline(modelRuntime, planner.provider)) {
+        selectedModel = candidate;
+        resolvedConfigPlannerThinking = options.thinkingLevel ?? planner.thinkingLevel ?? "high";
+      } else {
+        const reason = candidate ? "has no configured credentials" : "is not registered";
+        warn(`Configured planner ${planner.provider}/${planner.modelId} ${reason}. Falling back to Pi's model selection.`);
+      }
     }
     if (selectedModel) {
       activeMainModel = selectedModel;
@@ -419,9 +449,22 @@ export async function createProductRuntime(
     });
     memoryIndexes.add(memoryIndex);
 
-    const bindings = createEvaluationBindings(modelConfig);
+    const roleModels = new RoleModelController({
+      modelRuntime,
+      explicit: { execution: options.orchestrator?.executor, research: options.orchestrator?.research },
+      configured: configured && { execution: configured.executor, research: configured.research },
+      evaluationModels: options.evaluation ? modelConfig : undefined,
+      getMainModel: () => currentSession?.model ?? activeMainModel,
+      getMainThinkingLevel: () => currentSession?.thinkingLevel ?? options.model?.thinkingLevel ?? options.thinkingLevel,
+    });
+    // Seed the registry now, but report warnings only once Pi has selected the actual session model.
+    await roleModels.sync();
+    const syncRoleModels = async (): Promise<void> => {
+      const { warnings } = await roleModels.sync();
+      if (!options.evaluation) warnings.forEach(warn);
+    };
     const runManager = new RunManager({
-      bindings,
+      bindings: roleModels.registry,
       cwd: effectiveCwd,
       createSession: createPiRunSessionFactory({
         modelRuntime,
@@ -429,6 +472,7 @@ export async function createProductRuntime(
         agentDir: paths.configDir,
         safetyMode,
         sandboxNetwork: options.sandbox?.networkEnabled,
+        bwrapExecutable: options.sandbox?.bwrapExecutable,
         maskedDirectories,
         maskedFiles,
         memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
@@ -532,9 +576,6 @@ export async function createProductRuntime(
     const wantsMemoryWork = runtimeFeatures.memory || useInSessionCompactionLedger;
     let resolvedMemoryModel = await memoryModelResolver.resolve();
     const memoryWorkEnabled = resolvedMemoryModel.source !== "disabled";
-    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
-    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
-
     if (wantsMemoryWork && resolvedMemoryModel.unavailableReason) {
       const safeReason = redactSecrets(resolvedMemoryModel.unavailableReason).content;
       const level = resolvedMemoryModel.source === "explicit" ? "error" : "warning";
@@ -549,8 +590,10 @@ export async function createProductRuntime(
           status: "disabled",
           data: {
             reason: safeReason,
-            defaultMemoryModel: `${modelConfig.memory.provider}/${modelConfig.memory.modelId}`,
-            ...(activeMainModel ? { mainModel: `${activeMainModel.provider}/${activeMainModel.id}` } : {}),
+            defaultMemoryModel: redactSecrets(`${defaultMemoryModel.provider}/${defaultMemoryModel.modelId}`).content,
+            ...(activeMainModel
+              ? { mainModel: redactSecrets(`${activeMainModel.provider}/${activeMainModel.id}`).content }
+              : {}),
             remediation: "Configure credentials for a supported provider or pass --memory-model <provider>/<modelId>[:thinking].",
           },
         });
@@ -590,6 +633,7 @@ export async function createProductRuntime(
         if (model && modelRuntime.getModel(model.provider, model.id)) {
           activeMainModel = model;
         }
+        await syncRoleModels();
         resolvedMemoryModel = await memoryModelResolver.resolve();
         syncLedgerBudget?.(activeContextWindow);
       },
@@ -1084,13 +1128,20 @@ export async function createProductRuntime(
       noTools: "builtin",
       customTools: tools,
       model: selectedModel,
-      thinkingLevel: options.model?.thinkingLevel,
+      thinkingLevel: options.model?.thinkingLevel ?? resolvedConfigPlannerThinking ?? options.thinkingLevel,
     });
     currentSession = created.session;
     if (created.session.model && modelRuntime.getModel(created.session.model.provider, created.session.model.id)) {
       activeMainModel = created.session.model;
     }
+    await syncRoleModels();
     resolvedMemoryModel = await memoryModelResolver.resolve();
+    if (wantsMemoryWork && configuredMemory && resolvedMemoryModel.source === "main") {
+      warn(
+        `Configured memory model ${configuredMemory.provider}/${configuredMemory.modelId} is unavailable. ` +
+        "Falling back to the main model. Check registration and provider credentials.",
+      );
+    }
     activeContextWindow = created.session.model ? created.session.model.contextWindow : activeContextWindow;
     syncLedgerBudget?.(activeContextWindow);
 
@@ -1254,11 +1305,9 @@ export async function createProductRuntime(
       });
     });
 
-    return {
-      ...created,
-      services,
-      diagnostics: [...services.diagnostics, ...runtimeDiagnostics],
-    };
+    // Keep later model_select warnings visible through runtime.diagnostics.
+    runtimeDiagnostics.unshift(...services.diagnostics);
+    return { ...created, services, diagnostics: runtimeDiagnostics };
   };
 
   const persistent = options.persistent ?? true;

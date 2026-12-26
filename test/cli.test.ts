@@ -55,6 +55,46 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--memory-mode", "invalid"])).toThrow(/--memory-mode/);
   });
 
+  it("accepts standalone thinking and preserves it regardless of model flag order", () => {
+    expect(parseArgs(["--thinking", "low"])).toEqual({
+      continueRecent: false, persistent: true, thinkingLevel: "low",
+    });
+    expect(parseArgs(["--thinking", "off", "--model", "planner", "--provider", "local"])).toMatchObject({
+      model: { provider: "local", modelId: "planner", thinkingLevel: "off" },
+    });
+    expect(() => parseArgs(["--thinking", "invalid"])).toThrow("--thinking requires off|minimal|low|medium|high|xhigh|max");
+    expect(() => parseArgs(["--thinking", "high", "--model", "planner"])).toThrow(
+      "--provider and --model must be supplied together",
+    );
+  });
+
+  it("combines role specs and the delegation limit", () => {
+    expect(parseArgs([
+      "--executor-model", "ollama/llama3:8b:minimal",
+      "--max-delegations", "100",
+      "--research-model", "openrouter/anthropic/claude-haiku-4-5:off",
+    ])).toMatchObject({
+      orchestrator: {
+        executor: { provider: "ollama", modelId: "llama3:8b", thinkingLevel: "minimal" },
+        research: { provider: "openrouter", modelId: "anthropic/claude-haiku-4-5", thinkingLevel: "off" },
+        maxDelegationsPerTask: 100,
+      },
+    });
+    expect(parseArgs(["--max-delegations", "1"])).toMatchObject({ orchestrator: { maxDelegationsPerTask: 1 } });
+  });
+
+  it.each(["--executor-model", "--research-model"])("rejects malformed %s specs", (flag) => {
+    expect(() => parseArgs([flag])).toThrow(`${flag} requires <provider>/<modelId>[:thinking]`);
+    expect(() => parseArgs([flag, "p/"])).toThrow(`${flag} requires <provider>/<modelId>[:thinking]`);
+    expect(() => parseArgs([flag, "p/m:bad"])).toThrow(`${flag} thinking level requires off|minimal|low|medium|high|xhigh|max`);
+  });
+
+  it.each(["0", "-1", "101", "1.5", "many", "9007199254740992", undefined])("rejects delegation limit %s", (value) => {
+    expect(() => parseArgs(value ? ["--max-delegations", value] : ["--max-delegations"])).toThrow(
+      "--max-delegations requires an integer from 1 to 100",
+    );
+  });
+
   it("parses --memory-model <provider>/<modelId>[:thinking] and rejects malformed specs", () => {
     const defaulted = parseArgs(["--memory-model", "openai-codex/gpt-5.6-luna", "--print", "hi"]);
     expect(defaulted).toMatchObject({
@@ -93,6 +133,10 @@ describe("parseArgs", () => {
     } finally {
       spy.mockRestore();
     }
+    expect(helpText).toContain("--executor-model");
+    expect(helpText).toContain("--research-model");
+    expect(helpText).toContain("--max-delegations");
+    expect(helpText).toContain("config.json");
     expect(helpText).toContain("--memory-model");
     expect(helpText).toContain("<provider>/<modelId>[:thinking]");
     expect(helpText).toContain("--no-compaction-ledger");
