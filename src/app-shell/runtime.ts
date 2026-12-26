@@ -11,13 +11,17 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import type { DelegatedRole } from "../agent-runtime/contracts.js";
 import { createLocalRunMeasurement } from "../agent-runtime/local-measurement.js";
 import type { ThinkingLevel } from "../agent-runtime/model-bindings.js";
 import {
+  COMPACTION_LEDGER_TIMEOUT_MS,
   createPiRunSessionFactory,
+  resolveCompactionLedgerMaxTokens,
   resolveRuntimeRetrySettings,
   type RuntimeRetryOptions,
 } from "../agent-runtime/pi-session-factory.js";
+import { RoleModelController } from "../agent-runtime/role-models.js";
 import { createLocalEvidenceVerifier, RunManager } from "../agent-runtime/run-manager.js";
 import type { ContextPacket } from "../context-engine/context-packet.js";
 import {
@@ -38,7 +42,6 @@ import type {
 import { DEFAULT_USER_INSTRUCTIONS_MAX_CHARS } from "../context-engine/compaction/span-serializer.js";
 import { createProductContextExtension } from "../context-engine/pi-context-extension.js";
 import {
-  createEvaluationBindings,
   OPENAI_CODEX_MODELS,
   type EvaluationModelConfiguration,
   type EvaluationVariant,
@@ -48,6 +51,7 @@ import { consolidateMemory, MAX_GLOBAL_CHARS, type ConsolidationOutcome } from "
 import { createFlushExtension, type FlushEvent } from "../memory/flush-extension.js";
 import { MemorySearchIndex } from "../memory/memory-index.js";
 import {
+  checkProviderUsableOffline,
   isMemoryModelUnavailableError,
   MemoryModelResolver,
 } from "../memory/memory-model.js";
@@ -71,13 +75,14 @@ import { redactSecrets, redactValueDeep } from "../memory/redaction.js";
 import { NodeSqliteStore } from "../memory/sqlite.js";
 import { EventLog } from "../observability/event-log.js";
 import { DelegationScheduler } from "../orchestration/delegation-scheduler.js";
-import { createDelegationTools } from "../orchestration/delegation-tools.js";
+import { createDelegationTools, type DelegationBudgetSnapshot } from "../orchestration/delegation-tools.js";
 import { ExecutionLease } from "../orchestration/execution-lease.js";
 import { createTaskLifecycleExtension } from "../orchestration/task-lifecycle-extension.js";
 import { WorktreeManager } from "../orchestration/worktree-manager.js";
 import { BubblewrapSandbox, probeBubblewrap } from "../sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../sandbox/sandbox-tools.js";
 import { createGuardedToolDefinitions, type SafetyMode } from "../tool-policy/guarded-tools.js";
+import { DEFAULT_MAX_DELEGATIONS_PER_TASK, formatModelSpec, loadProductConfig, type ModelSpec } from "./config.js";
 import { ensureProductDirectories } from "./directories.js";
 import { resolveProductPaths, type ProductPaths } from "./paths.js";
 import { createProductExtension, type ProductUiState } from "./product-extension.js";
@@ -88,8 +93,7 @@ const CONSOLIDATION_TIMEOUT_MS = 120_000;
 const SHUTDOWN_WORK_TIMEOUT_MS = 20_000;
 const SHUTDOWN_SETTLE_TIMEOUT_MS = 2_000;
 const EVENT_LOG_FLUSH_TIMEOUT_MS = 2_000;
-/** Default extraction timeout for in-session `compactionLedger` (30 s, bounding combined flush+ledger compaction delay to 60 s). */
-export const COMPACTION_LEDGER_TIMEOUT_MS = 30_000;
+export { COMPACTION_LEDGER_TIMEOUT_MS };
 
 export type ProductMemoryMode = "ledger" | "legacy-flush" | "dream";
 
@@ -146,7 +150,9 @@ export interface CreateProductRuntimeOptions {
    */
   safetyMode?: SafetyMode;
   sandbox?: { networkEnabled?: boolean; bwrapExecutable?: string };
-  model?: { provider: string; modelId: string; thinkingLevel: ThinkingLevel };
+  model?: Required<ModelSpec>;
+  thinkingLevel?: ThinkingLevel;
+  orchestrator?: { executor?: ModelSpec; research?: ModelSpec; maxDelegationsPerTask?: number };
   evaluation?: {
     variant: Exclude<EvaluationVariant, "pi-baseline">;
     seed: number;
@@ -193,7 +199,7 @@ export interface CreateProductRuntimeOptions {
    *
    * Turns itself off automatically when:
    * - no usable memory model can be resolved (`MemoryModelResolver` resolves to `"disabled"`,
-   *   omitting the extension and logging `memory_disabled` once), or
+   *   pausing ledger work until a usable model is selected and logging `memory_disabled` once), or
    * - the active model's usable context window (`contextWindow - reserveTokens` when compaction is
    *   enabled, else `contextWindow`) is below `MIN_LEDGER_USABLE_CONTEXT_TOKENS` (8,000 tokens),
    *   skipping extraction/injection, hiding `recall_output`, and logging `ledger_disabled` once
@@ -273,12 +279,18 @@ export async function createProductRuntime(
 
   const { main: mainRetrySettings, delegated: delegatedRetrySettings } = resolveRuntimeRetrySettings(options.retry);
   const modelConfig = options.evaluation?.models ?? OPENAI_CODEX_MODELS;
+  const loadedConfig = options.evaluation ? undefined : await loadProductConfig(paths.configFile);
+  const configured = loadedConfig?.config.orchestrator;
+  const maxDelegationsPerTask = options.orchestrator?.maxDelegationsPerTask ??
+    (options.evaluation ? undefined : configured?.maxDelegationsPerTask ?? DEFAULT_MAX_DELEGATIONS_PER_TASK);
+  const configuredMemory = options.memoryModel ? undefined : configured?.memory;
+  const defaultMemoryModel = configuredMemory ?? modelConfig.memory;
   let activeMainModel: Model<Api> | undefined;
   let currentSession: AgentSession | undefined;
   const memoryModelResolver = new MemoryModelResolver({
     modelRuntime,
     explicitMemoryModel: options.memoryModel,
-    defaultMemoryModel: modelConfig.memory,
+    defaultMemoryModel,
     authFilePath: paths.authFile,
     getMainModel: () => currentSession?.model ?? activeMainModel,
   });
@@ -293,11 +305,33 @@ export async function createProductRuntime(
       retry: mainRetrySettings,
     });
     const compactionSettings = settingsManager.getCompactionSettings();
-    const selectedModel = options.model
+    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
+    const warn = (warning: string): void => {
+      const message = redactSecrets(warning).content;
+      if (runtimeDiagnostics.some((entry) => entry.type === "warning" && entry.message === message)) return;
+      runtimeDiagnostics.push({ type: "warning", message });
+      startupNotifications.push({ message, level: "warning" });
+    };
+    loadedConfig?.warnings.forEach(warn);
+
+    let selectedModel = options.model
       ? modelRuntime.getModel(options.model.provider, options.model.modelId)
       : undefined;
     if (options.model && !selectedModel) {
       throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
+    }
+    let resolvedConfigPlannerThinking: ThinkingLevel | undefined;
+    const planner = configured?.planner;
+    if (!options.model && planner) {
+      const candidate = modelRuntime.getModel(planner.provider, planner.modelId);
+      if (candidate && await checkProviderUsableOffline(modelRuntime, planner.provider)) {
+        selectedModel = candidate;
+        resolvedConfigPlannerThinking = options.thinkingLevel ?? planner.thinkingLevel ?? "high";
+      } else {
+        const reason = candidate ? "has no configured credentials" : "is not registered";
+        warn(`Configured planner ${planner.provider}/${planner.modelId} ${reason}. Falling back to Pi's model selection.`);
+      }
     }
     if (selectedModel) {
       activeMainModel = selectedModel;
@@ -337,18 +371,7 @@ export async function createProductRuntime(
       // non-positive) window after a model switch must never fall back to a previous model's window.
       const effectiveWindow =
         contextWindow ?? (currentSession?.model ? currentSession.model.contextWindow : activeContextWindow);
-      // A non-positive window is Pi's placeholder for a model it could not resolve: that is
-      // "unknown", not "small", so it must not disable the ledger.
-      if (typeof effectiveWindow === "number" && Number.isFinite(effectiveWindow) && effectiveWindow > 0) {
-        const usable = compactionSettings.enabled
-          ? effectiveWindow - compactionSettings.reserveTokens
-          : effectiveWindow;
-        if (usable < MIN_LEDGER_USABLE_CONTEXT_TOKENS) return 0;
-        return compactionSettings.enabled
-          ? Math.min(DEFAULT_LEDGER_MAX_TOKENS, Math.floor(0.1 * usable))
-          : DEFAULT_LEDGER_MAX_TOKENS;
-      }
-      return DEFAULT_LEDGER_MAX_TOKENS;
+      return resolveCompactionLedgerMaxTokens(effectiveWindow, compactionSettings);
     };
     const maskedDirectories = [paths.configDir, paths.dataDir];
     const maskedFiles = [paths.authFile];
@@ -380,8 +403,10 @@ export async function createProductRuntime(
       });
     }
 
+    let budget: DelegationBudgetSnapshot | undefined;
+    const activeDelegatedRuns = new Map<string, DelegatedRole>();
     const uiState: ProductUiState = {
-      activeRoles: new Set(),
+      get activeRoles() { return new Set(activeDelegatedRuns.values()); },
       recentEvents: [],
       safetyMode,
       sandboxStatus: mainSandbox
@@ -419,9 +444,22 @@ export async function createProductRuntime(
     });
     memoryIndexes.add(memoryIndex);
 
-    const bindings = createEvaluationBindings(modelConfig);
+    const roleModels = new RoleModelController({
+      modelRuntime,
+      explicit: { execution: options.orchestrator?.executor, research: options.orchestrator?.research },
+      configured: configured && { execution: configured.executor, research: configured.research },
+      evaluationModels: options.evaluation ? modelConfig : undefined,
+      getMainModel: () => currentSession?.model ?? activeMainModel,
+      getMainThinkingLevel: () => currentSession?.thinkingLevel ?? options.model?.thinkingLevel ?? options.thinkingLevel,
+    });
+    // Seed the registry now, but report warnings only once Pi has selected the actual session model.
+    await roleModels.sync();
+    const syncRoleModels = async (): Promise<void> => {
+      const { warnings } = await roleModels.sync();
+      if (!options.evaluation) warnings.forEach(warn);
+    };
     const runManager = new RunManager({
-      bindings,
+      bindings: roleModels.registry,
       cwd: effectiveCwd,
       createSession: createPiRunSessionFactory({
         modelRuntime,
@@ -429,11 +467,29 @@ export async function createProductRuntime(
         agentDir: paths.configDir,
         safetyMode,
         sandboxNetwork: options.sandbox?.networkEnabled,
+        bwrapExecutable: options.sandbox?.bwrapExecutable,
         maskedDirectories,
         maskedFiles,
         memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
         memoryIndex: runtimeFeatures.memory ? memoryIndex : undefined,
+        memoryLedgerMode: useLedgerMemory,
+        ...(useDreamMemory ? { transcripts } : {}),
         retry: delegatedRetrySettings,
+        // Delegates start after runtime initialization. Resolve availability afresh for each execution.
+        ...(useInSessionCompactionLedger || useLedgerMemory
+          ? {
+              compactionLedger: {
+                complete: (...args) => ledgerComplete(...args),
+                isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
+                resolveMaxSpanChars: () => memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
+                memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
+                onExtraction: (record) => recordLedgerExtraction(record),
+                onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
+                onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
+              },
+            }
+          : {}),
       }),
       measurement: createLocalRunMeasurement(effectiveCwd, {
         includeTaskAbsolutePaths: safetyMode === "external-isolated",
@@ -441,6 +497,13 @@ export async function createProductRuntime(
       verifyEvidence: createLocalEvidenceVerifier(effectiveCwd, {
         allowOutsideProject: safetyMode === "external-isolated",
       }),
+    });
+
+    const unsubscribeRuns = runManager.subscribe(({ runId, role, state }) => {
+      if (state === "starting") activeDelegatedRuns.set(runId, role);
+      else if (state === "settled") activeDelegatedRuns.delete(runId);
+      else return; // Retrying or cancelling a run does not change its active status.
+      uiState.refreshRoles?.();
     });
 
     const worktrees = new WorktreeManager({
@@ -531,10 +594,7 @@ export async function createProductRuntime(
 
     const wantsMemoryWork = runtimeFeatures.memory || useInSessionCompactionLedger;
     let resolvedMemoryModel = await memoryModelResolver.resolve();
-    const memoryWorkEnabled = resolvedMemoryModel.source !== "disabled";
-    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
-    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
-
+    const memoryWorkEnabled = () => (memoryModelResolver.peek() ?? resolvedMemoryModel).source !== "disabled";
     if (wantsMemoryWork && resolvedMemoryModel.unavailableReason) {
       const safeReason = redactSecrets(resolvedMemoryModel.unavailableReason).content;
       const level = resolvedMemoryModel.source === "explicit" ? "error" : "warning";
@@ -549,8 +609,10 @@ export async function createProductRuntime(
           status: "disabled",
           data: {
             reason: safeReason,
-            defaultMemoryModel: `${modelConfig.memory.provider}/${modelConfig.memory.modelId}`,
-            ...(activeMainModel ? { mainModel: `${activeMainModel.provider}/${activeMainModel.id}` } : {}),
+            defaultMemoryModel: redactSecrets(`${defaultMemoryModel.provider}/${defaultMemoryModel.modelId}`).content,
+            ...(activeMainModel
+              ? { mainModel: redactSecrets(`${activeMainModel.provider}/${activeMainModel.id}`).content }
+              : {}),
             remediation: "Configure credentials for a supported provider or pass --memory-model <provider>/<modelId>[:thinking].",
           },
         });
@@ -570,6 +632,20 @@ export async function createProductRuntime(
       ledgerMode: useLedgerMemory,
       userRules: useUserRules,
       startupNotifications,
+      getAgentStatus: () => {
+        const main = currentSession?.model ?? activeMainModel;
+        const taskId = uiState.taskId ?? "adhoc-task";
+        return {
+          planner: main && { provider: main.provider, modelId: main.id, thinkingLevel: currentSession?.thinkingLevel },
+          roles: roleModels.snapshot(),
+          memory: memoryModelResolver.peek() ?? resolvedMemoryModel,
+          activeRuns: activeDelegatedRuns,
+          budget: maxDelegationsPerTask === undefined ? undefined : {
+            used: budget?.taskId === taskId ? budget.used : 0,
+            limit: maxDelegationsPerTask,
+          },
+        };
+      },
       trust: {
         root: effectiveCwd,
         isTrusted: () => trustStore.isTrusted(effectiveCwd),
@@ -578,7 +654,14 @@ export async function createProductRuntime(
       onTrustChanged: () => {
         safeInvalidate();
       },
-      dream: runtimeFeatures.memory && memoryWorkEnabled ? (preview) => runDream({ force: true, preview }) : undefined,
+      dream: runtimeFeatures.memory
+        ? async (preview) => {
+            if ((await memoryModelResolver.resolve()).source === "disabled") {
+              throw new Error("Dreaming needs a memory model; configure one or pass --memory-model.");
+            }
+            return runDream({ force: true, preview });
+          }
+        : undefined,
       onMemoryChanged: () => {
         safeInvalidate();
       },
@@ -590,12 +673,15 @@ export async function createProductRuntime(
         if (model && modelRuntime.getModel(model.provider, model.id)) {
           activeMainModel = model;
         }
+        await syncRoleModels();
         resolvedMemoryModel = await memoryModelResolver.resolve();
         syncLedgerBudget?.(activeContextWindow);
       },
       onSessionShutdown: async () => {
         sessionActive = false;
         invalidateContextSources = undefined;
+        unsubscribeRuns();
+        activeDelegatedRuns.clear();
         await runManager.cancelAll("session_replaced");
         // Invariant 9: session replacement (/new, /resume, /fork) waits ONLY for shutdown-critical
         // extraction work, never for workspace consolidation, and closes per-session resources.
@@ -843,7 +929,7 @@ export async function createProductRuntime(
       ...(runtimeFeatures.contextPacket === false
         ? []
         : [{ name: "context-agent-envelope", factory: contextExtension, hidden: true }]),
-      ...(runtimeFeatures.memory && memoryWorkEnabled
+      ...(runtimeFeatures.memory
         ? useLedgerMemory
           ? [
               {
@@ -856,6 +942,7 @@ export async function createProductRuntime(
                   resolveMaxSpanChars: () =>
                     memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
                   maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                  isEnabled: memoryWorkEnabled,
                   resolveMaxTokens: resolveLedgerMaxTokens,
                   recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
                   recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
@@ -958,7 +1045,7 @@ export async function createProductRuntime(
               },
             ]
         : []),
-      ...(useInSessionCompactionLedger && memoryWorkEnabled
+      ...(useInSessionCompactionLedger
         ? [
             {
               name: "context-agent-compaction-ledger",
@@ -970,6 +1057,7 @@ export async function createProductRuntime(
                 resolveMaxSpanChars: () =>
                   memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
                 maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+                isEnabled: memoryWorkEnabled,
                 resolveMaxTokens: resolveLedgerMaxTokens,
                 timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
                 ...(runtimeFeatures.memory ? { memoryStore } : {}),
@@ -1019,6 +1107,24 @@ export async function createProductRuntime(
           scheduler,
           projectId: effectiveCwd,
           taskId: () => uiState.taskId,
+          resolveRoleModel: (role) => {
+            const binding = roleModels.registry.get(role);
+            return binding && formatModelSpec(binding);
+          },
+          maxDelegationsPerTask,
+          onBudgetChange: (snapshot) => { budget = snapshot; },
+          onBudgetExhausted: async ({ taskId, used, limit }, role) => {
+            await eventLog.append({
+              category: "run",
+              type: "delegation_budget_exhausted",
+              projectId: effectiveCwd,
+              sessionId: sessionManager.getSessionId(),
+              taskId,
+              role,
+              status: "blocked",
+              data: { used, limit },
+            });
+          },
           contextPacket: () =>
             uiState.packet ? { id: uiState.packet.id, rendered: uiState.packet.rendered } : undefined,
           onDispatch: async (role, exchange) => {
@@ -1084,13 +1190,20 @@ export async function createProductRuntime(
       noTools: "builtin",
       customTools: tools,
       model: selectedModel,
-      thinkingLevel: options.model?.thinkingLevel,
+      thinkingLevel: options.model?.thinkingLevel ?? resolvedConfigPlannerThinking ?? options.thinkingLevel,
     });
     currentSession = created.session;
     if (created.session.model && modelRuntime.getModel(created.session.model.provider, created.session.model.id)) {
       activeMainModel = created.session.model;
     }
+    await syncRoleModels();
     resolvedMemoryModel = await memoryModelResolver.resolve();
+    if (wantsMemoryWork && configuredMemory && resolvedMemoryModel.source === "main") {
+      warn(
+        `Configured memory model ${configuredMemory.provider}/${configuredMemory.modelId} is unavailable. ` +
+        "Falling back to the main model. Check registration and provider credentials.",
+      );
+    }
     activeContextWindow = created.session.model ? created.session.model.contextWindow : activeContextWindow;
     syncLedgerBudget?.(activeContextWindow);
 
@@ -1102,7 +1215,7 @@ export async function createProductRuntime(
     if (useLedgerMemory && observationStore && !options.evaluation) {
       // Reconciling notes from the store needs no model call, so it does not depend on the cap.
       await memoryStore.reconcileSessionNotesFromStore().catch(() => undefined);
-      if (memoryWorkEnabled && startupLedgerMaxTokens > 0) {
+      if (memoryWorkEnabled() && startupLedgerMaxTokens > 0) {
         const drainRes = await drainPendingExtractions({
           complete: ledgerComplete,
           memoryStore,
@@ -1139,7 +1252,7 @@ export async function createProductRuntime(
       }
     }
 
-    if (runtimeFeatures.memory && memoryWorkEnabled && !options.evaluation) {
+    if (runtimeFeatures.memory && memoryWorkEnabled() && !options.evaluation) {
       trackBackground(
         memoryStore
           .readCurated("global")
@@ -1254,11 +1367,9 @@ export async function createProductRuntime(
       });
     });
 
-    return {
-      ...created,
-      services,
-      diagnostics: [...services.diagnostics, ...runtimeDiagnostics],
-    };
+    // Keep later model_select warnings visible through runtime.diagnostics.
+    runtimeDiagnostics.unshift(...services.diagnostics);
+    return { ...created, services, diagnostics: runtimeDiagnostics };
   };
 
   const persistent = options.persistent ?? true;

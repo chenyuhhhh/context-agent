@@ -3,10 +3,16 @@ import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { InteractiveMode, runPrintMode } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
+import {
+  MAX_ALLOWED_DELEGATIONS_PER_TASK,
+  parseModelSpec,
+  THINKING_LEVELS,
+  type ModelSpec,
+} from "./app-shell/config.js";
 import { ensureProductDirectories } from "./app-shell/directories.js";
 import { resolveProductPaths } from "./app-shell/paths.js";
 import { importPiConfiguration } from "./app-shell/pi-config-import.js";
-import { createProductRuntime, type ProductMemoryMode } from "./app-shell/runtime.js";
+import { createProductRuntime, type CreateProductRuntimeOptions, type ProductMemoryMode } from "./app-shell/runtime.js";
 import type { EvaluationVariant } from "./evaluation/config.js";
 import { parseProductEvaluationVariant } from "./evaluation/features.js";
 import { EventLog } from "./observability/event-log.js";
@@ -31,7 +37,13 @@ Options:
                          Use an externally managed container boundary (benchmark adapters only)
       --provider NAME    Select the main model provider
       --model ID         Select the main model (requires --provider)
-      --thinking LEVEL   Set main thinking level
+      --thinking LEVEL   Set main thinking level, with or without --provider and --model
+      --executor-model SPEC
+                         Select the execution model (<provider>/<modelId>[:thinking])
+      --research-model SPEC
+                         Select the research model (<provider>/<modelId>[:thinking])
+      --max-delegations N
+                         Set the per-task delegation limit (1..${MAX_ALLOWED_DELEGATIONS_PER_TASK})
       --memory-model SPEC
                          Select the memory model (<provider>/<modelId>[:thinking], omit :thinking for product defaults)
       --memory-mode MODE Cross-session memory mode: legacy-flush (default), ledger, or dream
@@ -51,6 +63,8 @@ Options:
       --purge-debug      Delete all saved debug events and exit
   -h, --help             Show this help
   -v, --version          Show the version
+
+Model and delegation defaults can also be set under "orchestrator" in config.json.
 `;
 
 export interface CliOptions {
@@ -61,8 +75,10 @@ export interface CliOptions {
   purgeDebug?: boolean;
   safetyMode?: SafetyMode;
   sandbox?: { networkEnabled?: boolean };
-  model?: { provider?: string; modelId?: string; thinkingLevel?: ThinkingLevel };
-  memoryModel?: { provider: string; modelId: string; thinkingLevel?: ThinkingLevel };
+  model?: Required<ModelSpec>;
+  thinkingLevel?: ThinkingLevel;
+  orchestrator?: CreateProductRuntimeOptions["orchestrator"];
+  memoryModel?: ModelSpec;
   memoryMode?: ProductMemoryMode;
   userRules?: boolean;
   collectUserRules?: boolean;
@@ -72,41 +88,11 @@ export interface CliOptions {
   outputMode?: "text" | "json";
 }
 
-const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-function parseMemoryModelSpec(spec: string | undefined): {
-  provider: string;
-  modelId: string;
-  thinkingLevel?: ThinkingLevel;
-} {
-  const trimmed = spec?.trim() ?? "";
-  const slashIndex = trimmed.indexOf("/");
-  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) {
-    throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
-  }
-  const provider = trimmed.slice(0, slashIndex).trim();
-  const rest = trimmed.slice(slashIndex + 1).trim();
-  if (!provider || !rest) {
-    throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
-  }
-  const lastColon = rest.lastIndexOf(":");
-  if (lastColon >= 0) {
-    const modelId = rest.slice(0, lastColon).trim();
-    const rawThinking = rest.slice(lastColon + 1).trim();
-    if (!modelId) {
-      throw new Error("--memory-model requires <provider>/<modelId>[:thinking]");
-    }
-    if (!THINKING_LEVELS.has(rawThinking as ThinkingLevel)) {
-      throw new Error("--memory-model thinking level requires off|minimal|low|medium|high|xhigh|max");
-    }
-    return { provider, modelId, thinkingLevel: rawThinking as ThinkingLevel };
-  }
-  return { provider, modelId: rest };
-}
-
 export function parseArgs(args: string[]): CliOptions | "help" | "version" {
   const options: CliOptions = { continueRecent: false, persistent: true };
   const positional: string[] = [];
+  let provider: string | undefined;
+  let modelId: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "-h" || arg === "--help") return "help";
@@ -130,24 +116,36 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       options.importPiProviders = [...(options.importPiProviders ?? []), provider];
       index += 1;
     } else if (arg === "--provider") {
-      const provider = args[index + 1];
+      provider = args[index + 1];
       if (!provider) throw new Error("--provider requires a provider");
-      options.model = { ...options.model, provider };
       index += 1;
     } else if (arg === "--model") {
-      const modelId = args[index + 1];
+      modelId = args[index + 1];
       if (!modelId) throw new Error("--model requires an ID");
-      options.model = { ...options.model, modelId };
       index += 1;
     } else if (arg === "--thinking") {
       const thinkingLevel = args[index + 1] as ThinkingLevel | undefined;
       if (!thinkingLevel || !THINKING_LEVELS.has(thinkingLevel)) {
         throw new Error("--thinking requires off|minimal|low|medium|high|xhigh|max");
       }
-      options.model = { ...options.model, thinkingLevel };
+      options.thinkingLevel = thinkingLevel;
       index += 1;
     } else if (arg === "--memory-model") {
-      options.memoryModel = parseMemoryModelSpec(args[index + 1]);
+      options.memoryModel = parseModelSpec(args[index + 1], arg);
+      index += 1;
+    } else if (arg === "--executor-model" || arg === "--research-model") {
+      const role = arg === "--executor-model" ? "executor" : "research";
+      options.orchestrator ??= {};
+      options.orchestrator[role] = parseModelSpec(args[index + 1], arg);
+      index += 1;
+    } else if (arg === "--max-delegations") {
+      const value = args[index + 1];
+      const limit = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_ALLOWED_DELEGATIONS_PER_TASK) {
+        throw new Error(`--max-delegations requires an integer from 1 to ${MAX_ALLOWED_DELEGATIONS_PER_TASK}`);
+      }
+      options.orchestrator ??= {};
+      options.orchestrator.maxDelegationsPerTask = limit;
       index += 1;
     } else if (arg === "--memory-mode") {
       const memoryMode = args[index + 1];
@@ -197,10 +195,11 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
     }
   }
   if (!options.message && positional.length > 0) options.message = positional.join(" ");
-  if (options.model && (!options.model.provider || !options.model.modelId)) {
+  if (provider && modelId) {
+    options.model = { provider, modelId, thinkingLevel: options.thinkingLevel ?? "high" };
+  } else if (provider || modelId) {
     throw new Error("--provider and --model must be supplied together");
   }
-  if (options.model && !options.model.thinkingLevel) options.model.thinkingLevel = "high";
   if (options.evaluation?.variant && options.evaluation.seed === undefined) options.evaluation.seed = 0;
   if (options.evaluation?.seed !== undefined && !options.evaluation.variant) {
     throw new Error("--eval-seed requires --eval-variant");
@@ -254,7 +253,6 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   const runtime = await createProductRuntime({
     ...options,
     headless: Boolean(options.message),
-    model: options.model as { provider: string; modelId: string; thinkingLevel: ThinkingLevel } | undefined,
     evaluation: variant ? { variant, seed: options.evaluation?.seed ?? environmentSeed ?? 0 } : undefined,
   });
   try {

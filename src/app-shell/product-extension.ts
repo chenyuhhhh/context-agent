@@ -2,10 +2,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { DelegatedRole } from "../agent-runtime/contracts.js";
+import type { ResolvedRoleModel } from "../agent-runtime/role-models.js";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import { verifyMemoryGrounding } from "../memory/grounding.js";
 import type { DreamOutcome } from "../memory/dream.js";
+import type { ResolvedMemoryModel } from "../memory/memory-model.js";
 import type { MemoryScope, MemoryStore } from "../memory/memory-store.js";
 import { WorkspaceObservationStore } from "../memory/observation-store.js";
 import { redactSecrets } from "../memory/redaction.js";
@@ -21,9 +24,20 @@ import {
 } from "../memory/user-rules.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { SafetyMode } from "../tool-policy/guarded-tools.js";
+import { formatModelSpec, type ModelSpec } from "./config.js";
+
+interface AgentStatus {
+  planner?: ModelSpec;
+  roles?: Record<DelegatedRole, ResolvedRoleModel>;
+  memory: Pick<ResolvedMemoryModel, "binding" | "source" | "usable">;
+  activeRuns: ReadonlyMap<string, DelegatedRole>;
+  budget?: { used: number; limit: number };
+}
 
 export interface ProductUiState extends ProductContextRuntimeState {
-  activeRoles: Set<string>;
+  activeRoles: ReadonlySet<DelegatedRole>;
+  orchestratorActive?: boolean;
+  refreshRoles?: () => void;
   recentEvents: ProductEvent[];
   safetyMode?: SafetyMode;
   sandboxStatus?: string;
@@ -38,6 +52,7 @@ export interface ProductExtensionOptions {
   eventLog: EventLog;
   exportsDirectory: string;
   state: ProductUiState;
+  getAgentStatus?: () => AgentStatus;
   trust?: {
     root: string;
     isTrusted: () => Promise<boolean>;
@@ -48,12 +63,64 @@ export interface ProductExtensionOptions {
   userRules?: boolean;
   startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
   onTrustChanged?: () => Promise<void> | void;
-  /** Runs a dreaming pass now; absent when no memory model is available. */
+  /** Runs a dreaming pass after checking the current memory model. */
   dream?: (preview: boolean) => Promise<DreamOutcome>;
   onMemoryChanged?: () => Promise<void> | void;
   onMemoryForget?: (scope: MemoryScope, ctx: ExtensionContext) => Promise<void> | void;
   onModelSelect?: (model: Model<Api> | undefined) => Promise<void> | void;
   onSessionShutdown?: (reason?: string) => Promise<void>;
+}
+
+function describeAgents(state: ProductUiState, status?: AgentStatus): string {
+  const model = (spec?: ModelSpec): string => spec ? redactSecrets(formatModelSpec(spec)).content : "(unset)";
+  const delegated = (binding?: ResolvedRoleModel): string =>
+    binding ? `${model(binding)} (${binding.source}${binding.usable ? "" : ", unusable"})` : "(unset)";
+  const memory = status?.memory;
+  const memorySource = memory && !memory.usable && memory.source !== "disabled"
+    ? `${memory.source}, disabled`
+    : memory?.source;
+  const counts = new Map<DelegatedRole, number>();
+  for (const role of status?.activeRuns.values() ?? state.activeRoles) {
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+  }
+  const runs = [...counts].map(([role, count]) => `${role} (${count})`).join(", ");
+  return [
+    `Planner (Orchestrator): ${state.orchestratorActive ? "active" : "idle"} ${model(status?.planner)}`,
+    `Executor: ${delegated(status?.roles?.execution)}`,
+    `Research: ${delegated(status?.roles?.research)}`,
+    `Memory: ${model(memory?.binding)}${memorySource ? ` (${memorySource})` : ""}`,
+    `Active delegated runs: ${runs || "none"}`,
+    ...(status?.budget ? [`Delegation budget: ${status.budget.used}/${status.budget.limit} for this task`] : []),
+  ].join("\n");
+}
+
+async function describeGrounding(memory: MemoryStore, projectId: string): Promise<string> {
+  const [curated, topics] = await Promise.all([memory.readCurated("workspace"), memory.listTopics()]);
+  const documents = [{ slug: undefined, content: curated }, ...topics].filter(({ content }) => content.trim());
+  if (!documents.length) return "Workspace memory is empty; nothing to verify.";
+
+  const verified = new Set<string>();
+  const missing = new Set<string>();
+  const symbols = new Set<string>();
+  const staleTopics: string[] = [];
+  for (const { slug, content } of documents) {
+    const report = verifyMemoryGrounding(content, projectId);
+    for (const file of report.verifiedPaths) verified.add(file);
+    for (const file of report.missingPaths) missing.add(file);
+    for (const { path, identifier } of report.missingIdentifiers) symbols.add(`${path}#${identifier}`);
+    if (slug && (report.missingPaths.length || report.missingIdentifiers.length)) {
+      staleTopics.push(`topics/${slug}.md`);
+    }
+  }
+
+  const list = (items: Set<string>) => [...items].sort().join(", ") || "none";
+  return [
+    `Checked ${verified.size + missing.size} code reference(s) in workspace memory:`,
+    `Verified paths: ${list(verified)}`,
+    `Missing paths: ${list(missing)}`,
+    `Missing symbols: ${list(symbols)}`,
+    ...(staleTopics.length ? [`Topics with drift: ${staleTopics.join(", ")}`] : []),
+  ].join("\n");
 }
 
 function packetSummary(state: ProductUiState): string {
@@ -137,10 +204,16 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         ctx.ui.theme.fg(mode === "guarded" ? "warning" : "success", mode),
       );
       ctx.ui.setStatus("context-agent-task", options.state.taskId ? `task:${options.state.taskId}` : undefined);
-      ctx.ui.setStatus(
-        "context-agent-roles",
-        options.state.activeRoles.size ? `agents:${[...options.state.activeRoles].join(",")}` : undefined,
-      );
+      options.state.refreshRoles = () => {
+        const roles = [...options.state.activeRoles];
+        try {
+          ctx.ui.setStatus("context-agent-roles", roles.length ? `agents:${roles.join(",")}` : undefined);
+        } catch {
+          // A detached UI must not interrupt RunManager's synchronous lifecycle notifications.
+          options.state.refreshRoles = undefined;
+        }
+      };
+      options.state.refreshRoles();
       ctx.ui.setStatus(
         "context-agent-packet",
         options.state.packet ? `packet:${options.state.packet.id.slice(0, 8)}` : undefined,
@@ -152,12 +225,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       handler: async (_args, ctx) => ctx.ui.notify(packetSummary(options.state), "info"),
     });
     pi.registerCommand("agents", {
-      description: "Show active cognitive roles",
-      handler: async (_args, ctx) =>
-        ctx.ui.notify(
-          `Orchestrator: active\nDelegated roles: ${[...options.state.activeRoles].join(", ") || "none"}`,
-          "info",
-        ),
+      description: "Show model bindings, active delegated runs and the current task's delegation budget",
+      handler: async (_args, ctx) => ctx.ui.notify(describeAgents(options.state, options.getAgentStatus?.()), "info"),
     });
     pi.registerCommand("runs", {
       description: "Show recent structured lifecycle events",
@@ -273,20 +342,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               ? topics.map((t) => `- ${t.slug} (${t.content.length} chars) -> ${t.file}`).join("\n")
               : "No workspace topic files.";
           } else if (action === "grounding") {
-            const curated = await memory.readCurated("workspace");
-            if (!curated.trim()) {
-              output = "Workspace memory is empty; nothing to verify.";
-            } else {
-              const report = verifyMemoryGrounding(curated, options.projectId);
-              output = [
-                `Checked ${report.checkedPaths} code reference(s) in workspace memory:`,
-                `Verified paths: ${report.verifiedPaths.join(", ") || "none"}`,
-                `Missing paths: ${report.missingPaths.join(", ") || "none"}`,
-                `Missing symbols: ${
-                  report.missingIdentifiers.map((i) => `${i.path}#${i.identifier}`).join(", ") || "none"
-                }`,
-              ].join("\n");
-            }
+            output = await describeGrounding(memory, options.projectId);
           } else if (action === "sessions") {
             const notes = await memory.listSessionNotes();
             const notesSection = notes.length
@@ -443,7 +499,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       });
     });
     pi.on("agent_start", async (_event, ctx) => {
-      options.state.activeRoles.add("orchestrator");
+      options.state.orchestratorActive = true;
       updateUi(ctx);
       await record({
         category: "run",
@@ -454,7 +510,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       });
     });
     pi.on("agent_settled", async (_event, ctx) => {
-      options.state.activeRoles.delete("orchestrator");
+      options.state.orchestratorActive = false;
       updateUi(ctx);
       await record({
         category: "run",
@@ -486,6 +542,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       await options.onModelSelect?.(event.model);
     });
     pi.on("session_shutdown", async (event) => {
+      options.state.refreshRoles = undefined;
       await record({ category: "lifecycle", type: "session_shutdown", data: { reason: event.reason } });
       await options.onSessionShutdown?.(event.reason);
     });

@@ -10,6 +10,19 @@ export {
   type ImportPiConfigurationOptions,
   type ImportPiConfigurationResult,
 } from "./app-shell/pi-config-import.js";
+export {
+  DEFAULT_MAX_DELEGATIONS_PER_TASK,
+  MAX_ALLOWED_DELEGATIONS_PER_TASK,
+  THINKING_LEVELS,
+  formatModelSpec,
+  loadProductConfig,
+  parseModelSpec,
+  saveProductConfig,
+  type LoadedProductConfig,
+  type ModelSpec,
+  type OrchestratorConfig,
+  type ProductConfig,
+} from "./app-shell/config.js";
 export { ensureProductDirectories } from "./app-shell/directories.js";
 export { resolveProductPaths, type ProductPaths } from "./app-shell/paths.js";
 export { BASE_SYSTEM_PROMPT, ORCHESTRATION_SKILL_PROMPT, productResourceOptions } from "./app-shell/resources.js";
@@ -31,11 +44,21 @@ export {
   type ModelBindingInput,
   type ThinkingLevel,
 } from "./agent-runtime/model-bindings.js";
+export {
+  DEFAULT_EXECUTOR_THINKING_LEVEL,
+  DEFAULT_RESEARCH_THINKING_LEVEL,
+  RoleModelController,
+  type DelegatedRoleModelSource,
+  type ResolvedRoleModel,
+  type RoleModelResolutionOptions,
+} from "./agent-runtime/role-models.js";
 export { createLocalRunMeasurement } from "./agent-runtime/local-measurement.js";
 export {
+  COMPACTION_LEDGER_TIMEOUT_MS,
   createPiRunSessionFactory,
   DEFAULT_DELEGATED_SESSION_RETRY,
   DEFAULT_SESSION_RETRY,
+  resolveCompactionLedgerMaxTokens,
   resolveRuntimeRetrySettings,
   type PiRunSessionFactoryOptions,
   type ResolvedSessionRetrySettings,
@@ -64,12 +87,17 @@ export {
   type RunTerminationReason,
   type UsageSummary,
   type ValidationResult,
+  type WorkingNoteDraft,
   type WorktreeRunMetadata,
 } from "./agent-runtime/results.js";
 export { RunCancellationCoordinator } from "./agent-runtime/cancellation.js";
 export { createRunSubmissionTool, type SubmissionCollector } from "./agent-runtime/submission-tool.js";
 
-export { createDelegationTools, type DelegationToolContext } from "./orchestration/delegation-tools.js";
+export {
+  createDelegationTools,
+  type DelegationBudgetSnapshot,
+  type DelegationToolContext,
+} from "./orchestration/delegation-tools.js";
 export { createTaskLifecycleExtension } from "./orchestration/task-lifecycle-extension.js";
 export {
   ExecutionLease,
@@ -213,6 +241,7 @@ export {
   type ResolvedMemoryModelSource,
 } from "./memory/memory-model.js";
 export {
+  clampThinkingLevelDown,
   DEFAULT_MEMORY_THINKING_LEVEL,
   type MemoryModelBinding,
 } from "./memory/memory-runner.js";
@@ -320,6 +349,7 @@ export {
   LEDGER_V2_EVICTION_ORDER,
   LEDGER_V2_EXTRACTION_SYSTEM_PROMPT,
   MAX_LEDGER_CLAIM_CHARS,
+  MIN_LEDGER_USABLE_CONTEXT_TOKENS,
   mergeLedgerDropCounts,
   normalizeClaimForDedup,
   ObservationLedger,
@@ -373,6 +403,7 @@ export {
   drainPendingExtractions,
   type LedgerCompletionDriver,
   type LedgerCompletionPurpose,
+  type LedgerExtensionOptions,
   type LedgerExtractionRecord,
 } from "./context-engine/compaction/ledger-extension.js";
 

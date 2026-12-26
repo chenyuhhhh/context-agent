@@ -308,12 +308,17 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     };
 
     const invalidateScopeSnapshot = (scope: "global" | "workspace"): void => {
+      memories = memories.filter((candidate) => candidate.id !== `memory:${scope}`);
+      userRules = undefined;
       if (scope === "global") {
         frozenGlobalDoc = undefined;
         snapshotGlobalEpoch = undefined;
       } else {
         frozenWorkspaceDoc = undefined;
         frozenActiveObservations = undefined;
+        recentNotes = undefined;
+        recentObservations = [];
+        latestRecentSnapshot = undefined;
         snapshotWorkspaceEpoch = undefined;
       }
       loaded = false;
@@ -451,16 +456,13 @@ export function createProductContextExtension(options: ProductContextExtensionOp
           const wsChanged = !isCurrentMemoryEpoch(currentWorkspaceEpoch, afterWsEpoch);
           const globalChanged = !isCurrentMemoryEpoch(currentGlobalEpoch, afterGlobalEpoch);
           if (wsChanged || globalChanged) {
-            if (wsChanged) recentNotes = undefined;
-            userRules = undefined;
             if (wsChanged) invalidateScopeSnapshot("workspace");
             if (globalChanged) invalidateScopeSnapshot("global");
             continue;
           }
-          if (freezeMemorySnapshot) {
-            snapshotWorkspaceEpoch = afterWsEpoch;
-            snapshotGlobalEpoch = afterGlobalEpoch;
-          }
+          // Even unfrozen sources are cached across tool calls within a turn.
+          snapshotWorkspaceEpoch = afterWsEpoch;
+          snapshotGlobalEpoch = afterGlobalEpoch;
         }
         loaded = true;
         failedClosedOnInput = false;
@@ -516,7 +518,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
       // Invariant 1 & Finding 13: check BOTH workspace and global epochs whenever reusing a cached
       // snapshot using the single `isCurrentMemoryEpoch` predicate so a forget of either scope
       // (same-process or cross-process) takes effect immediately even mid-turn.
-      if (loaded && freezeMemorySnapshot && memorySnapshotFrozen && options.memoryStore) {
+      if (loaded && options.memoryStore) {
         const [currentWorkspaceEpoch, currentGlobalEpoch] = await Promise.all([
           options.memoryStore.readEpoch("workspace"),
           options.memoryStore.readEpoch("global"),

@@ -1,6 +1,8 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
+  createAgentSessionFromServices,
+  createAgentSessionServices,
   createExtensionRuntime,
   type ModelRuntime,
   type ResourceLoader,
@@ -8,15 +10,36 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { productResourceOptions } from "../app-shell/resources.js";
+import { DEFAULT_LEDGER_MAX_TOKENS, MIN_LEDGER_USABLE_CONTEXT_TOKENS } from "../context-engine/compaction/ledger.js";
+import { createLedgerExtension, type LedgerExtensionOptions } from "../context-engine/compaction/ledger-extension.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
 import type { MemorySearchIndex } from "../memory/memory-index.js";
+import { clampThinkingLevelDown } from "../memory/memory-runner.js";
 import type { MemoryStore } from "../memory/memory-store.js";
+import type { TranscriptStore } from "../memory/transcripts.js";
 import { BubblewrapSandbox } from "../sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../sandbox/sandbox-tools.js";
 import { createGuardedToolDefinitions, type SafetyMode } from "../tool-policy/guarded-tools.js";
 import { ModelBindingError } from "./model-bindings.js";
 import type { RunSessionFactory, RunToolActivity } from "./run-manager.js";
-import type { UsageSummary } from "./results.js";
+import { EMPTY_USAGE, type UsageSummary } from "./results.js";
+
+/** Bound extraction during compaction in both planner and execution sessions. */
+export const COMPACTION_LEDGER_TIMEOUT_MS = 30_000;
+
+export function resolveCompactionLedgerMaxTokens(
+  contextWindow: number | undefined,
+  compaction: { enabled: boolean; reserveTokens: number },
+): number {
+  // Pi uses a non-positive window for an unknown model. Only a known small window disables recall.
+  if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) return DEFAULT_LEDGER_MAX_TOKENS;
+  const usable = compaction.enabled ? contextWindow - compaction.reserveTokens : contextWindow;
+  if (usable < MIN_LEDGER_USABLE_CONTEXT_TOKENS) return 0;
+  return compaction.enabled
+    ? Math.min(DEFAULT_LEDGER_MAX_TOKENS, Math.floor(0.1 * usable))
+    : DEFAULT_LEDGER_MAX_TOKENS;
+}
 
 const BASE_POLICY = [
   "You are operating inside context-agent under an immutable cognitive-role contract.",
@@ -40,22 +63,21 @@ function roleResourceLoader(systemPrompt: string): ResourceLoader {
   };
 }
 
-function sessionUsage(session: AgentSession): UsageSummary {
-  const usage: UsageSummary = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    cost: 0,
-    modelCalls: 0,
-  };
-  for (const message of session.messages) {
-    if (message.role !== "assistant" || !("usage" in message) || !message.usage) continue;
-    usage.inputTokens += message.usage.input ?? 0;
-    usage.outputTokens += message.usage.output ?? 0;
-    usage.cacheReadTokens += message.usage.cacheRead ?? 0;
-    usage.cacheWriteTokens += message.usage.cacheWrite ?? 0;
-    usage.cost += message.usage.cost?.total ?? 0;
+function sessionUsage(session: AgentSession, ledgerUsage: UsageSummary): UsageSummary {
+  const usage = { ...ledgerUsage };
+  // Compaction replaces session.messages. The in-memory log retains earlier calls and summary usage.
+  for (const entry of session.sessionManager.getEntries()) {
+    const message = entry.type === "message" && entry.message.role === "assistant" ? entry.message : undefined;
+    const call = entry.type === "compaction" ? entry.usage : message?.usage;
+    if (!call) continue;
+    // Pi can append a synthetic zero-usage error when submit_run_result stops the loop.
+    const aborted = message?.stopReason === "aborted" || message?.errorMessage === "This operation was aborted";
+    if (aborted && call.totalTokens === 0) continue;
+    usage.inputTokens += call.input ?? 0;
+    usage.outputTokens += call.output ?? 0;
+    usage.cacheReadTokens += call.cacheRead ?? 0;
+    usage.cacheWriteTokens += call.cacheWrite ?? 0;
+    usage.cost += call.cost?.total ?? 0;
     usage.modelCalls += 1;
   }
   return usage;
@@ -128,10 +150,17 @@ export interface PiRunSessionFactoryOptions {
   agentDir?: string;
   safetyMode?: SafetyMode;
   sandboxNetwork?: boolean;
+  bwrapExecutable?: string;
   maskedDirectories?: readonly string[];
   maskedFiles?: readonly string[];
   memoryStore?: MemoryStore;
   memoryIndex?: MemorySearchIndex;
+  memoryLedgerMode?: boolean;
+  transcripts?: TranscriptStore;
+  compactionLedger?: Pick<LedgerExtensionOptions,
+    "complete" | "resolveMaxSpanChars" | "timeoutMs" | "memoryStore" |
+    "onExtraction" | "onRecallOutput" | "onGrepFallthrough"
+  > & { isEnabled?: () => Promise<boolean> | boolean };
   retry?: SessionRetryOptions;
 }
 
@@ -159,6 +188,7 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
       safetyMode === "bwrap"
         ? new BubblewrapSandbox({
             projectRoot: effectiveCwd,
+            executable: options.bwrapExecutable,
             mode: contract.role === "research" ? "read-only" : "workspace-write",
             networkEnabled: contract.role === "research" ? false : Boolean(options.sandboxNetwork),
             maskedDirectories: options.maskedDirectories,
@@ -169,8 +199,13 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
         : undefined;
     sandbox?.ensureAvailable();
 
+    const requestedLedger = contract.role === "execution" ? options.compactionLedger : undefined;
+    const ledger = requestedLedger && (await requestedLedger.isEnabled?.() ?? true) ? requestedLedger : undefined;
+    const ledgerAbort = new AbortController();
+    const ledgerUsage = { ...EMPTY_USAGE };
     let session: AgentSession | undefined;
     const abortSession = (): Promise<void> => {
+      ledgerAbort.abort();
       if (!session) return Promise.resolve();
       // Pi's `session.abort()` cancels agent turns and turn retries, NOT in-flight manual or
       // auto-compaction retry backoff; abort compaction explicitly so cancellation/timeouts settle promptly.
@@ -207,29 +242,83 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
             projectId: defaultCwd,
             sessionId: "research-run",
             readOnly: true,
+            ledgerMode: options.memoryLedgerMode,
+            ...(options.transcripts ? { transcripts: options.transcripts } : {}),
           })
         : [];
 
     const customTools = [...baseRoleTools, ...readOnlyMemoryTools, terminatingTool];
     const activeToolNames = customTools.map((tool) => tool.name);
 
-    const created = await createAgentSession({
+    const systemPrompt = `${BASE_POLICY}\n\n${contract.systemPrompt}`;
+    const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true }, retry });
+    const serviceOptions = {
       cwd: effectiveCwd,
       agentDir: options.agentDir,
       modelRuntime: options.modelRuntime,
+      settingsManager,
+    };
+    const sessionOptions = {
       model,
-      thinkingLevel: binding.thinkingLevel,
-      tools: activeToolNames,
-      noTools: "builtin",
+      thinkingLevel: clampThinkingLevelDown(model, binding.thinkingLevel),
+      noTools: "builtin" as const,
       customTools,
-      resourceLoader: roleResourceLoader(`${BASE_POLICY}\n\n${contract.systemPrompt}`),
       sessionManager: SessionManager.inMemory(effectiveCwd),
-      settingsManager: SettingsManager.inMemory({
-        compaction: { enabled: true },
-        retry,
-      }),
-    });
-    session = created.session;
+    };
+    if (ledger) {
+      const compaction = settingsManager.getCompactionSettings();
+      const factory = createLedgerExtension({
+        version: 2,
+        complete: ledger.complete,
+        projectRoot: effectiveCwd,
+        maxTokens: DEFAULT_LEDGER_MAX_TOKENS,
+        resolveMaxTokens: () => resolveCompactionLedgerMaxTokens(model.contextWindow, compaction),
+        resolveMaxSpanChars: ledger.resolveMaxSpanChars,
+        timeoutMs: ledger.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
+        memoryStore: ledger.memoryStore,
+        signal: AbortSignal.any([signal, ledgerAbort.signal]),
+        onExtraction: (record) => {
+          ledgerUsage.inputTokens += record.usage.inputTokens;
+          ledgerUsage.outputTokens += record.usage.outputTokens;
+          ledgerUsage.cacheReadTokens += record.usage.cacheReadTokens;
+          ledgerUsage.cacheWriteTokens += record.usage.cacheWriteTokens;
+          ledgerUsage.cost += record.usage.cost;
+          ledgerUsage.modelCalls += record.usage.modelCalls;
+          ledger.onExtraction?.(record);
+        },
+        onRecallOutput: ledger.onRecallOutput,
+        onGrepFallthrough: ledger.onGrepFallthrough,
+      });
+      const services = await createAgentSessionServices({
+        ...serviceOptions,
+        resourceLoaderOptions: {
+          ...productResourceOptions([{ name: "context-agent-compaction-ledger", hidden: true, factory }], systemPrompt),
+          // Pi discovers APPEND_SYSTEM.md independently of noContextFiles.
+          appendSystemPrompt: [],
+        },
+      });
+      const extensionTools = services.resourceLoader.getExtensions().extensions
+        .flatMap((extension) => [...extension.tools.keys()]);
+      ({ session } = await createAgentSessionFromServices({
+        ...sessionOptions,
+        services,
+        tools: [...new Set([...activeToolNames, ...extensionTools])],
+      }));
+      try {
+        await session.bindExtensions({});
+      } catch (error) {
+        ledgerAbort.abort();
+        session.dispose();
+        throw error;
+      }
+    } else {
+      ({ session } = await createAgentSession({
+        ...serviceOptions,
+        ...sessionOptions,
+        tools: activeToolNames,
+        resourceLoader: roleResourceLoader(systemPrompt),
+      }));
+    }
 
     const onSignalAbort = (): void => {
       void abortSession();
@@ -265,9 +354,14 @@ export function createPiRunSessionFactory(options: PiRunSessionFactoryOptions): 
       dispose: async () => {
         signal.removeEventListener("abort", onSignalAbort);
         unsubscribe();
-        session!.dispose();
+        ledgerAbort.abort();
+        try {
+          if (ledger) await session!.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        } finally {
+          session!.dispose();
+        }
       },
-      usage: () => sessionUsage(session!),
+      usage: () => sessionUsage(session!, ledgerUsage),
       activity: (): RunToolActivity => ({ calls }),
       failure: () => {
         const last = [...session!.messages].reverse().find((message) => message.role === "assistant");
