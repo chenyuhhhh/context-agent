@@ -44,7 +44,29 @@ node dist/cli.js --help
 node dist/cli.js --sandbox --print "Summarize this repository"
 ```
 
-Interactive slash commands: `/context`, `/memory [show|topics|grounding|sessions|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
+Interactive slash commands: `/context`, `/memory [show|topics|grounding|sessions|dream [preview]|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
+
+---
+
+## Dream memory (opt-in: `--memory-mode dream`)
+
+Adds the layers described in Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory) around the default memory. It is opt-in because no multi-session evaluation has shown a gain yet.
+
+| Layer | What it does here |
+|---|---|
+| Transcripts | `search_transcripts` / `read_transcript` over this project's earlier session logs: redacted, limited to this directory, and empty for anything before `/memory forget` |
+| Notes | The model may call `take_note` when it judges something worth keeping; the pre-compaction flush still runs |
+| Representations | Topic pages link with `[[slug]]`; `get_memory` shows backlinks; near-miss links are repointed and dead ones become text |
+| Injected context | The overview and topic index, plus a digest (at most 2,400 characters) of up to three recent notes that consolidation has not merged yet |
+| Dreaming | Reads session logs offline and corrects, merges, links, or removes pages |
+
+`/memory dream` runs a pass in any mode, and `/memory dream preview` reports the edits without saving them. In dream mode a pass also runs in the background at startup, after 3 new sessions and at most once a day. A pass makes up to 6 memory-model calls, plus one if the last reply's edits are rejected.
+
+The model decides what to look up and change; the program decides whether an edit is supported. Evidence must be an exact quote from a user or tool entry, never from the assistant's own claims or from reading memory back. Every number and code span an edit adds must appear in that evidence or in the page it replaces. An unsupported edit gets one chance to be fixed and is then dropped. These checks do not catch a wrong conclusion drawn in plain words from a real quote.
+
+`node scripts/dream-eval.mjs --live --yes` runs a small paid check in which one stored note is wrong and one is right.
+
+In every mode, consolidation keeps topic pages the model does not mention. It used to delete them.
 
 ---
 

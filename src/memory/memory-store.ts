@@ -119,7 +119,7 @@ export interface TopicDocument {
   mtimeMs: number;
 }
 
-function sanitizeTopicSlug(raw: string): string {
+export function sanitizeTopicSlug(raw: string): string {
   const slug = raw
     .trim()
     .toLowerCase()
@@ -141,6 +141,8 @@ export interface ConsolidationCommit {
   memory?: { content: string; expectedHash: string; expectedRevision: number };
   /** Optional hierarchical topic files (`topics/<slug>.md`) published atomically with `memory`. */
   topics?: Record<string, string>;
+  /** Hash of the topic set observed with `memory`; a hand edit since then turns the commit into a conflict. */
+  expectedTopicsHash?: string;
   /** Absolute range of the append log this consolidation read, and a hash of exactly that text. */
   foldedAppendsThrough?: number;
   foldedAppendsFrom?: number;
@@ -275,6 +277,13 @@ export interface ConsolidatedSnapshot {
   hash: string;
   revision: number;
   epoch: number;
+  /** Every topic page as it stood in the same transaction as `content`, by slug. */
+  topics: Record<string, string>;
+  topicsHash: string;
+}
+
+function hashTopics(topics: Readonly<Record<string, string>>): string {
+  return contentHash(JSON.stringify(Object.entries(topics).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))));
 }
 
 /**
@@ -299,6 +308,9 @@ export class MemoryStore {
   get pendingDir(): string { return path.join(this.workspaceDir, "pending"); }
   get pendingQuarantineDir(): string { return path.join(this.pendingDir, "quarantine"); }
   get pendingDrainLockFile(): string { return path.join(this.workspaceDir, ".pending-drain.sqlite"); }
+  /** Which session transcripts dreaming has already reviewed. */
+  get dreamStateFile(): string { return path.join(this.workspaceDir, "dream-state.json"); }
+  get dreamLockPath(): string { return path.join(this.workspaceDir, ".dream-lock"); }
   get searchIndexFile(): string { return path.join(this.workspaceDir, "memory-search.sqlite"); }
 
   /** Where appends land. Only ever appended to, never replaced. */
@@ -674,8 +686,9 @@ export class MemoryStore {
     return this.#withCoordination(async (database) => {
       await this.#recoverGenerationsLocked(database);
       const content = await this.readConsolidated();
+      const topics = await this.#readTopicBodies();
       return { content, hash: contentHash(content), revision: this.#meta(database, "revision"),
-        epoch: this.#meta(database, "epoch") };
+        epoch: this.#meta(database, "epoch"), topics, topicsHash: hashTopics(topics) };
     });
   }
 
@@ -828,6 +841,7 @@ export class MemoryStore {
       // it is a permanent coordination inode that must stay intact so a concurrent drainer cannot
       // lose mutual exclusion across `forget()` (Finding 8).
       await rm(this.statePath, { force: true });
+      await rm(this.dreamStateFile, { force: true });
       const hasProjTable = database
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_projections'")
         .get();
@@ -1278,6 +1292,8 @@ export class MemoryStore {
         if (commit.epoch !== undefined && commit.epoch !== epoch) return "conflict";
         if (commit.memory && commit.memory.expectedRevision !== revision) return "conflict";
         if (commit.memory && contentHash(await this.readConsolidated()) !== commit.memory.expectedHash) return "conflict";
+        if (commit.expectedTopicsHash !== undefined
+          && hashTopics(await this.#readTopicBodies()) !== commit.expectedTopicsHash) return "conflict";
 
         const prefixHashes: Record<string, string> = {};
         for (const [stem, expected] of Object.entries(commit.expectedNoteHashes)) {
@@ -1599,6 +1615,17 @@ export class MemoryStore {
     for (const stem of stems) {
       await rm(path.join(this.sessionsDir, `${stem}.md`), { force: true });
     }
+  }
+
+  /** Topic bodies by slug, without generation recovery, for callers already inside the coordination transaction. */
+  async #readTopicBodies(): Promise<Record<string, string>> {
+    const topics: Record<string, string> = {};
+    for (const entry of (await readdir(this.topicsDir).catch(() => [] as string[])).sort()) {
+      if (!entry.endsWith(".md")) continue;
+      const raw = await readFile(path.join(this.topicsDir, entry), "utf8").catch(() => "");
+      if (raw.trim()) topics[entry.slice(0, -3)] = raw.trim();
+    }
+    return topics;
   }
 
   async #replaceTopics(topics: Readonly<Record<string, string>>): Promise<void> {

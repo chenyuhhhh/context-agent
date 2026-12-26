@@ -124,6 +124,15 @@ export {
   type RetrievalStore,
 } from "./memory/sqlite.js";
 export { SessionArchiveIndex, type ArchiveArtifactInput } from "./memory/archive-index.js";
+export {
+  DEFAULT_DREAM_CONFIG,
+  DREAM_SYSTEM_PROMPT,
+  dreamMemory,
+  type DreamConfig,
+  type DreamOutcome,
+} from "./memory/dream.js";
+export { TranscriptStore, type TranscriptEntry, type TranscriptHit, type TranscriptSession } from "./memory/transcripts.js";
+export { backlinksTo, linksIn, repairLinks, type LinkRepair } from "./memory/wiki.js";
 export { createMemoryTools, type MemoryToolContext } from "./memory/memory-tools.js";
 export {
   chunkMarkdownDocument,

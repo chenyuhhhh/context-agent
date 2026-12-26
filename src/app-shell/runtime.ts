@@ -58,6 +58,8 @@ import {
 } from "../memory/memory-runner.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
+import { DEFAULT_DREAM_CONFIG, dreamMemory, type DreamOutcome } from "../memory/dream.js";
+import { TranscriptStore } from "../memory/transcripts.js";
 import {
   WorkspaceObservationStore,
   type CarryPolicy,
@@ -88,7 +90,7 @@ const EVENT_LOG_FLUSH_TIMEOUT_MS = 2_000;
 /** Default extraction timeout for in-session `compactionLedger` (30 s, bounding combined flush+ledger compaction delay to 60 s). */
 export const COMPACTION_LEDGER_TIMEOUT_MS = 30_000;
 
-export type ProductMemoryMode = "ledger" | "legacy-flush";
+export type ProductMemoryMode = "ledger" | "legacy-flush" | "dream";
 
 export interface ProductLedgerOptions {
   /** Un-extracted transcript character threshold for idle background extraction. Default 40,000. */
@@ -114,6 +116,7 @@ export interface ProductLedgerOptions {
 export interface ProductRuntimeObserver {
   onFlush?: (event: FlushEvent) => void;
   onConsolidation?: (outcome: ConsolidationOutcome) => void;
+  onDream?: (outcome: DreamOutcome) => void;
   onContextPacket?: (packet: ContextPacket) => void;
   onLedgerExtraction?: (record: LedgerExtractionRecord) => void;
   onRecallOutput?: (record: RecallOutputRecord) => void;
@@ -157,6 +160,10 @@ export interface CreateProductRuntimeOptions {
    * Cross-boundary memory extraction and carry-over mode when `features.memory` is enabled.
    * Default `"legacy-flush"` (free-form flush path). Set `"ledger"` to opt into the observation
    * ledger v2 + workspace observation store + "Recent observations" pipeline (e.g. `xs-carry`).
+   *
+   * `"dream"` keeps the flush path and adds the layers around it: transcript search tools, notes the
+   * model takes itself, a digest of recent unmerged notes, and a background dreaming pass. It is
+   * opt-in until a multi-session evaluation shows a gain; `/memory dream` works in every mode.
    */
   memoryMode?: ProductMemoryMode;
   /**
@@ -305,6 +312,7 @@ export async function createProductRuntime(
 
     const memoryMode: ProductMemoryMode = options.memoryMode ?? "legacy-flush";
     const useLedgerMemory = runtimeFeatures.memory && memoryMode === "ledger";
+    const useDreamMemory = runtimeFeatures.memory && memoryMode === "dream";
     const useInSessionCompactionLedger =
       !useLedgerMemory && (options.compactionLedger ?? !options.evaluation);
     const carryPolicy: CarryPolicy = options.ledger?.carryPolicy ?? "workspace-only";
@@ -388,6 +396,12 @@ export async function createProductRuntime(
         })
       : undefined;
     const memoryIndex = new MemorySearchIndex(memoryStore.searchIndexFile);
+    const transcripts = new TranscriptStore({
+      sessionsDir: paths.sessionsDir,
+      cwd: effectiveCwd,
+      excludeSessionId: sessionManager.getSessionId(),
+      forgottenThroughMs: async () => (await memoryStore.readEpochInfo("workspace")).lastForgetMs,
+    });
     memoryIndexes.add(memoryIndex);
 
     const bindings = createEvaluationBindings(modelConfig);
@@ -465,6 +479,7 @@ export async function createProductRuntime(
       contextWindow: selectedModel?.contextWindow,
       includeMemory: runtimeFeatures.memory,
       includeRecentObservations: useLedgerMemory,
+      includeRecentNotes: useDreamMemory,
       freezeMemorySnapshot: useLedgerMemory,
       recentObservationsMaxTokens: options.ledger?.recentObservationsMaxTokens,
       recentObservationsMaxEntries: options.ledger?.recentObservationsMaxEntries,
@@ -546,6 +561,10 @@ export async function createProductRuntime(
       onTrustChanged: () => {
         safeInvalidate();
       },
+      dream: runtimeFeatures.memory && memoryWorkEnabled ? (preview) => runDream({ force: true, preview }) : undefined,
+      onMemoryChanged: () => {
+        safeInvalidate();
+      },
       onMemoryForget: () => {
         safeInvalidate();
       },
@@ -612,6 +631,34 @@ export async function createProductRuntime(
       cwd: effectiveCwd,
       agentDir: paths.configDir,
     });
+
+    const runDream = async (mode: { force?: boolean; preview?: boolean }): Promise<DreamOutcome> => {
+      const outcome = await trackBackground(
+        dreamMemory({
+          store: memoryStore,
+          transcripts,
+          projectRoot: effectiveCwd,
+          ...mode,
+          signal: memoryShutdown.signal,
+          config: { maxInputChars: Math.min(DEFAULT_DREAM_CONFIG.maxInputChars, resolvedMemoryModel.maxSpanChars) },
+          complete: (systemPrompt, userMessage) =>
+            memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
+        }),
+      );
+      const safe: DreamOutcome =
+        "reason" in outcome ? { ...outcome, reason: redactSecrets(outcome.reason).content } : outcome;
+      options.observer?.onDream?.(safe);
+      await eventLog
+        .append({
+          category: "memory",
+          type: "memory_dream",
+          projectId: effectiveCwd,
+          sessionId: sessionManager.getSessionId(),
+          data: redactValueDeep(safe) as Record<string, unknown>,
+        })
+        .catch(() => undefined);
+      return safe;
+    };
 
     const ledgerComplete: LedgerCompletionDriver = async (
       systemPrompt,
@@ -969,6 +1016,7 @@ export async function createProductRuntime(
           projectId: effectiveCwd,
           sessionId: sessionManager.getSessionId(),
           ledgerMode: useLedgerMemory,
+          ...(useDreamMemory ? { transcripts } : {}),
         })
       : [];
 
@@ -1112,7 +1160,10 @@ export async function createProductRuntime(
               status: "failed",
               reason,
             }).catch(() => undefined);
-          }),
+          })
+          // After consolidation, so the two never race for the same revision.
+          .then(() => (useDreamMemory && !memoryShutdown.signal.aborted ? runDream({}) : undefined))
+          .catch(() => undefined),
       );
     }
 

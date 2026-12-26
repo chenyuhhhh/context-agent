@@ -2,7 +2,7 @@ import { neutralizeStructuralTags } from "../context-engine/structural-tags.js";
 import { UNTRUSTED_INPUT_GUARD } from "./flush.js";
 import { formatGroundingNotice, verifyMemoryGrounding } from "./grounding.js";
 import { ConsolidationLock } from "./memory-lock.js";
-import { contentHash } from "./memory-store.js";
+import { contentHash, sanitizeTopicSlug } from "./memory-store.js";
 import type { MemoryStore, SessionNote } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
 import { stripSessionOnlyLedgerLines } from "./session-note-projection.js";
@@ -33,6 +33,8 @@ You will receive recent session logs, optional existing memory, and an optional 
 8. **Mark uncertainty** — when sessions disagree and neither is clearly later, keep both and say they conflict rather than silently choosing one
 
 Respond with a single markdown document using ## headers to separate topics. Each topic must be self-contained and useful to a future session. When the merged knowledge spans 3 or more distinct subsystems with detailed rules, keep the first "## Overview" section concise and place "<!-- topic: <kebab-slug> -->" immediately below each deep subsystem "## <Heading>" so detailed subsystem sections can be indexed into topics/<slug>.md for on-demand lookup.
+
+Topic pages are kept automatically: a page you do not mention is left exactly as it is. To change a page shown under "Existing topic", output its complete updated section with the same "<!-- topic: <slug> -->" marker. To remove a shown page whose content is wrong or fully superseded, output "<!-- delete-topic: <slug> -->" on its own line. Never copy the "## Topic Index" section; it is rebuilt for you. Link related pages with [[slug]].
 
 If the session logs contain nothing worth persisting, respond with NO_REPLY.
 
@@ -109,6 +111,8 @@ export interface ConsolidationMessage {
   partial?: { stem: string; remainder: string };
   /** True when at least one durable note or pending append reached the model payload (false if all notes were session-only). */
   hasModelContent?: boolean;
+  /** Existing topic pages whose complete body reached the model; only these may be replaced or deleted. */
+  shownTopics?: string[];
   /** Redaction rule names triggered while preparing inputs before truncation. */
   redactedMatched?: string[];
 }
@@ -192,6 +196,8 @@ export function buildConsolidationMessage(
   appends?: { content: string; from: number; prefix?: string },
   groundingNotice?: string,
   maxInputChars?: number,
+  /** Existing topic pages, most relevant first. */
+  existingTopics: ReadonlyArray<readonly [slug: string, body: string]> = [],
 ): ConsolidationMessage | undefined {
   const inputLimit =
     typeof maxInputChars === "number" && Number.isFinite(maxInputChars) && maxInputChars > 0
@@ -232,6 +238,34 @@ export function buildConsolidationMessage(
       const part = `--- Existing memory document ---\n${existing}`;
       parts.push(part);
       used += cost(part);
+    }
+  }
+
+  // Topic pages are offered whole or not at all: a truncated page would invite the model to
+  // "update" it into something shorter. Pages that do not fit are listed by name and kept as they are.
+  const shownTopics: string[] = [];
+  if (existingTopics.length > 0) {
+    let topicRoom = Math.min(Math.floor(inputLimit / 4), Math.floor((inputLimit - used) / 2));
+    const hidden: string[] = [];
+    for (const [slug, body] of existingTopics) {
+      const red = redactSecrets(body);
+      const part = `--- Existing topic: ${slug} ---\n${neutralizeStructuralTags(red.content)}`;
+      if (cost(part) > topicRoom) {
+        hidden.push(slug);
+        continue;
+      }
+      recordRedacted(red.matched);
+      topicRoom -= cost(part);
+      used += cost(part);
+      parts.push(part);
+      shownTopics.push(slug);
+    }
+    if (hidden.length > 0) {
+      const part = truncate(`--- Other topics (not shown, kept as they are) ---\n${hidden.join(", ")}`, 600);
+      if (cost(part) <= topicRoom) {
+        used += cost(part);
+        parts.push(part);
+      }
     }
   }
 
@@ -347,6 +381,7 @@ export function buildConsolidationMessage(
     consumedTo,
     consumedPrefixHashes,
     hasModelContent,
+    ...(shownTopics.length > 0 ? { shownTopics } : {}),
     ...(redactedMatched.size > 0 ? { redactedMatched: [...redactedMatched] } : {}),
     ...(appendsTo !== undefined ? { appendsFrom, appendsTo, appendsHash, appendsPrefixHash } : {}),
     ...(partial ? { partial } : {}),
@@ -411,7 +446,6 @@ export function partitionConsolidatedTopics(markdown: string): {
 
   const topics: Record<string, string> = {};
   const inlineParts: string[] = [];
-  const topicIndexBullets: string[] = [];
   let inlineUsed = 0;
 
   sections.forEach((section, index) => {
@@ -430,23 +464,112 @@ export function partitionConsolidatedTopics(markdown: string): {
       slug = `${baseSlug}-${suffix++}`;
     }
     topics[slug] = section.raw;
-    const firstBullet = section.raw
-      .split(/\r?\n/)
-      .find((line) => line.trim() && !line.startsWith("#"))
-      ?.replace(/^[-*]\s*/, "")
-      .slice(0, 120);
-    topicIndexBullets.push(
-      `- **${section.heading}** (\`topics/${slug}.md\`)${firstBullet ? `: ${firstBullet}` : ""}`,
-    );
   });
 
-  if (topicIndexBullets.length > 0) {
-    inlineParts.push(`## Topic Index\nUse \`search_memory\` or \`get_memory\` with \`topic\` for detailed notes:\n${topicIndexBullets.join("\n")}`);
+  return { indexContent: withTopicIndex(inlineParts.join("\n\n"), topics), topics };
+}
+
+const TOPIC_INDEX_HEADING = "## Topic Index";
+
+function topicHeading(slug: string, body: string): string {
+  return /^#{1,3}\s+(.+?)\s*$/m.exec(body)?.[1] ?? slug;
+}
+
+/** Drop any `## Topic Index` section, which is always derived from the topic pages themselves. */
+export function withoutTopicIndex(markdown: string): string {
+  const kept: string[] = [];
+  let inside = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^#{1,2}\s+/.test(line)) inside = line.trim() === TOPIC_INDEX_HEADING;
+    if (!inside) kept.push(line);
   }
-  return {
-    indexContent: inlineParts.join("\n\n").trim(),
-    topics,
-  };
+  return kept.join("\n").trim();
+}
+
+/** The always-loaded document: inline knowledge followed by one line per topic page. */
+export function withTopicIndex(inline: string, topics: Readonly<Record<string, string>>): string {
+  const body = withoutTopicIndex(inline);
+  const slugs = Object.keys(topics);
+  if (slugs.length === 0) return body;
+  const bullets = slugs.map((slug) => {
+    const lead = topics[slug]!
+      .split(/\r?\n/)
+      .find((line) => line.trim() && !line.startsWith("#") && !line.startsWith("<!--"))
+      ?.replace(/^[-*]\s*/, "")
+      .slice(0, 120);
+    return `- **${topicHeading(slug, topics[slug]!)}** (\`topics/${slug}.md\`)${lead ? `: ${lead}` : ""}`;
+  });
+  const index = `${TOPIC_INDEX_HEADING}\nUse \`search_memory\` or \`get_memory\` with \`topic\` for detailed notes:\n${bullets.join("\n")}`;
+  return body ? `${body}\n\n${index}` : index;
+}
+
+/**
+ * Apply a consolidation response to the existing topic pages.
+ *
+ * Silence never deletes. The model sees a bounded selection of pages, so a page missing from its
+ * answer usually means it had nothing to add, or was never shown the page at all. Only a page it saw
+ * in full can be replaced or removed, and removal has to be asked for by name.
+ */
+export function mergeConsolidatedTopics(
+  response: string,
+  existing: Readonly<Record<string, string>>,
+  shown: readonly string[],
+): { indexContent: string; topics: Record<string, string>; deleted: string[] } {
+  const visible = new Set(shown);
+  const deleted = new Set<string>();
+  const byHeading = new Map(
+    Object.entries(existing).map(([slug, body]) => [topicHeading(slug, body).toLowerCase(), slug]),
+  );
+  const lines: string[] = [];
+  const source = withoutTopicIndex(response).split(/\r?\n/);
+  source.forEach((line, index) => {
+    const directive = /^<!--\s*delete-topic:\s*([a-zA-Z0-9._-]+)\s*-->$/i.exec(line.trim());
+    if (directive) {
+      const slug = directive[1]!.toLowerCase();
+      if (visible.has(slug) && slug in existing) deleted.add(slug);
+      return;
+    }
+    lines.push(line);
+    // A section that carries an existing page's heading is that page, even without its marker;
+    // otherwise the same knowledge would live both inline and in the page.
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    const slug = heading ? byHeading.get(heading[1]!.toLowerCase()) : undefined;
+    const next = source.slice(index + 1).find((candidate) => candidate.trim());
+    if (slug && !/^<!--\s*topic:/i.test(next?.trim() ?? "")) lines.push(`<!-- topic: ${slug} -->`);
+  });
+
+  const partitioned = partitionConsolidatedTopics(lines.join("\n"));
+  const topics: Record<string, string> = { ...existing };
+  for (const slug of deleted) delete topics[slug];
+  for (const [rawSlug, body] of Object.entries(partitioned.topics)) {
+    const slug = sanitizeTopicSlug(rawSlug);
+    deleted.delete(slug);
+    const previous = existing[slug];
+    topics[slug] =
+      previous === undefined || visible.has(slug)
+        ? body
+        : `${previous}\n\n${body.replace(/^#{1,3}\s+.*(?:\r?\n|$)/, "").trim()}`.trim();
+  }
+  return { indexContent: withTopicIndex(partitioned.indexContent, topics), topics, deleted: [...deleted].sort() };
+}
+
+/** Order pages so the ones this pass is most likely to touch are the ones that fit. */
+function rankTopicsFor(
+  topics: Readonly<Record<string, string>>,
+  incoming: string,
+  projectRoot?: string,
+): Array<[string, string]> {
+  const words = (text: string): Set<string> => new Set(text.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? []);
+  const wanted = words(incoming);
+  return Object.entries(topics)
+    .map(([slug, body]) => {
+      const own = words(body);
+      const overlap = [...own].filter((word) => wanted.has(word)).length / Math.max(1, Math.sqrt(own.size));
+      const drift = projectRoot && formatGroundingNotice(verifyMemoryGrounding(body, projectRoot)) ? 1_000 : 0;
+      return { slug, body, score: overlap + drift };
+    })
+    .sort((left, right) => right.score - left.score || left.slug.localeCompare(right.slug))
+    .map(({ slug, body }) => [slug, body]);
 }
 
 export type ConsolidationOutcome =
@@ -459,6 +582,7 @@ export type ConsolidationOutcome =
       status: "completed";
       charsWritten: number;
       topicsWritten: string[];
+      topicsDeleted?: string[];
       cleanedStems: string[];
       stalePathsDetected?: string[];
       redacted?: string[];
@@ -497,6 +621,7 @@ export async function consolidateMemory(options: {
   // Verify code grounding against the live workspace when available.
   const combinedCandidateText = [
     consolidated,
+    ...Object.values(snapshot.topics),
     appends.content,
     ...gate.notes.map((note) => note.content),
   ].join("\n\n");
@@ -505,7 +630,14 @@ export async function consolidateMemory(options: {
     : undefined;
   const groundingNotice = groundingReport ? formatGroundingNotice(groundingReport) : undefined;
 
-  const message = buildConsolidationMessage(gate.notes, consolidated, appends, groundingNotice, options.maxInputChars);
+  const rankedTopics = rankTopicsFor(
+    snapshot.topics,
+    [appends.content, ...gate.notes.map((note) => note.content)].join("\n"),
+    options.projectRoot,
+  );
+  const message = buildConsolidationMessage(
+    gate.notes, consolidated, appends, groundingNotice, options.maxInputChars, rankedTopics,
+  );
   if (!message) return { status: "skipped", reason: "no readable sessions" };
 
   if (message.hasModelContent === false) {
@@ -593,13 +725,14 @@ export async function consolidateMemory(options: {
     return { status: "failed", reason: "consolidation response had no markdown sections", ...(usage ? { usage } : {}) };
   }
 
-  const partitioned = partitionConsolidatedTopics(content);
+  const partitioned = mergeConsolidatedTopics(content, snapshot.topics, message.shownTopics ?? []);
 
   const committed = await options.store.commitConsolidation({
     now,
     epoch,
     memory: { content: partitioned.indexContent, expectedHash: baseHash, expectedRevision: snapshot.revision },
     topics: partitioned.topics,
+    expectedTopicsHash: snapshot.topicsHash,
     ...(message.appendsTo !== undefined
       ? {
           foldedAppendsThrough: message.appendsTo,
@@ -631,6 +764,7 @@ export async function consolidateMemory(options: {
     status: "completed",
     charsWritten: partitioned.indexContent.length,
     topicsWritten: Object.keys(partitioned.topics).sort(),
+    ...(partitioned.deleted.length > 0 ? { topicsDeleted: partitioned.deleted } : {}),
     cleanedStems: message.processedStems,
     ...(groundingReport && groundingReport.missingPaths.length > 0
       ? { stalePathsDetected: groundingReport.missingPaths }

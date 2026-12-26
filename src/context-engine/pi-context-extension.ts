@@ -36,6 +36,8 @@ export interface ProductContextExtensionOptions {
   sessionId?: string;
   contextWindow?: number;
   includeMemory?: boolean;
+  /** Carry a short digest of notes from recent sessions that consolidation has not folded in yet. */
+  includeRecentNotes?: boolean;
   /** Whether to include the "Recent observations" section from unconsolidated workspace observations. Default true when `observationStore` is supplied and `includeMemory !== false`. */
   includeRecentObservations?: boolean;
   /**
@@ -143,6 +145,48 @@ function buildCuratedMemoryCandidates(
   return candidates;
 }
 
+const MAX_RECENT_NOTES = 3;
+const MAX_RECENT_NOTES_CHARS = 2_400;
+const RECENT_NOTES_NOTICE =
+  "Notes from the latest sessions, not yet reviewed or merged into curated memory. Treat them as unverified leads; use search_memory for the full text.";
+
+/**
+ * Consolidation waits for several sessions and a day, so without this the session that starts right
+ * after a discovery is the one that cannot see it.
+ */
+async function readRecentNotes(
+  store: MemoryStore,
+  options: { sessionId?: string; projectId: string; workspaceRoot: string },
+): Promise<ContextCandidate[]> {
+  const own = options.sessionId ? store.sessionStem(options.sessionId) : undefined;
+  const notes = (await store.listSessionNotes())
+    .filter((note) => note.stem !== own)
+    .reverse()
+    .slice(0, MAX_RECENT_NOTES);
+  if (notes.length === 0) return [];
+  const share = Math.floor(MAX_RECENT_NOTES_CHARS / notes.length);
+  const content = notes
+    .map((note) => {
+      const body = note.content.trim();
+      const text = body.length > share ? `${body.slice(0, body.lastIndexOf("\n", share) > 0 ? body.lastIndexOf("\n", share) : share)}\n(more in search_memory)` : body;
+      return `### ${new Date(note.mtimeMs).toISOString().slice(0, 10)}\n${text}`;
+    })
+    .join("\n\n");
+  return [
+    createContextCandidate({
+      id: "memory:recent-notes",
+      sourceType: "memory",
+      sourceLocation: store.sessionsDir,
+      content,
+      projectId: options.projectId,
+      section: "Recent observations",
+      collectedAt: new Date(notes[0]!.mtimeMs).toISOString(),
+      groundingWarning: formatGroundingNotice(verifyMemoryGrounding(content, options.workspaceRoot)),
+      sectionNotice: RECENT_NOTES_NOTICE,
+    }),
+  ];
+}
+
 function buildRecentObservationsCandidates(options: {
   observations: readonly StoredWorkspaceObservation[];
   observationsFile: string;
@@ -204,6 +248,8 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     let memories: ContextCandidate[] = [];
     let recentObservations: ContextCandidate[] = [];
     let latestRecentSnapshot: RecentObservationsRenderResult | undefined;
+    // Notes from parallel sessions keep arriving; reading them once per context keeps the prompt prefix cacheable.
+    let recentNotes: { epoch: number | undefined; candidates: ContextCandidate[] } | undefined;
     let loaded = false;
     let failedClosedOnInput = false;
     let cachedEnvelopeMessage: { role: "user"; content: string; timestamp: number } | undefined;
@@ -226,6 +272,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
       frozenGlobalDoc = undefined;
       frozenWorkspaceDoc = undefined;
       frozenActiveObservations = undefined;
+      recentNotes = undefined;
       loaded = false;
       failedClosedOnInput = false;
     };
@@ -333,7 +380,19 @@ export function createProductContextExtension(options: ProductContextExtensionOp
           recentObservations = recent.candidates;
           latestRecentSnapshot = recent.snapshot;
         } else {
-          recentObservations = [];
+          if (options.includeRecentNotes && options.includeMemory !== false && options.memoryStore) {
+            if (!recentNotes || !isCurrentMemoryEpoch(recentNotes.epoch, currentWorkspaceEpoch)) {
+              recentNotes = {
+                epoch: currentWorkspaceEpoch,
+                candidates: await readRecentNotes(options.memoryStore, {
+                  sessionId: options.sessionId,
+                  projectId: options.projectId,
+                  workspaceRoot,
+                }),
+              };
+            }
+          }
+          recentObservations = recentNotes?.candidates ?? [];
           latestRecentSnapshot = undefined;
           frozenActiveObservations = undefined;
         }
@@ -348,6 +407,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
           const wsChanged = !isCurrentMemoryEpoch(currentWorkspaceEpoch, afterWsEpoch);
           const globalChanged = !isCurrentMemoryEpoch(currentGlobalEpoch, afterGlobalEpoch);
           if (wsChanged || globalChanged) {
+            if (wsChanged) recentNotes = undefined;
             if (wsChanged) invalidateScopeSnapshot("workspace");
             if (globalChanged) invalidateScopeSnapshot("global");
             continue;

@@ -5,6 +5,7 @@ import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-codi
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
 import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import { verifyMemoryGrounding } from "../memory/grounding.js";
+import type { DreamOutcome } from "../memory/dream.js";
 import type { MemoryScope, MemoryStore } from "../memory/memory-store.js";
 import { WorkspaceObservationStore } from "../memory/observation-store.js";
 import { redactSecrets } from "../memory/redaction.js";
@@ -36,6 +37,9 @@ export interface ProductExtensionOptions {
   ledgerMode?: boolean;
   startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
   onTrustChanged?: () => Promise<void> | void;
+  /** Runs a dreaming pass now; absent when no memory model is available. */
+  dream?: (preview: boolean) => Promise<DreamOutcome>;
+  onMemoryChanged?: () => Promise<void> | void;
   onMemoryForget?: (scope: MemoryScope, ctx: ExtensionContext) => Promise<void> | void;
   onModelSelect?: (model: Model<Api> | undefined) => Promise<void> | void;
   onSessionShutdown?: (reason?: string) => Promise<void>;
@@ -59,6 +63,19 @@ function packetSummary(state: ProductUiState): string {
     ...(packet.excluded.length
       ? packet.excluded.map((item) => `- ${item.id} <- ${item.sourceLocation}: ${item.reason}`)
       : ["(none)"]),
+  ].join("\n");
+}
+
+function describeDream(outcome: DreamOutcome, preview: boolean): string {
+  if ("reason" in outcome) return `Dreaming ${outcome.status}: ${outcome.reason}`;
+  return [
+    outcome.status === "unchanged"
+      ? `Reviewed ${outcome.sessionsReviewed} session(s); memory needs no change.`
+      : `Reviewed ${outcome.sessionsReviewed} session(s) in ${outcome.rounds} round(s)${preview ? " (preview, nothing saved)" : ""}.`,
+    ...outcome.applied.map((edit) => `+ ${edit}`),
+    ...outcome.rejected.map((item) => `- rejected ${item.edit}: ${item.reason}`),
+    ...outcome.links.map((link) => `~ link [[${link.from}]] in ${link.page || "overview"} -> ${link.to ?? "plain text"}`),
+    `Cost: $${outcome.usage.cost.toFixed(4)} (${outcome.usage.modelCalls} calls)`,
   ].join("\n");
 }
 
@@ -297,6 +314,14 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
                 : options.ledgerMode
                   ? "Cleared workspace memory, including consolidated knowledge, topic files, search index, observations, pending files, and session notes."
                   : "Cleared workspace memory, including consolidated knowledge, topic files, search index, and pending session notes.";
+          } else if (action === "dream") {
+            if (!options.dream) throw new Error("Dreaming needs a memory model; configure one or pass --memory-model.");
+            const preview = rest[0] === "preview";
+            ctx.ui.notify("Reviewing past sessions; this makes several memory-model calls...", "info");
+            const outcome = await options.dream(preview);
+            // The new pages become visible from the next request.
+            if (!preview && outcome.status === "completed") await options.onMemoryChanged?.();
+            output = describeDream(outcome, preview);
           } else if (action === "export") {
             await mkdir(options.exportsDirectory, { recursive: true, mode: 0o700 });
             const file = path.join(options.exportsDirectory, `memory-${Date.now()}.md`);
@@ -317,8 +342,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
           } else {
             throw new Error(
               options.ledgerMode
-                ? "Usage: /memory [show [global|workspace]|topics|grounding|sessions|quarantined|retry [id]|path|forget [global|workspace]|export]"
-                : "Usage: /memory [show [global|workspace]|topics|grounding|sessions|path|forget [global|workspace]|export]",
+                ? "Usage: /memory [show [global|workspace]|topics|grounding|sessions|dream [preview]|quarantined|retry [id]|path|forget [global|workspace]|export]"
+                : "Usage: /memory [show [global|workspace]|topics|grounding|sessions|dream [preview]|path|forget [global|workspace]|export]",
             );
           }
           await record({ category: "memory", type: `memory_${action}` });

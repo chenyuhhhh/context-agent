@@ -34,7 +34,8 @@ Options:
       --thinking LEVEL   Set main thinking level
       --memory-model SPEC
                          Select the memory model (<provider>/<modelId>[:thinking], omit :thinking for product defaults)
-      --memory-mode MODE Cross-session memory mode: legacy-flush (default) or ledger
+      --memory-mode MODE Cross-session memory mode: legacy-flush (default), ledger, or dream
+                         (dream: search past sessions, take notes, and review memory in the background)
       --no-compaction-ledger
                          Disable in-session compaction ledger v2 + recall_output (default: on)
       --compaction-ledger
@@ -145,8 +146,8 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       index += 1;
     } else if (arg === "--memory-mode") {
       const memoryMode = args[index + 1];
-      if (memoryMode !== "legacy-flush" && memoryMode !== "ledger") {
-        throw new Error("--memory-mode requires legacy-flush or ledger");
+      if (memoryMode !== "legacy-flush" && memoryMode !== "ledger" && memoryMode !== "dream") {
+        throw new Error("--memory-mode requires legacy-flush, ledger, or dream");
       }
       options.memoryMode = memoryMode;
       index += 1;
