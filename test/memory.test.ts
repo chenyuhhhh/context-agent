@@ -2,6 +2,9 @@ import { mkdir, mkdtemp, open, readFile, rm, utimes, writeFile } from "node:fs/p
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { createRecallOutputTool } from "../src/context-engine/compaction/output-recall.js";
 import { gatherContext } from "../src/context-engine/gather.js";
 import { ContextPacketBuilder, createContextCandidate } from "../src/context-engine/context-packet.js";
 import { SessionArchiveIndex } from "../src/memory/archive-index.js";
@@ -79,6 +82,10 @@ describe("Markdown-backed memory", () => {
     if (truncated.status === "accepted") {
       expect([...truncated.content]).toHaveLength(DEFAULT_FLUSH_CONFIG.maxFlushWriteChars);
     }
+  });
+
+  it("defaults compactionTimeoutMs to 30_000ms to bound sequential flush + ledger compaction latency", () => {
+    expect(DEFAULT_FLUSH_CONFIG.compactionTimeoutMs).toBe(30_000);
   });
 
   it("flushes early once context nears Pi's compaction threshold", () => {
@@ -189,17 +196,21 @@ describe("Flush extension", () => {
     const handlers: Handlers = {};
     createFlushExtension({ store, runner: runner as never, sessionId: "s1" })(fakePi(handlers) as never);
 
+    // Empty compaction span produces zero calls.
+    await handlers.session_before_compact?.({
+      preparation: { messagesToSummarize: [], turnPrefixMessages: [] }, signal: undefined,
+    });
+    expect(calls).toBe(0);
+
     const compact = () => handlers.session_before_compact?.({
       preparation: { messagesToSummarize: [message("work")], turnPrefixMessages: [] }, signal: undefined,
     });
 
-    await compact();
-    expect(calls).toBe(0);
-
-    handlers.input?.({ text: "go" });
+    // Unflushed history in messagesToSummarize (e.g. resumed session) is flushed once...
     await compact();
     expect(calls).toBe(1);
 
+    // ...and repeating compaction with the same already-flushed messages does not re-call the model.
     await compact();
     expect(calls).toBe(1);
   });
@@ -343,6 +354,34 @@ describe("Secret redaction", () => {
   it("leaves ordinary technical prose untouched", () => {
     const text = "Run npm run verify; the qemu tests fail under WSL2 because KVM is unavailable.";
     expect(redactSecrets(text)).toEqual({ content: text, matched: [] });
+  });
+
+  it("M3: does not false-positive on token-count/tokenizer config while catching real secret assignments", () => {
+    for (const benign of [
+      "keepRecentTokens: 20000",
+      "max_tokens=4096",
+      "tokenizer: unicode61",
+      "compaction settings: keepRecentTokens: 20000, max_tokens=4096, tokenizer: unicode61",
+    ]) {
+      expect(redactSecrets(benign), benign).toEqual({ content: benign, matched: [] });
+    }
+
+    for (const secret of [
+      "token=abc123secretvalue",
+      "auth_token: \"my-real-token-99\"",
+      "accessToken='tok_live_xyz'",
+      "SECRET_TOKEN=leaked-value",
+      "OPENAI_API_KEY=super-secret-value",
+      "api_key: \"key_12345\"",
+      "password: \"hunter2\"",
+      "db_passwd=s3cr3t!",
+      "private_key=abc123",
+      "credential=my-cred-val",
+    ]) {
+      const res = redactSecrets(secret);
+      expect(res.matched, secret).toContain("secret_assignment");
+      expect(res.content, secret).toContain("[redacted]");
+    }
   });
 
   it("keeps secrets out of stored memory even when the model echoes one", async () => {
@@ -508,7 +547,7 @@ describe("Flush lifecycle", () => {
     const store = new MemoryStore(root, "/project");
     await store.ensureScaffold();
     const statuses: string[] = [];
-    const runner = { complete: async () => { throw new Error("Memory model call timed out after 60000ms"); } };
+    const runner = { complete: async () => { throw new Error("Memory model call timed out after 30000ms"); } };
 
     const handlers: Handlers = {};
     createFlushExtension({ store, runner: runner as never, sessionId: "s1", onFlush: (e) => statuses.push(e.status) })(
@@ -576,7 +615,7 @@ describe("Cross-session recall", () => {
         }));
       }
       const packet = new ContextPacketBuilder().build({
-        projectId, taskId: "task-1", role: "orchestrator", query, candidates,
+        projectId, taskId: "task-1", role: "orchestrator", candidates,
         budget: { contextWindow: 128_000 },
       });
       return packet.rendered;
@@ -1723,5 +1762,597 @@ describe("Append range identity", () => {
     expect(await store.readConsumed(stem)).toBe(0);
     await writeFile(path.join(store.sessionsDir, `${stem}.md`), "## Totally different now\n");
     expect(await store.readConsumed(stem)).toBe(0);
+  });
+});
+
+describe("Invariant 8: Secret redaction table (>= 40 cases)", () => {
+  const mustRedactCases: Array<{ label: string; input: string; secretFragment: string }> = [
+    // Core cases required by Invariant 8
+    { label: "api_token=", input: "api_token=tok_live_9876543210", secretFragment: "tok_live_9876543210" },
+    { label: "TOKENS=abc123", input: "TOKENS=abc123", secretFragment: "abc123" },
+    { label: "API_TOKENS=", input: "API_TOKENS=xyz987654", secretFragment: "xyz987654" },
+    { label: "apitoken=", input: "apitoken=secretval123", secretFragment: "secretval123" },
+    { label: "authtoken=", input: "authtoken=authval999", secretFragment: "authval999" },
+    { label: "accesstoken=", input: "accesstoken=accval888", secretFragment: "accval888" },
+    { label: "token1=", input: "token1=numberedtok777", secretFragment: "numberedtok777" },
+    { label: "auth-token:", input: "auth-token: dashedtok555", secretFragment: "dashedtok555" },
+    { label: 'token = "..."', input: 'token = "quoted_secret_val_42"', secretFragment: "quoted_secret_val_42" },
+    { label: 'JSON "token": "..."', input: '{"token": "json_tok_val_111"}', secretFragment: "json_tok_val_111" },
+    { label: 'JSON "api_key": "..."', input: '{"api_key": "json_key_val_222"}', secretFragment: "json_key_val_222" },
+    { label: 'JSON "password": "..."', input: '{"password": "json_pw_val_333"}', secretFragment: "json_pw_val_333" },
+    { label: "numeric secret under cache_token=", input: "cache_token=847291038472", secretFragment: "847291038472" },
+    // Additional secret assignment & credential forms
+    { label: "refresh_token=", input: "refresh_token=ref_abc123def456", secretFragment: "ref_abc123def456" },
+    { label: "session_token:", input: "session_token: sess_tok_918273", secretFragment: "sess_tok_918273" },
+    { label: "CSRF_TOKEN=", input: "CSRF_TOKEN=998877665544", secretFragment: "998877665544" },
+    { label: "client_secret=", input: "client_secret=cs_prod_secret99", secretFragment: "cs_prod_secret99" },
+    { label: 'JSON "access_token"', input: '{"access_token":"at_9988776655"}', secretFragment: "at_9988776655" },
+    { label: "bearer header", input: "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", secretFragment: "eyJhbGciOiJIUzI1NiJ9" },
+    { label: "OpenAI sk- key", input: "key is sk-abcdefghijklmnopqrstuvwxyz123456", secretFragment: "sk-abcdefghijklmnopqrstuvwxyz123456" },
+    { label: "GitHub ghp_ token", input: "ghp_1234567890abcdefghijklmnopqrstuvwxyz", secretFragment: "ghp_1234567890abcdefghijklmnopqrstuvwxyz" },
+    { label: "AWS access key", input: "AKIAIOSFODNN7EXAMPLE", secretFragment: "AKIAIOSFODNN7EXAMPLE" },
+    { label: "URL credentials", input: "postgres://admin:supersecretpw@db.internal:5432/app", secretFragment: "supersecretpw" },
+    { label: "PEM private key", input: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----", secretFragment: "MIIEvQIBADANBgkqhkiG9w0BAQE" },
+    { label: "db_passwd=", input: "db_passwd=hunter2_prod", secretFragment: "hunter2_prod" },
+    { label: "signing_key:", input: "signing_key: sign_secret_8811", secretFragment: "sign_secret_8811" },
+    { label: "webhook_secret=", input: "webhook_secret=whsec_99223344", secretFragment: "whsec_99223344" },
+    { label: "single-quoted token", input: "token='single_quoted_sec99'", secretFragment: "single_quoted_sec99" },
+    // Finding 15: Authorization and Proxy-Authorization in any quoting, JSON strings, tool-call arguments
+    {
+      label: 'JSON "Authorization": "Bearer ..."',
+      input: '{"Authorization": "Bearer supersecrettoken123456"}',
+      secretFragment: "supersecrettoken123456",
+    },
+    {
+      label: 'tool-arg authorization="Bearer ..."',
+      input: 'authorization="Bearer supersecrettoken123456"',
+      secretFragment: "supersecrettoken123456",
+    },
+    {
+      label: "single-quoted Authorization",
+      input: "Authorization='Basic dXNlcjpwYXNzMTIz'",
+      secretFragment: "dXNlcjpwYXNzMTIz",
+    },
+    {
+      label: "Proxy-Authorization header plain",
+      input: "Proxy-Authorization: Basic cHJveHl1c2VyOnByb3h5cGFzcw==",
+      secretFragment: "cHJveHl1c2VyOnByb3h5cGFzcw==",
+    },
+    {
+      label: 'JSON "Proxy-Authorization": "Bearer ..."',
+      input: '{"Proxy-Authorization": "Bearer proxytok_88776655"}',
+      secretFragment: "proxytok_88776655",
+    },
+    {
+      label: "escaped JSON string Authorization inside tool args",
+      input: 'headers="{\\"Authorization\\": \\"Bearer escaped_bearer_tok_42\\"}"',
+      secretFragment: "escaped_bearer_tok_42",
+    },
+    {
+      label: "escaped JSON string Proxy-Authorization",
+      input: 'payload="{\\"Proxy-Authorization\\":\\"Token proxy_esc_9988\\"}"',
+      secretFragment: "proxy_esc_9988",
+    },
+    {
+      label: "JSON raw Authorization value without scheme",
+      input: '{"Authorization": "raw_auth_header_secret_77"}',
+      secretFragment: "raw_auth_header_secret_77",
+    },
+    // Finding 15: nested JSON objects and arrays under secret-like keys
+    {
+      label: 'nested object under password=',
+      input: 'password={"value":"my_super_secret"}',
+      secretFragment: "my_super_secret",
+    },
+    {
+      label: 'nested array under secret=',
+      input: 'secret=["my_secret_1","my_secret_2"]',
+      secretFragment: "my_secret_1",
+    },
+    {
+      label: 'nested array second element under secret=',
+      input: 'secret=["my_secret_1","my_secret_2"]',
+      secretFragment: "my_secret_2",
+    },
+    {
+      label: "deeply nested JSON object under credentials",
+      input: '{"credentials": {"nested": {"inner": "deep_cred_val_99"}, "arr": ["arr_sec_1"]}}',
+      secretFragment: "deep_cred_val_99",
+    },
+    {
+      label: "nested object inside array under api_key",
+      input: 'api_key=[{"primary": "nested_key_abc123"}]',
+      secretFragment: "nested_key_abc123",
+    },
+    // Finding 15: escaped quotes inside quoted values
+    {
+      label: 'escaped double quotes in password="..."',
+      input: 'password="part1\\"part2_leaked"',
+      secretFragment: "part2_leaked",
+    },
+    {
+      label: "escaped single quotes in secret='...'",
+      input: "secret='first\\'second_leaked_val'",
+      secretFragment: "second_leaked_val",
+    },
+    {
+      label: "escaped backslash before quote inside JSON token",
+      input: '{"token": "before\\\\\\"after_escaped_quote_99"}',
+      secretFragment: "after_escaped_quote_99",
+    },
+    // Finding 15: provider token prefixes & fixed Google/Anthropic rules
+    {
+      label: "Anthropic sk-ant- key",
+      input: "key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+      secretFragment: "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+    },
+    {
+      label: "GitHub fine-grained github_pat_",
+      input: "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz0123456789",
+      secretFragment: "github_pat_11ABCDEFG0123456789",
+    },
+    {
+      label: "Stripe live secret key sk_live_",
+      // Joined at run time: GitHub's push protection takes the full string for a real key.
+      input: ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUvWxYz012345"].join("_"),
+      secretFragment: "51AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    },
+    {
+      label: "Stripe restricted key rk_live_",
+      // Joined at run time: GitHub's push protection takes the full string for a real key.
+      input: ["rk", "live", "51AbCdEfGhIjKlMnOpQrStUvWxYz012345"].join("_"),
+      secretFragment: "51AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    },
+    {
+      label: "Google API key ending in hyphen",
+      input: "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz012345-",
+      secretFragment: "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz012345-",
+    },
+    {
+      label: "GitLab glpat- token",
+      input: "glpat-AbCdEfGhIjKlMnOpQrSt",
+      secretFragment: "glpat-AbCdEfGhIjKlMnOpQrSt",
+    },
+    {
+      label: "npm_ token",
+      input: "npm_1234567890abcdefghijklmnop",
+      secretFragment: "npm_1234567890abcdefghijklmnop",
+    },
+    {
+      label: "HuggingFace hf_ token",
+      input: "hf_AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+      secretFragment: "hf_AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+    },
+    {
+      label: "URL HTTPS token without colon",
+      input: "https://ghp_tok123@github.com/org/private-repo.git",
+      secretFragment: "ghp_tok123",
+    },
+    {
+      label: "URL credentials with colon in password",
+      input: "postgres://u:a:b:secretpw@db.internal:5432/app",
+      secretFragment: "a:b:secretpw",
+    },
+    {
+      label: "dot-separated api.key=",
+      input: "api.key=dot_sep_secret_value_99",
+      secretFragment: "dot_sep_secret_value_99",
+    },
+    {
+      label: "space-separated CLI --password flag",
+      input: "mysql -u root --password supersecret999 appdb",
+      secretFragment: "supersecret999",
+    },
+    {
+      label: "space-separated CLI --token quoted flag",
+      input: 'curl --token "cli_tok_secret_77" https://api.example.com',
+      secretFragment: "cli_tok_secret_77",
+    },
+    {
+      label: "space-separated CLI --api-key flag",
+      input: "tool --api-key cli_apikey_8899 --verbose",
+      secretFragment: "cli_apikey_8899",
+    },
+    // Finding 15: PGP and SSH2 private key blocks, including truncated ones
+    {
+      label: "PGP private key block (complete)",
+      input:
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBFSecretPgpBody1234567890==\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----",
+      secretFragment: "lQOYBFSecretPgpBody1234567890",
+    },
+    {
+      label: "PGP private key block (truncated without END)",
+      input:
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBFTruncatedPgpBody99887766",
+      secretFragment: "lQOYBFTruncatedPgpBody99887766",
+    },
+    {
+      label: "SSH2 encrypted private key (5-dash complete)",
+      input:
+        "-----BEGIN SSH2 ENCRYPTED PRIVATE KEY-----\nSubject: deploy\nP2/56wAAASecretSsh2Body554433\n-----END SSH2 ENCRYPTED PRIVATE KEY-----",
+      secretFragment: "SecretSsh2Body554433",
+    },
+    {
+      label: "SSH2 encrypted private key (4-dash RFC 4716 truncated)",
+      input:
+        "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nSubject: deploy\nComment: \"2048-bit rsa\"\nP2/56wAAATruncatedSsh2Body112233",
+      secretFragment: "TruncatedSsh2Body112233",
+    },
+    {
+      label: "RSA PEM private key (truncated without END)",
+      input:
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwTruncatedPemBody",
+      secretFragment: "TruncatedPemBody",
+    },
+    // Review 4 Finding 15 neighbours: unclosed quotes, unbalanced JSON, multiline quotes, @ in URL password, curl -u, mysql -p, Cookie
+    {
+      label: "unclosed double-quoted password with spaces",
+      input: 'password="super secret password with spaces',
+      secretFragment: "password with spaces",
+    },
+    {
+      label: "unclosed single-quoted secret with spaces",
+      input: "secret='unclosed single secret value here",
+      secretFragment: "secret value here",
+    },
+    {
+      label: "unclosed escaped-quoted Authorization header",
+      input: 'headers="{\\"Authorization\\": \\"Bearer unclosed_escaped_tok_99',
+      secretFragment: "unclosed_escaped_tok_99",
+    },
+    {
+      label: "unbalanced truncated JSON object under password",
+      input: 'password={"nested":"super_secret_leaked_123"',
+      secretFragment: "super_secret_leaked_123",
+    },
+    {
+      label: "unbalanced truncated JSON array under secret",
+      input: 'secret=["first_val","second_unbalanced_leaked_456',
+      secretFragment: "second_unbalanced_leaked_456",
+    },
+    {
+      label: "multiline double-quoted secret",
+      input: 'secret="line1\nline2_leaked_secret"',
+      secretFragment: "line2_leaked_secret",
+    },
+    {
+      label: "multiline single-quoted password",
+      input: "password='first_line\nsecond_line_pw_777'",
+      secretFragment: "second_line_pw_777",
+    },
+    {
+      label: "URL password containing @ and colons",
+      input: "postgres://admin:p@ss:word:123@db.internal:5432/app",
+      secretFragment: "ss:word:123@",
+    },
+    {
+      label: "URL password containing multiple @ symbols",
+      input: "redis://user:a@b@c@cache.internal:6379/0",
+      secretFragment: "b@c@",
+    },
+    {
+      label: "curl -u user:pass",
+      input: "curl -u admin:curl_super_pass_42 https://api.example.com/v1",
+      secretFragment: "curl_super_pass_42",
+    },
+    {
+      label: "curl --user quoted user:pass",
+      input: 'curl --user "admin:quoted curl pass 99" https://api.example.com/v1',
+      secretFragment: "quoted curl pass 99",
+    },
+    {
+      label: "curl --user=user:pass",
+      input: "curl --user=admin:eq_curl_pass_77 https://api.example.com/v1",
+      secretFragment: "eq_curl_pass_77",
+    },
+    {
+      label: "mysql -pPass attached password",
+      input: "mysql -u root -pMysqlSecretPass99 appdb",
+      secretFragment: "MysqlSecretPass99",
+    },
+    {
+      label: "mysqldump -p quoted password",
+      input: 'mysqldump -h 127.0.0.1 -u admin -p"Dump Pass 88" prod',
+      secretFragment: "Dump Pass 88",
+    },
+    {
+      label: "Cookie header plain",
+      input: "Cookie: session_id=cook_secret_abc123; theme=dark",
+      secretFragment: "cook_secret_abc123",
+    },
+    {
+      label: "Set-Cookie header plain",
+      input: "Set-Cookie: auth_sid=setcook_secret_9876; HttpOnly; Secure",
+      secretFragment: "setcook_secret_9876",
+    },
+    {
+      label: "curl -H Cookie header",
+      input: "curl -H 'Cookie: session_id=header_cookie_555' https://api.example.com",
+      secretFragment: "header_cookie_555",
+    },
+    {
+      label: "JSON Cookie header",
+      input: '{"Cookie": "session_id=json_cookie_444"}',
+      secretFragment: "json_cookie_444",
+    },
+    // Review 5 Finding 16 neighbours: unclosed CLI flag quotes, attached curl -u, curl --cookie / cookie=,
+    // multiline unbalanced JSON with key on line 1, multiline quoted secret with blank line, URL password with comma.
+    {
+      label: "unclosed double-quoted CLI --password flag",
+      input: 'tool --password "unclosed super secret with spaces',
+      secretFragment: "super secret with spaces",
+    },
+    {
+      label: "unclosed single-quoted CLI --token flag",
+      input: "tool --token 'unclosed single cli tok 991",
+      secretFragment: "cli tok 991",
+    },
+    {
+      label: "curl attached -uuser:pass without space",
+      input: "curl -uadmin:supersecretpass99 https://api.example.com/v1",
+      secretFragment: "supersecretpass99",
+    },
+    {
+      label: "curl attached -u quoted user:pass",
+      input: 'curl -u"admin:attached quoted pass 42" https://api.example.com/v1',
+      secretFragment: "attached quoted pass 42",
+    },
+    {
+      label: "curl --cookie double-quoted",
+      input: 'curl --cookie "session_id=curl_cookie_secret_771" https://api.example.com',
+      secretFragment: "curl_cookie_secret_771",
+    },
+    {
+      label: "curl --cookie unclosed quote",
+      input: 'curl --cookie "session_id=curl_unclosed_cookie_882',
+      secretFragment: "curl_unclosed_cookie_882",
+    },
+    {
+      label: "curl --cookie= assignment form",
+      input: "curl --cookie=session_id=curl_eq_cookie_331 https://api.example.com",
+      secretFragment: "curl_eq_cookie_331",
+    },
+    {
+      label: "curl -b inline cookie pair",
+      input: 'curl -b "session_id=curl_dashb_cookie_554" https://api.example.com',
+      secretFragment: "curl_dashb_cookie_554",
+    },
+    {
+      label: "cookie= key-value assignment",
+      input: 'cookie="session_id=assign_cookie_663; theme=dark"',
+      secretFragment: "assign_cookie_663",
+    },
+    {
+      label: "multiline unbalanced JSON with key on line 1",
+      input: 'password={"nested":\n  "value": "MULTILINE_UNBALANCED_LEAK_919"',
+      secretFragment: "MULTILINE_UNBALANCED_LEAK_919",
+    },
+    {
+      label: "multiline quoted secret containing blank line",
+      input: 'secret="line1\n\nline3_blank_quote_leak_525"',
+      secretFragment: "line3_blank_quote_leak_525",
+    },
+    {
+      label: "URL password containing comma",
+      input: "postgres://admin:p,ass_secret_comma_747@db.internal:5432/app",
+      secretFragment: "p,ass_secret_comma_747",
+    },
+    // Review 6a H4: empty-username URLs, secret key with `<auth-scheme> <token>`, `--flag=value`, comma-bearing unquoted values
+    {
+      label: "empty-username redis URL credentials",
+      input: "REDIS_URL=redis://:MyRedisSecret99@cache.internal:6379/0",
+      secretFragment: "MyRedisSecret99",
+    },
+    {
+      label: "empty-username postgres URL credentials",
+      input: "postgres://:PgEmptyUserPass42@db.internal:5432/app",
+      secretFragment: "PgEmptyUserPass42",
+    },
+    {
+      label: "empty-username amqps URL credentials with comma",
+      input: "amqps://:AmqpSecret,Pass@broker.internal:5671/vhost",
+      secretFragment: "AmqpSecret,Pass",
+    },
+    {
+      label: "empty-username mongodb URL credentials with @ and :",
+      input: "mongodb://:p@ss:word99@mongo.internal:27017/db",
+      secretFragment: "p@ss:word99",
+    },
+    {
+      label: "secret-named key with Bearer auth scheme",
+      input: "access_token: Bearer OpaqueBearerSecret88",
+      secretFragment: "OpaqueBearerSecret88",
+    },
+    {
+      label: "secret-named key with Basic auth scheme",
+      input: "api_key: Basic dXNlcjpwYXNzOTk=",
+      secretFragment: "dXNlcjpwYXNzOTk=",
+    },
+    {
+      label: "secret-named key with Token auth scheme and equals",
+      input: "auth_token=Token secret_tok_555",
+      secretFragment: "secret_tok_555",
+    },
+    {
+      label: "secret-named key with Bearer auth scheme and comma in token",
+      input: "access_token: Bearer tokPart1,tokPart2Secret",
+      secretFragment: "tokPart2Secret",
+    },
+    {
+      label: "CLI --password=value with comma",
+      input: "cli --password=firstFlag,flagTailSecret66 --verbose",
+      secretFragment: "flagTailSecret66",
+    },
+    {
+      label: "CLI --token=value",
+      input: "cli --token=cli_eq_token_4433 --json",
+      secretFragment: "cli_eq_token_4433",
+    },
+    {
+      label: "CLI --api-key=value with comma",
+      input: "cli --api-key=partA,partB_secret_99 --dry-run",
+      secretFragment: "partB_secret_99",
+    },
+    {
+      label: "CLI --client-secret=quoted value",
+      input: 'cli --client-secret="quoted eq secret 77" run',
+      secretFragment: "quoted eq secret 77",
+    },
+    {
+      label: "CLI --password=value starting with dash",
+      input: "cli --password=-dashStartSecret88 --verbose",
+      secretFragment: "-dashStartSecret88",
+    },
+    {
+      label: "unquoted DATABASE_PASSWORD with comma",
+      input: "DATABASE_PASSWORD=firstHalf,secondHalfSecret77",
+      secretFragment: "secondHalfSecret77",
+    },
+    {
+      label: "unquoted API_KEY with comma",
+      input: "API_KEY=alphaPart,betaSecret44",
+      secretFragment: "betaSecret44",
+    },
+    {
+      label: "unquoted SECRET_KEY with multiple commas",
+      input: "SECRET_KEY=a,b,c_secret_88",
+      secretFragment: "c_secret_88",
+    },
+  ];
+
+  const mustNotRedactCases: Array<{ label: string; input: string }> = [
+    // Core cases required by Invariant 8
+    { label: "keepRecentTokens: 20000", input: "keepRecentTokens: 20000" },
+    { label: "max_tokens=4096", input: "max_tokens=4096" },
+    { label: "tokenizer: unicode61", input: "tokenizer: unicode61" },
+    { label: "maxTokens: 1500", input: "maxTokens: 1500" },
+    { label: "token_limit=4096", input: "token_limit=4096" },
+    { label: "input_tokens: 123", input: "input_tokens: 123" },
+    // Additional benign token metrics / configuration / prose
+    { label: "output_tokens: 456", input: "output_tokens: 456" },
+    { label: "total_tokens=9876", input: "total_tokens=9876" },
+    { label: "cache_read_tokens: 3200", input: "cache_read_tokens: 3200" },
+    { label: "cache_write_tokens: 128", input: "cache_write_tokens: 128" },
+    { label: "reserveTokens: 16000", input: "reserveTokens: 16000" },
+    { label: "token_budget=800", input: "token_budget=800" },
+    { label: "token_count: 42", input: "token_count: 42" },
+    { label: "token_estimate=512", input: "token_estimate=512" },
+    { label: "min_tokens=100", input: "min_tokens=100" },
+    { label: "prompt_tokens: 2048", input: "prompt_tokens: 2048" },
+    { label: "completion_tokens: 512", input: "completion_tokens: 512" },
+    { label: "cached_tokens=1024", input: "cached_tokens=1024" },
+    { label: "JSON max_tokens", input: '{"max_tokens": 4096, "input_tokens": 123}' },
+    { label: "compact JSON max_tokens", input: '{"max_tokens":4096,"input_tokens":123}' },
+    { label: "tokenization='bpe'", input: "tokenization=bpe" },
+    { label: "SSH git URL without password", input: "ssh://git@github.com/org/repo.git" },
+    { label: "CLI benign flags", input: "python3 tools/verify.py --strict-schema --max-tokens 4096" },
+    { label: "CLI flag --password followed by another flag", input: "tool --password --help" },
+    { label: "mysql interactive -p with space (database name)", input: "mysql -u root -p appdb" },
+    { label: "mkdir -p path", input: "mkdir -p dist/out/nested" },
+    { label: "docker -p port mapping", input: "docker run -p 8080:80 nginx" },
+    { label: "benign prose Cookie: required", input: "Cookie: required for session affinity" },
+    { label: "curl --cookie jar filename without equals", input: "curl --cookie cookies.txt https://example.com" },
+    { label: "git checkout -b branch name", input: "git checkout -b feature/my-branch" },
+    { label: "URL without credentials plus email later", input: "https://example.com:8080/docs contact alice@example.com" },
+    // Review 6a H4 nearby non-secrets
+    { label: "normal redis URL with port", input: "redis://cache.internal:6379/0" },
+    { label: "normal http URL with port", input: "http://localhost:8080/api/v1" },
+    { label: "normal postgres URL with port", input: "postgres://db.internal:5432/app" },
+    { label: "benign CLI --timeout=30", input: "cli --timeout=30 --retries=3" },
+    { label: "benign CLI --max-tokens=4096", input: "cli --max-tokens=4096 --output=json" },
+    { label: "benign comma-separated key=value colors=red,green", input: "colors=red,green" },
+    { label: "benign comma-separated tags", input: "tags=alpha,beta,gamma" },
+    { label: "Bearer word in prose", input: "Use a Bearer token in the Authorization header when calling the API." },
+    { label: "Bearer vs Basic in prose", input: "The Bearer scheme is preferred over Basic authentication." },
+  ];
+
+  it(`verifies >= 70 redaction cases (${mustRedactCases.length} must-redact, ${mustNotRedactCases.length} must-not-redact)`, () => {
+    expect(mustRedactCases.length + mustNotRedactCases.length).toBeGreaterThanOrEqual(70);
+
+    for (const tc of mustRedactCases) {
+      const res = redactSecrets(tc.input);
+      expect(res.matched.length, `expected redaction for [${tc.label}]: ${tc.input}`).toBeGreaterThan(0);
+      expect(res.content, `secret leaked for [${tc.label}]`).not.toContain(tc.secretFragment);
+      expect(res.content, `expected [redacted] marker for [${tc.label}]`).toContain("[redacted]");
+      // Redaction must be idempotent (never double-brackets or corrupts [redacted] on a second pass).
+      const twice = redactSecrets(res.content);
+      expect(twice.content, `non-idempotent redaction for [${tc.label}]`).toBe(res.content);
+      expect(twice.matched, `second pass unexpectedly matched for [${tc.label}]`).toEqual([]);
+    }
+
+    // Scheme word may remain while token is redacted in `<secret-key>: Bearer <token>`.
+    expect(redactSecrets("access_token: Bearer OpaqueBearerSecret88").content).toBe("access_token: Bearer [redacted]");
+    expect(redactSecrets("api_key: Basic dXNlcjpwYXNzOTk=").content).toBe("api_key: Basic [redacted]");
+
+    // Also verify anthropic_key is NOT shadowed by openai_key.
+    const anthRes = redactSecrets("sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456");
+    expect(anthRes.matched).toContain("anthropic_key");
+
+    for (const tc of mustNotRedactCases) {
+      const res = redactSecrets(tc.input);
+      expect(res.matched, `false positive redaction for [${tc.label}]: ${tc.input}`).toEqual([]);
+      expect(res.content, `benign text altered for [${tc.label}]`).toBe(tc.input);
+    }
+  });
+
+  it("H4 regression (Review 6a Repro 6): redacts all four credential shapes through recall_output preview and query oracle", async () => {
+    const redisSecret = "MyRedisSecret99";
+    const bearerSecret = "OpaqueBearerSecret88";
+    const envTailSecret = "secondHalfSecret77";
+    const flagTailSecret = "flagTailSecret66";
+
+    const rawOutput = [
+      `REDIS_URL=redis://:${redisSecret}@cache.internal:6379/0`,
+      `access_token: Bearer ${bearerSecret}`,
+      `DATABASE_PASSWORD=firstHalf,${envTailSecret}`,
+      `cli --password=firstFlag,${flagTailSecret} --verbose`,
+      "SAFE_URL=http://localhost:8080/health",
+      "cli --timeout=30 colors=red,green",
+      ...Array.from({ length: 45 }, (_, i) => `padding_row_${i}=ok_filler_content_1234567890`),
+    ].join("\n");
+
+    const branch: SessionEntry[] = [
+      {
+        type: "message",
+        id: "e1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00Z",
+        message: fauxAssistantMessage([fauxToolCall("bash", { command: "env" }, { id: "tc-1" })]),
+      } as SessionEntry,
+      {
+        type: "message",
+        id: "e2",
+        parentId: "e1",
+        timestamp: "2026-01-01T00:00:01Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-1",
+          toolName: "bash",
+          content: [{ type: "text", text: rawOutput }],
+          isError: false,
+          timestamp: 1,
+        },
+      } as SessionEntry,
+    ];
+
+    const tool = createRecallOutputTool();
+    const ctx = { sessionManager: { getBranch: () => branch } } as never;
+
+    const preview = await tool.execute("c1", { id: "O01" }, undefined, undefined, ctx);
+    const previewText = preview.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+
+    expect(previewText).not.toContain(redisSecret);
+    expect(previewText).not.toContain(bearerSecret);
+    expect(previewText).not.toContain(envTailSecret);
+    expect(previewText).not.toContain(flagTailSecret);
+    expect(previewText).toContain("redis://[redacted]@cache.internal:6379/0");
+    expect(previewText).toContain("access_token: Bearer [redacted]");
+    expect(previewText).toContain("SAFE_URL=http://localhost:8080/health");
+    expect(previewText).toContain("cli --timeout=30 colors=red,green");
+
+    for (const secret of [redisSecret, bearerSecret, envTailSecret, flagTailSecret]) {
+      const probe = await tool.execute(`q-${secret}`, { id: "O01", query: secret }, undefined, undefined, ctx);
+      expect((probe.details as { matches: number }).matches, `query oracle matched ${secret}`).toBe(0);
+    }
   });
 });

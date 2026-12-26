@@ -4,13 +4,20 @@ const NonEmptyString = Type.String({ minLength: 1 });
 
 export const EvidenceRefSchema = Type.Object(
   {
-    kind: Type.Union([
-      Type.Literal("file"),
-      Type.Literal("tool"),
-      Type.Literal("run"),
-      Type.Literal("other"),
-    ], { description: "Evidence source type." }),
-    source: Type.String({ minLength: 1, description: "For tool/run evidence, use the exact toolCallId or exact command/path argument from an observed successful call. For file evidence, use the exact path." }),
+    kind: Type.Union(
+      [
+        Type.Literal("file"),
+        Type.Literal("tool"),
+        Type.Literal("run"),
+        Type.Literal("other"),
+      ],
+      { description: "Evidence source type." },
+    ),
+    source: Type.String({
+      minLength: 1,
+      description:
+        "For tool/run evidence, use the exact toolCallId or exact command/path argument from an observed successful call. For file evidence, use the exact path.",
+    }),
     description: Type.Optional(NonEmptyString),
   },
   { additionalProperties: false },
@@ -27,15 +34,6 @@ export const ValidationClaimSchema = Type.Object(
 );
 export type ValidationClaim = Static<typeof ValidationClaimSchema>;
 
-export const PlanChangeProposalSchema = Type.Object(
-  {
-    reason: NonEmptyString,
-    proposedChanges: Type.Array(NonEmptyString, { minItems: 1 }),
-  },
-  { additionalProperties: false },
-);
-export type PlanChangeProposal = Static<typeof PlanChangeProposalSchema>;
-
 export const WorkingNoteDraftSchema = Type.Object(
   {
     kind: Type.Union([
@@ -51,39 +49,13 @@ export const WorkingNoteDraftSchema = Type.Object(
 );
 export type WorkingNoteDraft = Static<typeof WorkingNoteDraftSchema>;
 
-export const ShadowIssueSchema = Type.Object(
-  {
-    severity: Type.Union([Type.Literal("blocker"), Type.Literal("warning")]),
-    summary: NonEmptyString,
-    evidence: Type.Array(EvidenceRefSchema),
-    suggestedFix: Type.Optional(NonEmptyString),
-  },
-  { additionalProperties: false },
-);
-export type ShadowIssue = Static<typeof ShadowIssueSchema>;
-
-export const ShadowReportSubmissionSchema = Type.Object(
-  {
-    kind: Type.Union([Type.Literal("evidence-verification"), Type.Literal("completion-review")]),
-    verdict: Type.Union([Type.Literal("pass"), Type.Literal("issues")]),
-    summary: NonEmptyString,
-    issues: Type.Array(ShadowIssueSchema),
-    questions: Type.Array(NonEmptyString),
-    patchSuggestions: Type.Array(NonEmptyString),
-  },
-  { additionalProperties: false },
-);
-export type ShadowReportSubmission = Static<typeof ShadowReportSubmissionSchema>;
-
 export const RunSubmissionSchema = Type.Object(
   {
     status: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("failed")]),
     summary: NonEmptyString,
     evidence: Type.Array(EvidenceRefSchema),
     validation: Type.Array(ValidationClaimSchema),
-    planChangeProposal: Type.Optional(PlanChangeProposalSchema),
-    workingNotes: Type.Array(WorkingNoteDraftSchema),
-    shadowReport: Type.Optional(ShadowReportSubmissionSchema),
+    workingNotes: Type.Optional(Type.Array(WorkingNoteDraftSchema)),
   },
   { additionalProperties: false },
 );
@@ -121,12 +93,22 @@ export interface UsageSummary {
   modelCalls: number;
 }
 
-export interface RunResult extends Omit<RunSubmission, "evidence" | "validation"> {
+export interface WorktreeRunMetadata {
+  isolated: true;
+  baseCommit: string;
+  diffStat: string;
+  hasChanges: boolean;
+  applied: boolean;
+}
+
+export interface RunResult extends Omit<RunSubmission, "evidence" | "validation" | "workingNotes"> {
   runId: string;
   evidence: VerifiedEvidenceRef[];
   validation: ValidationResult[];
+  workingNotes: WorkingNoteDraft[];
   changedFiles: ChangedFile[];
   usage: UsageSummary;
+  worktree?: WorktreeRunMetadata;
 }
 
 export interface IncompleteRunResult {
@@ -137,6 +119,7 @@ export interface IncompleteRunResult {
   validation: ValidationResult[];
   changedFiles: ChangedFile[];
   usage: UsageSummary;
+  worktree?: WorktreeRunMetadata;
 }
 
 export type RunTerminationReason =

@@ -1,454 +1,216 @@
-# Context Agent 设计基线
+# Context Agent 架构设计 (v0.2)
 
-> 状态：讨论已结束；本文记录已确认决策和后续实现默认值。工作名为 `context-agent`。
+> 状态：v0.2 基线（`refactor/v2-harness-core`）。围绕**高可靠 Agent 运行时系统工程**与**以实证做减法的精简架构**两大主线收敛。
 
-## 1. 结论
+## 1. 核心定位与设计哲学
 
-方案可行。产品采用 TypeScript，作为独立 npm CLI 构建在 Pi SDK 0.84.1 的公共 API 上，不 fork 或复制 Pi。现有 `pi-shadow-mind` 源码吸收进产品并重构为共享运行时的一部分，不再单独维护。
+`context-agent` 作为独立 CLI 构建在公共 Pi SDK `0.84.1` 之上，不重做模型接入、基础 ReAct 循环或 TUI 渲染，而是解决裸 Agent 在真实工程场景中的四个系统级短板：
 
-产品不重做 Pi 已有的模型接入、ReAct Agent Loop、多轮工具调用、Session、Compaction、InteractiveMode、基础工具和用量统计。新增价值集中在：
+1. **进程级安全与持久化防投毒**：用 Linux `bubblewrap` (`bwrap`) 挂载/网络命名空间与 `.git/hooks` 写保护替代可轻易被 `python -c` 绕过的正则黑名单及笨重的 Docker 容器；
+2. **无官僚税的上下文卸载与并行隔离**：把“何时直接改、何时拆任务”的语义决策交给前沿模型与精炼 Orchestration Skill，把**非递归子会话、只读内核沙箱、Git Worktree 并行隔离、工具退出码与真实 diff 独立核验**留在运行时强制执行；
+3. **指令权隔离的最小上下文包（Context Envelope）**：只注入模型无法自行拉取的三类信息（当前任务、显式授权的项目指令文件、已整理记忆及代码漂移警告），不做预检索，不保留伪造的词面打分；
+4. **多进程崩溃安全 + 代码接地的分层长期记忆**：保留经 12 轮并发/SIGKILL 对抗复审打磨的追加日志与 SQLite 纪元栅栏存储底座，上层补齐**基于真实工作区路径/符号的陈旧度校准（Memory Grounding）**、**`CONSOLIDATED.md` + `topics/*.md` 分层溢出组织**，以及 **SQLite FTS5 (`bm25` + 时间衰减 + MMR) 按需检索**。
 
-- 编排器、资料代理与执行代理的确定性职责分工；
-- 只注入模型无法自行索取内容的 Context Packet；
-- 结构化 Task Plan、Working Note 和 Run Result；
-- 以 markdown 文档保存、在压缩前抽取并定期整理的长期记忆；
-- 吸收后的只读 Shadow 并行审阅；
-- 直接操作预算、跨进程写入租约和 Docker 工具隔离；
-- 可复现的消融评测与成本分析。
+---
 
-## 2. 第一版目标与排除项
-
-### 目标
-
-第一版是展示型 Agent 项目，核心命题是：在同一 Pi、主模型、任务和工具条件下，结构化编排、上下文包、长期记忆和 Shadow 是否能提高任务成功率，以及增加多少成本。
-
-### 排除项
-
-第一版不包含联网搜索、embedding、向量数据库、Shadow 写入、嵌套委派、额外路由模型、自动 Git 回滚、MCP、分布式执行、自定义编辑器、重写 Session Tree、学习型调度和自动修改 Prompt。
-
-## 3. 总体架构
+## 2. 总体架构
 
 ```text
 context-agent CLI
 │
-├── App Shell
-│   └── Pi AgentSessionRuntime + InteractiveMode
+├── App Shell (src/app-shell/)
+│   ├── Pi AgentSessionRuntime + InteractiveMode / PrintMode
+│   ├── Explicit Per-Project TrustStore (/trust project | revoke)
+│   └── Orchestration Skill Prompt + Slash Commands (/context, /memory, /sandbox, ...)
 │
-├── Orchestration
-│   ├── Orchestrator
-│   ├── Task Plan
-│   ├── Completion Evidence Policy
-│   └── Delegation Scheduler
+├── Context Envelope & Compaction Ledger (src/context-engine/)
+│   ├── Minimal Non-Fetchable Injection (Task + Instruction File + Curated Memory)
+│   ├── Explicit instruction-authority Boundary & XML Escaping
+│   ├── Live Code-Grounding Drift Warnings (<grounding-drift>)
+│   └── In-Session Compaction Ledger v2 + recall_output (default on)
 │
-├── Shared Agent Runtime
-│   ├── Research Agent
-│   ├── Execution Agent
-│   ├── Shadow Runner
-│   ├── Model Bindings
-│   └── Typed Run Results
+├── Delegation & Worktree Isolation (src/orchestration/ + src/agent-runtime/)
+│   ├── Parallel Research Subagents (bwrap read-only VFS + unshared netns, safe bash/git/python)
+│   ├── Worktree-Isolated Execution Subagents (concurrent detached git worktrees + patch capture)
+│   ├── Shared Execution Lease (cross-process heartbeat lease for in-place mutations)
+│   └── Independent Run Verifier (git diff / snapshot changedFiles + toolCallId exit-code check)
 │
-├── Context Engine
-│   └── Gather → Select → Structure → Compress
+├── Kernel Process Sandbox (src/sandbox/ + src/tool-policy/)
+│   ├── BubblewrapSandbox (--ro-bind /, --unshare-pid, --unshare-net, shared workspace scan + home deny-list)
+│   └── Shared Git Protection & Host GuardedToolPolicy (symlinked root .git refused; all .git entries & existing protected paths RO; nlink>1 refusal)
 │
-├── Memory
-│   ├── Working Notes
-│   ├── Long-term Memory
-│   ├── Session Archive Index
+├── Durable & Code-Grounded Memory (src/memory/)
+│   ├── Crash-Safe Store (O_APPEND MEMORY.md + CONSOLIDATED.md + topics/*.md + coordination.sqlite)
+│   ├── Dual-Pass Secret Redaction & Bounded Pre-Compaction / Shutdown Flush
+│   ├── Code-Grounded Consolidation (verifyMemoryGrounding prunes deleted paths & symbols)
+│   └── Hybrid Search Index (SQLite FTS5 bm25 × source weight × session half-life decay + MMR)
 │
-├── Policy and Isolation
-│   ├── Direct-operation Budget
-│   ├── Tool Policies
-│   ├── Execution Lease
-│   └── Docker Tool Backend
-│
-└── Shadow Runtime
-    ├── Evidence Verification
-    └── Completion Review
+└── Reproducible Evaluation (src/evaluation/ + evaluation/)
+    ├── Paired Terminal-Bench Ablations (pi-baseline | single-agent | delegation | full)
+    └── 9-Scenario Cross-Session Memory, Grounding & Security Benchmark
 ```
 
-代码按 `src/app-shell`、`orchestration`、`agent-runtime`、`context-engine`、`memory`、`tool-policy`、`sandbox`、`shadow` 和 `evaluation` 分层。入口只组合依赖，不拥有各模块状态。
+---
 
-## 4. 认知角色
+## 3. 关键子系统设计
 
-### 编排器
+### 3.1 内核级进程沙箱、宿主文件工具策略与 Safe-Git (`src/sandbox/`, `src/tool-policy/`)
 
-- 是唯一面向用户、拥有 Task Plan 和委派权限的角色。
-- 负责理解目标、维护计划、选择委派、处理阻塞和验收结果。
-- 保留全部能力，但每个用户任务最多直接进行一次单文件原子修改。
-- 直接 bash 仅用于检查、构建和验证；安装依赖、生成源码和其他写入型命令必须委派。只读运行时验收由编排器直接执行，不为同一修改额外创建纯验证型 Execution Run；显式 read-only Execution assignment 由工具前置拒绝。
-- 顶尖模型负责语义路由，确定性策略只否决越权行动，不增加路由模型。
+- **`read-only` 档位（用于 `Research` 子代理）**：
+  - `/` 与工作区（即使位于 `/tmp` 下）全部以 `--ro-bind` 只读挂载，启用 `--unshare-pid`、`--die-with-parent`、`--unshare-net` 断网与 `--tmpfs /tmp`。
+  - 彻底消除了早期版本因正则无法拦截 shell 写入而禁止 `Research` 使用 `bash` 的缺陷：现在 `Research` 可以安全执行 `git log`、`git diff`、`git blame`、`python3 -c` 分析脚本，任何写文件或联网尝试均在内核 VFS/socket 层直接返回 `EROFS` / `ENETUNREACH`。
+- **`workspace-write` 档位（用于 `Orchestrator` 与 `Execution`）**：
+  - `/` 只读，仅当前工作区（或独立 Git Worktree）`--bind` 可写，默认 `--unshare-net`（仅 `--sandbox-network` 显式放行）。
+  - **Git 元数据与既有受保护路径只读覆盖（`resolveGitProtection` 共享解析）**：
+    - 若工作区根目录 `.git` 为符号链接，则 fail-closed 拒绝启动沙箱（`read-only` 与 `workspace-write` 均拒绝）并拒绝宿主写入。工作区树内**任意层级名为 `.git` 的条目**（主仓库 `.git/`、linked worktree 的 `commonGitDir`/`worktreeGitDir`/`.git` 指针文件、子模块 `sub/.git` gitfile、嵌套独立仓库 `nested/.git/`）均在沙箱内 `--ro-bind` 只读挂载（嵌套路径先钉固父目录）并在宿主 `edit`/`write` 中拒写；每个嵌套独立 `.git/` 仓库配置及子目录工作区中的父仓库子模块配置均经同一套 `resolveGitProtection` 例程解析。
+    - 经由统一 `resolveGitProtection` 解析出的**启动时已存在**的受保护路径——包括 `core.hooksPath` 与 `core.attributesFile`（均先解析符号链接真实路径再做工作区内判定，保护词法路径与解析目标，涵盖指向工作区内的外部符号链接）、`[include]`/`[includeIf]`（含符号链接目标）、子模块相对路径及嵌套仓库配置、配置了驱动时的 `.gitattributes`、`.husky`、`.gitmodules`、`.context-agent`——均先做递归符号链接、特殊文件（FIFO/设备/socket）及硬链接（`nlink > 1`，仅对 `.git/objects/{pack,<2-hex>}` 豁免硬链接计数）校验与父目录 `--bind` 钉固，再叠加 `--ro-bind` 只读挂载（若 `.husky`/`.gitmodules`/`.gitattributes`/`.git/hooks` 等受保护路径自身为符号链接，则 `captureProtectedPathIdentity` fail-closed 拒绝启动沙箱）。
+    - 宿主 `GuardedToolPolicy`（以及 `validateWorktreePatch`）消费同一份 `resolveGitProtection`（含 `workspaceProtectedPaths` 及 `.husky`/`.gitmodules`/`.gitattributes`/`.git/hooks` 指向工作区内的符号链接目标）结果，对 `edit`/`write` 目标额外拒绝符号链接、特殊文件及 `nlink > 1`（`"file has multiple hard links"`），且在获取 `ExecutionLease` 后重跑一次 `policy.authorize`。
+  - **单一工作区敏感扫描与凭据遮蔽（`sensitive-paths.ts`）**：
+    - `BubblewrapSandbox` 与宿主 `read`/`grep`/`find`/`ls`（以及 `createLocalEvidenceVerifier`、`local-measurement.ts`）共享同一套敏感分类器与实时工作区扫描结果（`collectWorkspaceSensitivePaths`，含对 `.git/` 目录跳过直接子目录 `objects/` 的有界扫描，以及在 `checkReadAccess` 上始终执行的词法敏感名检查）：覆盖 `.env` 变体（`.env_*`/`.env-*`/`*.env`）、密钥库扩展名（`*.p12`/`*.pfx`/`*.p8`/`*.jks`/`*.keystore`/`*.kdbx`/`*.ppk`）、`.htpasswd`/`.netrc`/`.npmrc`/`.pypirc`/`.git-credentials`/`auth.json`/`tokens.json`、默认敏感的 `*.key`（仅当内容在 256 KiB 内且明确为公钥或证书时放行）、含 PEM 或 PGP 私钥块（前 256 KiB）的 `*.pem`/`*.crt`/`*.asc`、含 `"private_key"` 字段（前 256 KiB）的 service-account JSON、敏感名称指向工作区外的符号链接、以及 `.docker -> realdocker` 等目录符号链接别名。所有敏感内容嗅探、git 配置解析与宿主 `guarded-grep` 均以 `O_NOFOLLOW | O_NONBLOCK` + `fstat` 校验常规文件，拒绝 FIFO/设备节点/socket 以防阻塞（宿主 `read`/`edit`/`write` 由 `GuardedToolPolicy` 在打开前通过 `lstatSync` 拒绝特殊文件）。
+    - 扫描同时记录工作区内每个敏感常规文件的 `(dev, ino)`：宿主 `read`/`grep`/`find`/`ls` 按 `(dev, ino)` 拒绝任何硬链接别名；`bwrap` 在工作区内发现敏感文件 `nlink > 1` 时 fail-closed 拒绝启动。家目录侧叠加常见凭据存储、shell 历史与代理工具状态目录的 deny-list。
+  - **宿主机 `safe-git` 隔离（`src/tool-policy/safe-git.ts`）**：
+    - 要求宿主机 `git >= 2.31`（否则 fail-closed）；仅放行本地非网络子命令白名单，按空白名单拒绝子命令前任意全局选项（如 `-c`/`--config-env`/`--exec-path`/`--git-dir`/`--work-tree`/`-C`/`--namespace`），清空所有继承的 `GIT_*` 环境变量并强制 `GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`；全部基线与动态发现的配置中和均通过环境变量 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` 传递（移除 `-c` 路径，避免含 `=` 的子节名解析歧义，发现含换行或 NUL 的键时 fail-closed），禁用 `core.hooksPath`、`core.attributesFile`、`core.alternateRefsCommand`、`core.gitProxy`、`log.showSignature`、`gpg.{,openpgp.,x509.,ssh.}program`、所有 `filter`/`diff`/`merge` 驱动与 URL 级 `credential.<url>.helper`；`git worktree add` 必须使用 `--no-checkout` 且禁止同时携带 `--checkout`，再在新建 worktree 自身上下文中收集驱动中和配置后执行检出。
+- **已知边界（Known Limits）**：
+  1. **沙箱内允许读取工作区外的只读文件**：`/` 以 `--ro-bind` 挂载（以复用宿主机工具链），默认关闭网络；凭据遮蔽是基于 deny-list（工作区扫描 + 家目录凭据列表）的纵深防御（best-effort），并非 allow-list `$HOME` 级别的读隔离保证。
+  2. **`.git/objects/` 跳过与 256 KiB 内容前缀上限**：共享敏感路径扫描会跳过 `.git/objects/`（不扫描 packfile 或松散对象）；`.pem`/`.crt`/`.asc`/JSON 文件的私钥内容检测最多读取前 256 KiB（`*.key` 文件默认视为敏感，仅在 256 KiB 内且明确为公钥或证书时放行）。
+  3. **启动时不存在的受保护路径**：`workspace-write` 模式下，启动时不存在于磁盘的受保护工作区路径（如尚未创建的 `.husky/`、`.gitmodules`、`.gitattributes` 或缺失的 `core.hooksPath` 目录）仍可被沙箱内命令新建，并在**下一次**沙箱启动时变为只读挂载（产品自身宿主 `safe-git` 仍不执行仓库钩子/驱动，但用户在宿主机手动执行 `git` 或构建工具前需审阅 `git status`）。
+  4. **宿主文件工具 TOCTOU 窗口**：`wrapWithPolicy` 在获取 `ExecutionLease` 后会重跑 `policy.authorize` 以收缩异步竞态窗口，但 Pi SDK 打开文件时未使用 `O_NOFOLLOW`/`openat2(RESOLVE_IN_ROOT)`，因此授权检查与底层 `fs` 打开之间仍存在残余竞态窗口。
+  5. **沙箱命令的 Ctrl-C 信号传递**：沙箱内命令运行在独立的进程组中，终端 Ctrl-C 仅通过代理自身的 abort 处理机制传达到沙箱进程。
 
-### 资料代理
+### 3.2 轻量委派与 Git Worktree 并行隔离 (`src/orchestration/`)
 
-- 只接收角色契约、委派任务、相关计划和 Context Packet。
-- 工具限于类型化的 `read`、`grep`、`find`、`ls`、项目状态和本地检索。
-- 不提供通用 bash，不执行 Git/Python/package/import/environment/build/test/service/network 等进程型检查，不创建其他代理。
-- 编排器必须在委派前拆分混合审计：静态源码、配置和文档调查可交给资料代理；只读进程验证由编排器直接执行，需要修改的构建与验证交给执行代理。资料代理收到含任一进程型交付物的混合任务时应在检查文件前立即 blocked。
-- 默认最多两个并行运行。
+- 移除强制 6 步打卡的 `TaskPlan` 审批状态机、单文件直接修改上限以及高成本随机概率触发的 `Shadow` 旁路。
+- **`delegate_research`**：`executionMode: "parallel"`（默认并发上限 4），负责跨模块代码/历史检索与记忆查询，将海量原始输出隔离在临时子会话内，仅向主上下文返回带路径行号的结构化结论。
+- **`delegate_execution`**：
+  - `isolation: "worktree"`：由 `WorktreeManager` 基于当前 `HEAD` 通过 `git worktree add --no-checkout --detach` + 新 worktree 上下文内中和检出创建独立工作树（并同步主工作区未提交的已追踪修改），支持多路任务真正并行编码与测试而互不干扰，失败或超时自动销毁且主工作区零污染；`finalize()` 在 `git add -N` / `git diff` 任意非零退出时 fail-closed；`apply_worktree_run` 在 `ExecutionLease` 保护下先执行整包信任边界校验（`validateWorktreePatch`：拒绝受保护路径、拒绝 `160000` gitlink、拒绝逃逸/敏感/受保护符号链接、拒绝任一节将其设为符号链接的多节同路径补丁、识别无 `index`/`new file mode` 行的符号链接重指向、拒绝同补丁符号链接重命名与已有末级符号链接目标、拒绝钩子目录下可执行位），再执行 `git apply --check`（及 `--3way` 回退）预检后落地；若预检通过后落地中途因磁盘/权限失败，不执行自研回滚，而是通过 `WorktreePatchApplyError` 如实报告已应用路径与失败路径（check-then-apply，非原子回滚）。
+  - `isolation: "shared"`：与 `Research` 建立读写屏障并获取跨进程心跳 `ExecutionLease` 后原地执行。
+- **独立证据核验（`RunManager`）**：子代理提交的 `ValidationClaim` 必须关联本次运行真实观察到且未报错的 `toolCallId` 或精确命令参数；文件证据经由与宿主工具一致的敏感分类器与 `resolveSymlinksWithinRoot` 核验；若实际命令退出非零，运行时强制降级为 `new_failure`，杜绝子代理幻觉谎报通过。
 
-### 执行代理
+### 3.3 指令权隔离的最小上下文包 (`src/context-engine/`)
 
-- 是非简单修改的唯一委派写入者，全局独占执行。
-- 拥有路由到同一 Docker 后端的文件与进程工具。
-- 不创建其他代理；缺少信息时返回 blocked 或 Plan Change Proposal。
-- 一旦已经调用工具，不自动整体重跑。
+- 仅组装模型无法自行调用工具获取的四项内容：`Task`（当前请求，`instruction-authority="true"`）、`Constraints`（项目指令文件，仅 `/trust project` 后 `instruction-authority="true"`，默认作为外部无权限数据）、`User Rules`（用户规则原文，`instruction-authority="true"`，没有规则时不出现）、`Curated Memory`（`instruction-authority="false"`）。
+- 每次组装时对工作区记忆执行实时 `verifyMemoryGrounding`：若历史记忆提到的文件或符号已在仓库中删除/重命名，自动注入 `<grounding-drift>` 警告，防止过时架构描述误导当前决策。
 
-### Shadow
-
-- 始终只读，只提交证据、问题和补丁建议，不修改文件，也不判断或改变 Task/Step 状态。
-- Evidence Verification 在 Main 完成一个带工具活动的 turn 后低频、异步激活；同一并行工具批次只产生一个 heartbeat。调度完整保留 pi-shadow-mind 的两级概率：heartbeat `1/3`，Evidence 激活 `0.3`，单个 eligible turn 的有效概率约 `0.1`。
-- Completion Review 在 Main settled 后异步运行一次并返回 `pass | issues | unavailable`；`pass` 静默，其他结果作为建议交给编排器判断，不自动 reopen。
-- Shadow 使用激活时的净化 Main trajectory、工具结果摘要和最新 Context Packet，而不是任务开始时的静态背景。
-- 其他 Shadow 只作为关闭的模板提供。
-
-## 5. Agent Runtime 协议
-
-每次委派运行具有稳定 Run ID、角色、模型绑定、thinking level、Project Identity、Task/Step ID、Context Packet ID、超时、工具策略和取消信号。
-
-代理必须通过终止型结构化工具提交业务结果，运行时再附加可测量字段。每次 Run 前后执行有界文件元数据快照；external-isolated 还快照 assignment 明确提到的绝对目标路径。工具证据优先按 toolCallId 关联，也接受与已观察成功调用完全相同的 command/path 参数：
-
-```ts
-interface RunSubmission {
-  status: "completed" | "blocked" | "failed";
-  summary: string;
-  evidence: EvidenceRef[];
-  validation: ValidationClaim[];
-  planChangeProposal?: PlanChangeProposal;
-  workingNotes: WorkingNoteDraft[];
-  memoryCandidates: MemoryCandidateDraft[];
-}
-
-interface RunResult extends RunSubmission {
-  changedFiles: ChangedFile[];       // 运行时根据工作区前后状态生成
-  validation: ValidationResult[];   // 运行时关联实际工具结果
-  usage: UsageSummary;               // 运行时计量，模型不能填写
-}
-```
-
-未提交有效结果便停止的运行标记为 `incomplete`。超时、取消、模型不可用和基础设施错误属于运行外层终止原因，不伪装为上述业务状态。模型提交的证据引用也必须由运行时检查其来源是否存在，不能把自述当作测量值。
-
-- 资料代理可在瞬时失败后自动重试一次。
-- Evidence 与 Completion Shadow 每次激活都只运行一次；`unavailable` 作为建议状态上报，不自动重试或整改。
-- 执行代理不在产生副作用后自动创建新运行。
-- 模型不可用时不静默降级；由用户或编排器修改绑定后重试。
-- 默认超时：Research 180 秒、Execution 1200 秒。实际产品 Shadow 单次 300 秒、headless drain 120 秒、thinking low；benchmark Shadow 单次 45 秒、headless drain 240 秒、thinking off，并限制最多两次 inspection。两套 profile 显式分离。
-- Escape、新用户任务、Session 替换和退出会传播取消到 AgentSession、Docker 与待投递报告。
-
-## 6. Task Plan、完成证据与用户控制点
-
-Task 状态：
-
-```text
-proposed → approved → running → completed
-                         ├→ blocked
-                         ├→ failed
-                         └→ cancelled
-```
-
-Step 状态：
-
-```text
-pending → running → completed
-                  ├→ blocked
-                  ├→ skipped
-                  └→ failed
-```
-
-终态通过显式 reopen 返回运行状态。只有编排器可以改变 Task/Step；其他角色只能提交建议。
-
-交互模式下，跨文件、依赖、安全、权限和持久化变更计划需要用户批准；简单单文件计划自动进行；headless 可显式 `--auto-approve`。
-
-非简单任务的确定性完成条件：
-
-1. 所有 Step 已完成或明确跳过；
-2. 每条验收条件都有证据；
-3. 修改与验证结果已记录；
-4. 没有新增验证失败。
-
-`not_run` 或 `unavailable` 在验收明确要求对应检查时阻塞完成；`preexisting_failure` 单独呈现。Completion Review 是建议性证据，不是完成门：只有编排器可以结合计划、验证、Shadow 意见和用户指令决定 complete、reopen 或 blocked。交互模式把重要选择、风险取舍、权限批准和无法自动判定的问题放到用户控制点；headless 只能使用评测前固定的通用自治策略，不能反向改变交互产品语义。
-
-## 7. Context Engine
-
-### Gather
-
-上下文包**只注入模型无法自行索取的内容**：
-
-1. 当前用户请求；
-2. 项目指令文件（受信任时具有指令权）；
-3. 已整理的长期记忆文档。
-
-每个候选携带 ID、来源类型、来源位置、采集时间、Project/Task 作用域、内容指纹、指令权标记和权威等级。
-
-**不做预检索。** 早期版本用用户消息对代码索引与会话档案做 BM25 并注入命中结果，这是在错误的键上检索：一句"修一下这个 bug"对索引几乎没有信息量，而模型读完报错后清楚该 grep 什么。Pi 只注入其 context files；grok-build 拥有完整的混合检索栈（FTS5 + 向量 + MMR + 时间衰减），却仍把记忆搜索做成模型按需调用的工具而非注入。代码与历史因此交给 `read`/`grep`/`find` 与 `search_memory`。
-
-### Select
-
-先硬过滤作用域、有效状态、权限、敏感文件和重复版本，再评分。初始可调权重为：
-
-```text
-lexical relevance  0.45
-source authority    0.20
-freshness           0.15
-role fit            0.15
-task continuity     0.05
-```
-
-候选按 MMR（默认 λ=0.75）去重。规范性要求和描述性事实分别处理，不能用一个简单数值让旧代码状态覆盖用户的新目标，也不能让用户目标伪造“已经完成”的事实。
-
-### Structure
-
-Context Packet 使用固定类型：
-
-```text
-Task
-Accepted Plan
-Constraints
-Validated Memories
-Current Evidence
-Prior Agent Results
-Shadow Reports
-Open Questions
-Provenance
-Budget Ledger
-```
-
-编排器、Research、Execution 和 Shadow 使用相同结构的角色裁剪版本。渲染为确定性的带来源边界 Markdown/XML，不由代理自行拼 Prompt。
-
-### Compress
-
-先执行去重、去模板、相关行提取和重复证据合并。仍超预算时，Research 模型只能压缩低权威历史材料，并保留来源引用与 summary 标记。当前用户要求、验收条件、计划和当前代码证据不允许改写。
-
-### 预算
-
-- 编排器 Packet：剩余空间 25%，上限 32K；
-- Research/Execution：扣除输出预留后 60%，上限 64K；
-- Shadow：扣除输出预留后 35%，上限 32K；
-- 所有角色至少保留上下文窗口 20% 给输出和工具结果。
-
-预算基于保守 token 估计，配置可覆盖，实际使用记录到 Packet 事件。
-
-### 生命周期
-
-Packet 在用户任务开始时建立，计划、Run Result、工作区、记忆或 Shadow Report 变化后失效，在下一认知边界重建。内容通过 Pi `context` hook 临时注入，不持久追加到主对话；Session 默认只保存 Packet ID、来源统计、分数分解和预算。
-
-## 8. 档案、笔记和长期记忆
-
-### Working Note
-
-类型为 `observation | hypothesis | result | open-question`。代理可提交草案，编排器纳入当前 Task。Task 结束后进入 Session Archive，不自动成为记忆。
-
-### Session Archive
-
-原始 Pi JSONL 保留用于重放。历史检索只索引用户消息、已批准计划、Run Result、Working Note 和 Shadow Report；thinking、普通助手推测和完整工具输出默认不索引。
-
-### Long-term Memory
-
-长期记忆是 markdown 文档，位于产品数据目录：
+### 3.4 崩溃安全与代码接地的分层记忆 (`src/memory/`)
 
 ```text
 <dataDir>/memory/
-  MEMORY.md                      全局：跨项目的稳定用户偏好
-  .global-coordination.sqlite    全局 append/forget 顺序（不存知识正文）
+  MEMORY.md                      全局用户偏好（仅显式 remember 追加）
+  RULES.md                       全局用户规则（仅 /memory rules add --global 或手动编辑）
+  .global-coordination.sqlite    全局追加与 forget 顺序栅栏
   <project>-<hash>/
-    MEMORY.md                    项目：追加日志（只追加，从不替换）
-    CONSOLIDATED.md              项目：归并产物（只替换，从不追加）
-    generations/<revision>.json  完整归并 journal；发布后可恢复 document/offset
-    coordination.sqlite          revision/forget epoch 与短事务串行化（不存知识正文）
-    sessions/<sid>-<digest>.md   待整理的会话笔记（身份只由 Session ID 派生）
-    state.json                   归并调度与消费状态
-    .consolidation-lock          归并建议锁；其 mtime 即上次归并时间
+    MEMORY.md                    工作区显式追加日志（O_APPEND）
+    RULES.md                     工作区用户规则，逐字原文，可手动编辑
+    CONSOLIDATED.md              内联主记忆与主题索引（≤8K 字符，原子替换）
+    topics/<slug>.md             溢出专题文档（按需通过 search_memory / get_memory 读取）
+    sessions/<sid>-<digest>.md   Flush 抽取的追加式会话笔记
+    consumed/<stem>.json         带前缀哈希绑定的已消费字节游标
+    generations/<revision>.json  完整归并日志（支持进程 SIGKILL 后确定性恢复 CONSOLIDATED + topics）
+    coordination.sqlite          单调 revision 与 forget epoch 短事务协调器（不存正文）
+    memory-search.sqlite         派生的 SQLite FTS5 分块检索缓存（forget 时同步清除）
 ```
 
-Markdown 文件是知识正文的权威存储，用户可直接读写删；`coordination.sqlite` 只保存 revision/epoch，不保存知识。`/memory` 提供查看、列出、定位、清空和导出。其中"清空"是独立的 forget 操作：仅清空追加日志会留下仍可读的归并文档、可被再次归并回来的会话笔记，以及一个会让后续新写入不可见的旧消费偏移，因此 forget 必须清除内容能够回流的每一处。
-
-消费偏移与其测量所依据的文件绑定（记录模型实际读取 range/prefix 的 hash）：文件被截断或重建时偏移归零，否则旧偏移会切进不相关的内容并把它整个隐藏。Marker 必须持久化模型观察到的 expected identity，不能在 range check 后从可能已替换的新文件重新计算。
-
-写入只有三条路径：
-
-- **用户明确要求** —— `remember` 工具，按 scope 追加；
-- **Flush** —— 抽取一轮，产出 `##` 分段的会话笔记，可以回答 `NO_REPLY` 表示本段无值得留存的内容。四个触发点：上下文接近 Pi 压缩阈值前 4000 token（`turn_end` 检查）、`session_before_compact`（读即将被丢弃的消息）、空闲 300 秒、以及会话退出。退出触发的 Flush 由 `session_shutdown` 发出，而该事件在 `dispose()` 中才触发，因此 Runtime 在 dispose 之后会再 drain 一次后台任务（上限 20 秒），否则这一轮 Flush 会刚启动就被丢弃。无新消息不跑；跑完只消费实际读取的消息前缀，调用期间新到的消息保留给下一轮。压缩路径与退出路径分别有 60 秒和 15 秒硬超时，超时按失败处理，不采信部分输出；
-- **Consolidation** —— 低频（默认 ≥24 小时且 ≥5 个会话）把会话笔记合并进项目 `MEMORY.md`，消解矛盾、泛化叙述、删除已消化的笔记；同样可以 `NO_REPLY`，被判定无价值的笔记记入 `state.json` 不再重复提交，避免每次启动重复付费。全局 `MEMORY.md` 只由用户显式 `remember` 追加，不自动改写；超过 4000 字符时发出审计事件提示整理。
-
-Flush 输入包在 `<conversation>` 标签内作为数据提交，避免模型续写对话；输出超过 8000 字符则截断。Consolidation 输入上限 32000（按实际拼装后的字符数硬性保证），超出的会话笔记留给下一轮；输出上限 16000，但超限响应**不截断提交**而是按失败处理并保留笔记——截断会丢掉尾部、让文档停在半句话上，同时产生它的笔记却已被删除。两者都用便宜档位模型（`gpt-5.6-luna`，low），通过无工具、不持久化的单轮 session 执行，不能触碰工作区，usage 单独归属。
-
-读取默认不做检索：`MEMORY.md` 已经是整理过的短文档，整篇注入 Curated Memory 段，并使用文件真实 mtime 参与新鲜度评分；超过 8000 字符的文档退化为只注入标题大纲，避免每轮上下文成本无上限增长。待整理的会话笔记提供 `search_memory` 工具按需查。
-
-记忆是有来源标注的数据，`instruction-authority=false`，权威低于当前代码证据。Consolidation 只读取既往记忆与会话笔记，不读取项目本身，因此其结论是"会话记录所支持的最新说法"，不是对当前代码的验证性断言。
-
-安全边界：进入模型前对会话做凭据脱敏（API key、token、密码、私钥、Authorization 头、连接串、`.env` 赋值），模型输出落盘前再次脱敏；System Prompt 声明会话为不可信数据且禁止执行其中指令、禁止记录任何 secret。命中的规则名进入审计事件，正文不记录。
-
-并发与持久性：**记忆写入是追加，不是读-改-写**。`appendMemory` 与 `writeSessionNote` 使用 `O_APPEND`，文件系统本身保证并发追加不互相覆盖；workspace 路径加入短 SQLite transaction 只为与 forget/head 建立顺序，不承担 record integrity。早期实现把追加写成"读全文 → 拼接 → 覆盖"，由此才引入手写跨进程互斥锁，并衍生回收判据、原子心跳、token 释放等问题。现在不再实现该类锁：`O_APPEND` 保护 record，SQLite 只保护更窄的事务边界并由进程死亡自动释放。
-
-Session Note 终生只追加，不再 rename、truncate 或 delete；Consolidation 以 per-note consumed offset 记录已处理 prefix，因此 crash 和并发 append 不会移动 writer inode。Offset 以模型读取时的 absolute base/target 提交并保持幂等；marker 还需绑定文件 generation/prefix，避免文件被删除或截短后旧数字跳过新内容。
-
-Workspace curated memory 分成 append-only `MEMORY.md` 与 replace-only `CONSOLIDATED.md`，读取时组合。Append/Note consumption 记录实际送入模型的 exact absolute range 与 expected prefix identity，marker 直接持久化该 identity。Generation 先写 unique temp + fsync，再以 hard-link 独占发布完整 journal；journal 携带 parent revision、epoch、document、offset 与 expected identities。SQLite `BEGIN IMMEDIATE` 只串行化短 publish/forget/append 临界区；workspace coordinator 保存 revision/epoch，global coordinator 只提供 append/forget 顺序，二者都不存知识正文。因此不同进程不能选择不同 revision 绕开 winner，进程死亡也由 SQLite 自动释放所有权。建议模型锁仍只用于减少费用。
-
-记忆文档不写占位文本。内容是追加的，占位文本会永远留在文件开头，任何读取方都得判断它算不算内容——这条规则曾以三种不同方式把真实条目误判为空。文件不存在即记忆为空，`/memory path` 负责告诉用户文件位置。
-
-信任状态使用每 project 独立 marker：不同项目的 grant/revoke 不共享 snapshot，读取不缓存，因此不需要把 instruction-authority 安全边界放在自旋锁之后。declined verdict 同样使用每 Note marker；迁移旧 `state.json.declinedStems` 必须发生在 clear 前，或以 tombstone 覆盖，否则新增内容会使旧 verdict 再次复活。
-
-临时文件 + `fsync` + 原子 rename（`0600`）保证单个 projection 不截断；generation journal + coordination transaction 提供跨文件恢复与唯一 head transition。Workspace forget 在同一事务中推进 epoch 并清理两个文档、generation、append/note consumption 与 pending state；Flush 在模型调用前捕获 epoch，旧输出写入时冲突并丢弃已认领前缀。删除失败必须向用户报错，不能宣称清除成功。
-
-取消与"模型判定无价值"必须区分：被取消的调用什么也没读、什么也没判定，因此返回 typed cancellation error（携带已发生的 usage），Consolidation 按 cancelled 处理且不改动记忆、笔记或 declined 状态，Flush 也不推进已消费前缀。若把取消当作空响应，退出时的中断会把重要笔记永久标记为 declined。
-
-Consolidation 的输入输出同样经过凭据脱敏：会话笔记虽已在 Flush 时脱敏，但既有 `MEMORY.md` 可能被手工编辑、由 `remember` 追加或来自旧版本。`remember` 工具对命中凭据模式的内容确定性拒绝写入，不依赖 prompt 约束。
-
-超出输入预算的会话笔记按段落边界切分，只有完整读入的笔记才会在成功后删除；未送入模型的尾部原子写回，留待下一轮。
-
-Consolidation 用 5 分钟新近保护跳过可能仍在写入的文件，避免与并发会话冲突。Pi Session 分支会重建 Task Plan、Working Note 和运行事件，但不回滚已写入的记忆文件。
-
-产品运行启用全部受治理特性（`PRODUCT_FEATURES`）。评测 variant 单独定义且一律关闭长期记忆：flush 写入的笔记会被后续 trial 读到，使 trial 顺序相关且 usage 不可比；因此消融矩阵中不再保留 `memory` variant，记忆由独立的跨会话套件测量。
-
-## 9. 工具、安全与 Docker
-
-### 项目信任
-
-指令文件按 `AGENTS.override.md` → `AGENTS.md` → `AGENTS.MD` → `CLAUDE.md` → `CLAUDE.MD` 顺序取第一个存在的，只加载这一个（与 Pi resource loader 一致）：override 的语义是取代而非叠加。超出 24000 字符的部分截断并在正文内注明，不整篇丢弃。
-
-未信任项目的指令文件只作为带来源数据（`external`，无指令权）。信任后整篇以 `trusted-instruction` 进入 Packet 的 Constraints 段并获得指令权，受限项目配置开始生效。信任是显式的、按项目记录的，不从任何启发式推断；`/trust status` 展示当前状态与将获得指令权的具体文件，`/trust project` 授予，`/trust revoke` 撤销。项目不能覆盖角色契约、结果协议、凭据排除和宿主安全策略。
-
-第一版默认只加载产品内置运行模块。用户 Skill/Prompt 需显式启用，项目资源还需项目信任；任意第三方 Pi Extension 默认禁用，因为其宿主代码可绕过 Docker 工具边界。
-
-### Prompt 组合
-
-每个角色由以下层次构成：
-
-```text
-Base policy
-→ trusted project instructions
-→ immutable role contract
-→ active tool rules
-→ one user message containing delegated task and Context Packet
-```
-
-子角色不继承编排器身份描述。代码、普通文档、记忆、档案和检索结果没有指令权。
-
-### 安全模式
-
-- `guarded`：宿主路径保护和操作策略，适合有人监督，不是沙箱。
-- `isolated`：所有模型可调用的文件与进程工具路由到临时 Docker；Docker 不可用时 fail closed。
-- `external-isolated`：Harbor 等外部系统提供一次性容器硬边界。容器内允许工具访问 assignment 明确涉及的系统绝对路径，以保证 Bash mutation 与文件验收能力一致；凭据路径仍拒绝。
-
-Execution AgentSession 和模型请求在宿主机；容器不接收模型凭据。容器挂载真实工作区到 `/workspace`，网络默认关闭，运行结束销毁。需要安装依赖时，网络只能由用户对本次运行或明确策略显式开启，决定写入审计事件。用户固定镜像优先；可信项目 Dockerfile/devcontainer 需要按内容 digest 批准；否则使用固定基础镜像。
-
-工作区修改直接生效。当前运行前后使用有界文件 size/mtime 快照计算 added/modified/deleted；新目录压缩为单个目录项，避免 clone/build 产物撑爆结果。external-isolated 同时覆盖 assignment 明确提到的绝对目标。不自动回滚。后续仍可增加 Git-aware diff 与并发外部修改识别。
-
-### 写入互斥
-
-Project Identity 对应 heartbeat Execution Lease。同一项目跨进程最多一个 Execution Run 或编排器直接写入；Research 和只读 Shadow 可并行。过期租约只有在持有进程不可用且心跳超时后回收。
-
-### 异构供应商
-
-首次模型绑定展示每个角色的 provider 和可接收数据类型；首次跨 provider 路由需要持久确认。每次运行记录 provider、model 和 thinking level，不静默换供应商。
-
-## 10. 配置与数据目录
-
-Linux 默认：
-
-```text
-~/.config/context-agent/config.json
-~/.config/context-agent/guidance/*.md
-~/.config/context-agent/shadows/*.md
-~/.local/share/context-agent/auth.json
-~/.local/share/context-agent/sessions/
-~/.local/share/context-agent/context-agent.db
-~/.local/share/context-agent/trust.json
-~/.local/share/context-agent/logs/
-~/.cache/context-agent/
-```
-
-其他平台使用相应系统目录。可显式从 Pi 导入配置，但不隐式读取 `~/.pi/agent`。
-
-可信项目可提供 `.context-agent/config.json`，只能覆盖模型绑定、预算、Docker、索引和调度等白名单字段。内置角色契约只读；用户全局 Markdown 可追加指导，项目只能追加项目知识。
-
-首次启动向导从已认证模型建立角色绑定。预填 thinking：Orchestrator 最高稳定等级、Research low、Execution medium、实际产品 Evidence/Completion Shadow low。benchmark profile 单独把两个 Shadow 固定为 off，与吸收前 pi-shadow-mind benchmark 中短任务型 Shadow 的实际配置一致。
-
-## 11. TUI 与可观察性
-
-复用 Pi InteractiveMode。第一版增加：
-
-- Footer：安全模式、Task、活动角色、Shadow、Packet 与 Docker；
-- Widget：步骤、阻塞和验收状态；
-- `/plan`、`/context`、`/memory`、`/agents`、`/runs`、`/shadow`、`/sandbox`；
-- 委派工具的流式进度、结构化结果、diff、验证和 usage 渲染。
-
-默认事件日志不复制正文，记录候选数量、选择原因、分数、预算、模型、工具、耗时、状态、费用、超时和取消。Debug 才保存完整 Packet、Prompt 和子 Session，默认保留七天并支持立即清理；不发送远程遥测。
-
-## 12. 评测
-
-### 变体
-
-```text
-Pi baseline
-+ delegation
-+ Context
-+ memory
-+ Shadow
-full system
-```
-
-同一比较固定主模型、任务、工具、版本、资源、timeout 和 trial seed。异构模型费用全部计入。基础设施失败不计为能力失败。
-
-### 阶段
-
-1. 评分、预算、状态机、权限和失效单元测试；
-2. 3 个端到端 smoke；
-3. 约 10 个 Terminal-Bench pilot，每配置一次；
-4. 约 15 个代表任务 baseline/full 配对，各 3 个相同 seed；
-5. 至少 8 类跨会话任务，覆盖正确召回、无关污染、跨项目隔离、矛盾消解、噪声、错误推测和记忆成本；因评测 variant 一律关闭长期记忆，这类任务需在独立的记忆专项配置下运行，不并入消融汇总；
-6. 完整 Terminal-Bench 2.1 仅作为后续可选实验。
-
-### 指标
-
-- verifier task success 和配对差值；
-- 有标注任务上的 Context recall/precision 和排除正确性；
-- 记忆专项配置下的 flush 留存率、整理后矛盾残留率和跨项目污染率；
-- token、费用、模型调用、工具调用和墙钟时间；
-- 委派 completed/blocked/failed/incomplete；
-- Shadow 激活、报告、被编排器采纳的介入、误报、超时；
-- 完成门 reopen 次数；
-- paired bootstrap 95% CI。
-
-“编排器随后改变了计划或行动”记录为 `acted_on`，不直接宣称 Shadow 报告必然有益。尽可能使用确定性 verifier；Judge 模型指标单独列出。
-
-每个实验保存精确版本、命令、环境、模型绑定、thinking、任务、seed、配置、运行事件、费用和 verifier 结果。
-
-## 13. 实现顺序
-
-Docker 不作为项目启动的前置依赖。阶段 1–7 默认使用 Guarded 模式完成核心能力，Isolated backend 在核心链路稳定后实现。
-
-1. 建立 `context-agent` npm CLI、独立数据目录、Pi 0.84.1 SDK pin 和 fake-provider 测试底座；
-2. 实现角色契约、Model Binding、Run Manager、typed result 和取消传播；
-3. 实现 Task Plan、委派调度、直接操作预算、Execution Lease，以及宿主机 Guarded 工具策略；
-4. 实现 SQLite、Archive Index 和 Context Packet；
-5. 实现 Working Note、Flush、Consolidation 与记忆文档读写；
-6. 移入并重构 Shadow scheduler、runner 和 reporting；
-7. 接入完成门、TUI、可观察性和数据治理命令，形成可交互的完整 Guarded MVP；
-8. 实现 Docker Isolated 工具 backend、fail-closed 行为和跨平台冒烟；也可在该阶段重新评估复用 Pi `sandbox-runtime` 示例；
-9. 建立消融 adapter、跨会话任务和 Terminal-Bench pilot，在无人值守评测中启用 Isolated 模式。
-
-每一步都先使用 fake provider 和确定性工具测试；付费模型评测与普通测试分离。Docker 安装只需在阶段 8 开始前完成。
-
-## 14. 第一版验收条件
-
-- 独立 CLI 能完成认证、模型绑定、Session 恢复和 Pi 基础工具循环；
-- 简单任务可在预算内直接处理，非简单任务确定性委派且不存在并发写入者；
-- isolated 模式所有执行工具确实位于 Docker，Docker 缺失时不降级；
-- `/context` 能解释每个候选为何入选或被排除，Packet 不超预算；
-- 新 Session 能读到已整理的项目记忆，拒绝跨项目内容；压缩前 flush 不丢失被丢弃对话中的持久知识；
-- 非简单任务未通过 Completion Review 时不能静默完成；
-- baseline/full 可用同 seed 重放并输出统一费用、成功和上下文指标；
-- 默认日志不保存完整敏感正文，debug 数据可清理。
-
-## 15. 主要风险
-
-- Pi SDK 升级可能破坏内部集成，因此固定版本并建立兼容测试；
-- 上下文包可能删除关键内容，因此必须记录排除原因并用标注任务测 recall；
-- 压缩模型可能引入事实，因此限制压缩对象并保留来源；
-- Docker 在 Windows/macOS 的路径和性能差异需要真实平台 smoke；
-- `node:sqlite` 仍为实验 API，因此通过 adapter 隔离；
-- 顶尖编排模型仍可能偏好直接执行，因此运行时预算必须强制生效；
-- Shadow 可能增加噪声与成本，因此默认角色少、并发受限、完成循环有上限；
-- Flush 可能记住错误或过时的结论，因此输出有大小上限、允许 `NO_REPLY`、由整理阶段消解矛盾，且记忆文件始终可由用户直接读改删。
-
-完整术语见 [CONTEXT.md](./CONTEXT.md)，关键权衡见 [docs/adr/](./docs/adr/)。
+- **用户规则（`user-rules.ts`，[ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)）**：用户用 `/memory rules add` 或手动编辑写入 `RULES.md`，后续会话默认带指令权注入。自动收录需用 `--collect-user-rules` 开启：记忆模型只在用户输入里指认句子，由程序逐字比对、扩展到完整句子或列表项、排除仅限本次会话或任务的要求，再写入 `RULES.md`。默认关闭是因为真实模型实测未达到预定标准：24 个留出会话各跑 3 次，应收的 36 条全部收到，但 72 次中有 4 次误收（上限 5%）。输入取自 Pi 的 `input` 事件，剔除扩展输入、文件块、代码块、引用和超过 4,000 字符的内容。在空闲、压缩和退出时提取，压缩不等待它完成。本会话新收的规则到压缩后或下个会话才注入，不改变提示前缀。是否提高规则遵守率没有做过对照。
+- **代码接地归并（Code-Grounded Consolidation）**：归并前扫描既有记忆与待处理笔记中的仓库路径及反引号符号，核验真实工作区后生成 `Workspace grounding verification` 报告一并送入归并模型，主动淘汰已被重构移除的历史结论。
+- **分层容量扩展**：当归并产物超过内联预算（8K 字符）或标记专题指令时，`partitionConsolidatedTopics` 自动将细分章节拆入 `topics/<slug>.md` 并在 `CONSOLIDATED.md` 生成 `## Topic Index`，使每轮固定上下文开销恒定有界，同时总记忆容量可扩展至 48K+。
+- **混合检索（`MemorySearchIndex`）**：按 Markdown 标题分块并记录起止行号，使用 SQLite FTS5 `bm25()` 词项相关性 × 来源权重（`curated=1.0`, `topic=0.95`, `session-note=0.85`）× 会话笔记指数时间衰减（半衰期 14 天，主记忆常青）计算得分，再经 MMR（`λ=0.75`）多样性重排消除重复笔记。
+- **已知边界（Known Limits）**：
+  1. **`/memory forget` 后的时钟回拨**：遗忘前截断按 `lastForgetMs` 采用 fail-closed 策略；若在 `/memory forget` 后立刻发生系统时钟回拨，在首个当前纪元账本增量落盘之前的部分遗忘后轮次可能会被按遗忘前处理而跳过抽取。
+  2. **归并门控与锁过期的挂钟比较**：归并门控与锁过期检测将系统挂钟与文件 mtime 做比较，因此大幅时钟跳变可能会延迟归并或导致锁被提前接管。
+
+---
+
+### 3.5 会话内压缩观察账本与长输出回溯 (`src/context-engine/compaction/`)
+
+在默认 `legacy-flush` 记忆模式下开启上下文压缩时，会话内压缩账本（Compaction Ledger，默认开启，详见 [ADR-0036](./docs/adr/0036-preserve-compacted-session-state-with-in-session-ledger-and-output-recall.md)）会从即将被压缩淘汰的对话区间抽取环境观察（`constraint`、`warning`、`env`、`decision`、`failed_attempt`），按优先级淘汰控制预算后附加至压缩摘要（`<session-observation-ledger>`）；同时对超过 1,500 字符的临时工具输出（排除可直接重读的 `read` 及 `recall_output` 自身）按 `O01`、`O02`… 编号建立增量索引：
+
+- **双通道零调用输出回溯**：
+  1. 模型可主动调用 `recall_output(query=...)` 一次性检索全部被压缩掉的历史输出（亦可传 `id` 限定单条或预览首尾各 15 行），无需盲猜或重跑耗时命令；
+  2. **`grep` 零命中回退（Fall-Through）**：当模型发起未限定单文件的仓库或目录 `grep` 且磁盘文件零命中时，自动在 `vm.Script`（`250 ms` 扫描预算上限，防止病态正则阻塞且不因机器繁忙误跳过常规字面量检索）中扫描已压缩输出，追加至多 `3 条输出 × 3 行`（上限 `800` 字符），经凭据脱敏后显式标记为无指令权历史输出（`data-untrusted="true"`）。
+  3. 全部账本与输出索引状态严格保留在当前会话内，默认不写入工作区 `observations.jsonl` 或跨会话传递文件。
+- **开销、思考等级钳制与容错**：
+  - 每次压缩执行 1 次记忆模型抽取（瞬时故障在 `30 s` 总时限内最多尝试 3 次；HTTP `429` 归类为配额限流执行 **0 次重试**以免放大限流雪崩；因瞬时错误或配额失败的区间自动顺延至下一次压缩，而格式损坏 JSON、永久性 `4xx`/鉴权失败或主动中止则不顺延）。
+  - 未显式指定 `:level` 时，账本抽取默认请求 `medium` 思考等级（`legacy-flush` 与 `consolidate` 保持 `low`）；`MemoryRunner` 通过 `clampThinkingLevelDown` 逐次按目标模型真实支持列表**向下钳制**思考等级，消除上游 SDK 默认向上取整导致廉价记忆调用被静默升格为 `high` 的隐患；超时中断调用的已消耗用量通过单调 `MemoryUsageSink` 保留（若被硬超时截断则最末分片用量可能缺失）。与 `legacy-flush` 叠加的最坏压缩前等待上限约为 `60 s`（两次 `30 s` 超时加短暂取消收尾）。`recall_output` 与 `grep` 回退本身零模型调用开销。
+- **自动关闭与显式开关**：
+  - 传入 `--no-compaction-ledger`（或 `compactionLedger: false`）可显式关闭；
+  - 在 `--eval-variant` 评测模式下默认关闭（除非显式传 `--compaction-ledger`）；当 `--memory-mode ledger` 且启用 `features.memory`（已由跨会话账本扩展接管）、无法解析任何可用记忆模型、或当前模型可用上下文窗口低于 `8,000` tokens（`MIN_LEDGER_USABLE_CONTEXT_TOKENS`）时自动禁用。
+
+#### 实证评测结果（Compaction Ledger Evidence）
+
+除另有说明外，实验均在产品运行时下运行：主代理使用 `openai/gpt-6-luna`（`low` thinking），合成 30 轮长任务，合并 `12k` 与 `24k` 上下文预算共 `36` 组试验、`9` 个独立簇，报告配对簇 Bootstrap 95% 置信区间与精确符号翻转置换检验 $p$ 值。前两张表记忆模型使用同模型 `low` thinking，第三张表对比抽取调用切换至 `medium` thinking 与提示词改进。“严格发现保留率（Strict discovery retention）”仅当代理**未重新运行原探测工具**即正确使用植入事实时才计为保留。
+
+**核心基线对比：全功能开启 vs 账本关闭（最终代码，未接触过的独立保留集 `holdout2`：3 个从未用于设计或采纳决策的任务变体，双臂交替运行）**
+
+| 指标 | Ledger off | Ledger on（账本 + 输出检索 + 当前抽取） | 配对差异 |
+|---|---|---|---|
+| 严格发现保留率 | 21% (26/126) | **72% (91/126)** | **+51.6 pp**, CI +46.0 ~ +57.1, $p = 0.0039$（24k: 24% vs 75%, +50.8 pp; 12k: 17% vs 70%, +52.4 pp） |
+| 用户规则保留率 | 455/460 | 458/458 | +1.1 pp, CI +0.2 ~ +2.0 |
+| 每试验重跑探测工具次数 | 2.61 | **1.00** | **−1.61**, CI −2.56 ~ −0.72, $p = 0.023$ |
+| 每试验平均成本 | $0.0765 | $0.1006 | +32% |
+| Prompt Cache 命中份额 | 90.7% | 90.7% | — |
+
+全部 9 个独立簇一致提升（$p = 0.0039$ 为 9 簇精确置换检验可达的最小理论值）。在保留的 91 项事实中，76 项直接取自上下文账本，11 项经由 `grep` 回退命中，4 项经由 `recall_output` 召回。按事实类别（Off vs On）：有效配置路径 `0/18 vs 18/18`、工具选择 `11/18 vs 18/18`、大表格数值 `0/18 vs 16/18`、废弃告警 `5/18 vs 16/18`、中途替换值 `1/18 vs 13/18`、必传参数 `9/18 vs 10/18`、仅存在于源码注释中的约定 `0/18 vs 0/18`。另一独立保留集上的无压缩上限参考值为 **79% (33/42)**（即评价上述百分比时应参照的实际能力天花板而非 100%）。
+
+**分步消融 1：仅开启账本 vs 关闭账本（加入输出检索前）**
+
+| 探针集 | 严格发现保留率 (off vs on) | 配对差异 | 用户规则保留率 | 缓存命中份额 | 平均成本 / 试验 |
+|---|---|---|---|---|---|
+| **Held-out** | 21% (26/126) vs 46% (58/126) | +25.4 pp, CI +17.5 ~ +32.5, $p = 0.0078$ | 437/439 vs 460/463 | 90.8% vs 91.2% | $0.0731 vs $0.0941 (+29%) |
+| Dev (12k, 18 trials) | 17% (9/54) vs 57% (31/54) | +40.7 pp, CI +27.8 ~ +55.6, $p = 0.0039$ | 230/231 vs 232/232 | 88.5% vs 88.0% | $0.0779 vs $0.0989 (+27%) |
+
+**分步消融 2：在账本之上叠加全局输出检索与 `grep` 回退（双臂交替运行）**
+
+| 探针集 | 严格发现保留率 (无 vs 有) | 配对差异 | 用户规则保留率 | 平均成本 / 试验 | 保留事实获取途径（开启组） |
+|---|---|---|---|---|---|
+| **Held-out**（确认集，预先锁定判定规则） | 44% (56/126) vs 57% (72/126) | +12.7 pp, CI +4.0 ~ +22.2, $p = 0.039$ | 456/461 vs 452/458 | $0.0920 vs $0.0932 (+1%) | 51 直读上下文，14 经 `recall_output`，7 经 `grep` 回退 |
+| Dev（筛选集） | 50% (54/108) vs 62% (67/108) | +12.0 pp, CI 0.0 ~ +22.2, $p = 0.125$ | 463/467 vs 467/467 | $0.0866 vs $0.0847 (−2%) | 51 直读上下文，8 经 `recall_output`，8 经 `grep` 回退 |
+
+**分步消融 3：抽取提示词增强与 `medium` 思考等级升级**
+
+| 测量维度 | 改进前 | 改进后 | 配对差异 |
+|---|---|---|---|
+| **Held-out** 离线抽取召回（126 项，18 簇，`scripts/extraction-recall.mjs`） | 35.7% (45/126) | **65.9% (83/126)** | +30.2 pp, CI +24.6 ~ +35.7, $p < 0.0001$（仅改提示词 +13.5 pp；仅升思考等级 +18.3 pp） |
+| Dev 离线抽取召回（108 项） | 53.7% (58/108) | 68.5% (74/108) | +14.8 pp, CI +9.3 ~ +20.4, $p = 0.0004$ |
+| **Held-out** 端到端（双臂均开启输出检索，36 试验） | 61% (77/126) | 64% (81/126) | +3.2 pp, CI −7.9 ~ +13.5, $p = 0.69$；用户规则 461/461 vs 461/462；成本 $0.0962 vs $0.0960 |
+
+**同模型跨 Harness 对照：Codex CLI**（`holdout2`，每臂 18 个试验，探针实例与核心基线表完全相同；`scripts/compaction-stress.mjs --runtime codex`，由 `scripts/merge-stress-runs.mjs` 合并）
+
+Codex CLI 0.172.0 以 `gpt-6-luna`（`low` 推理强度）在全新隔离的 `CODEX_HOME` 中运行同一 30 轮探针（无用户指令，关闭子代理与账号连接器，其余默认），由同一判分器评分。其自动压缩阈值设为"预算 + 13,400 token"，因为它的基础提示词约 13.4k token，而本项目约 1.3k；实际压缩次数相当（每试验 10.9 次，对比 9.9 与 10.6）。
+
+| 指标 | context-agent（账本关） | Codex CLI | context-agent（全开） |
+|---|---|---|---|
+| 严格发现保留率（未重新推导即用对） | 21% (26/126) | 3% (4/126) | **72% (91/126)** |
+| 最终结果正确（保留，或通过重跑/读工具源码找回） | 60% (76/126) | 50% (63/126) | **81% (102/126)** |
+| 用户规则保留率 | 455/460 | 457/460 | 458/458 |
+| 每试验重跑探测工具次数 | 2.61 | 4.39 | 1.00 |
+| 每试验成本（按 API 标价） | $0.077 | $0.102（由 token 折算，实际走订阅额度） | $0.101 |
+
+按（变体，试验）配对，9 簇：全开 vs Codex CLI 严格口径 +69.0 pp（CI +60.3 ~ +75.4，$p = 0.0039$），最终结果正确口径 +31.0 pp（CI +19.0 ~ +45.2，$p = 0.0039$）。账本关 vs Codex CLI 严格口径 +17.5 pp（CI +13.5 ~ +22.2，$p = 0.0039$），但最终结果正确口径仅 +10.3 pp（CI +0.8 ~ +19.8，$p = 0.125$），未成立。
+
+解读边界：
+- 严格口径对 Codex CLI 偏严：它在压缩后习惯全仓库搜索，一旦搜索触及探测工具源码，判分器就无法再把之后的正确使用归因于记忆。其真实保留率介于两行之间（3% ~ 50%），本项目介于 72% ~ 81%，两区间不重叠，因此排序不依赖口径。
+- 这是强制高频压缩的压力测试。Codex CLI 的设计工作点是接近 258k 窗口才压缩，而非 25k ~ 37k；其摘要由服务端生成且不可读。结论只说明"频繁压缩时什么能留下来"，不代表其日常会话表现。它在压缩后逐字保留全部用户消息，所以用户规则一栏与本项目持平。
+- 探针是围绕本项目账本所针对的事实类型（只在工具输出中出现一次的值）设计的；换一种信息丢失类型的探针，排序可能不同。
+- 各臂未交替运行：Codex CLI 组晚约一天半运行，且经 ChatGPT 后端而非 API。模型 ID 相同，但未控制服务端差异。
+- Codex CLI 有时在检查失败后停下汇报（18 个试验中 7 个，发生在揭示 `d-flag` 的那一轮），或因找不到值而不写入并反问用户（8 次）。把探针自带的指令（"不要提问，自行决定并继续"）交给它也没有帮助：24k 预算、9 个试验下，严格口径仍为 6%（4/63），最终结果正确由 54%（34/63）变为 49%（31/63）。
+- 每试验耗时 16.9 分钟对比 7.0 与 8.0 分钟，但 Codex CLI 每轮都新起进程且后端不同，不构成同条件的速度对比。
+
+**方法论约束与边界说明（Caveats）**：
+- 压力测试通过小预算高频强制触发压缩，因此单试验账本成本增幅高于日常低频压缩场景；引用结论应以未参与调参的 **Held-out / `holdout2`** 为准，且不同日期的三组独立实验不可直接跨表加减。
+- 仅写在源码注释中的约定（`d-invariant`）即使在无压缩参考组中也是 `0/6`，反映该思考等级下的模型自身遵循边界而非记忆机制缺陷；早期首表中 `d-supersede` 受限于探针旧版未更新输出，Probe v2.1 修复后在 Held-out 上由 `1/18` 升至 `10/18`。
+- 已验证证伪并淘汰的两个变体：① 仅有跨输出工具检索而无 `grep` 回退（`+4.6 pp`，CI 跨零不显著——模型首反应是搜仓库而非调新工具）；② 修改账本引导语强制模型不重跑核实（导致 3 个本可重跑修复的场景直接报错）。
+- 抽取升级基于离线召回显著提升（`+30.2 pp`）及端到端零负向副作用采纳（端到端因与输出检索拯救集合重叠而不显著，单次压缩抽取成本由 `$0.0008` 微增至 `$0.0010`、耗时由 `2.1 s` 增至 `4.5 s`）。跨会话观察继承（`--memory-mode ledger`）实测增益约 `+10 pp` 但未达统计显著，故保持显式 opt-in。
+
+---
+
+## 4. 评测方法论
+
+1. **单任务配对消融（Terminal-Bench 2.1 / Harbor）**：
+   - 变体：`pi-baseline`（裸 Pi） vs `single-agent`（上下文包 + 沙箱） vs `delegation`（沙箱 + 并行/Worktree 委派） vs `full`（完整运行时，单任务评测关闭跨会话记忆以保证顺序独立）。
+   - 指标：外部 Verifier Pass@1、配对 Bootstrap 95% 置信区间、角色级 Token/费用分解与耗时。
+2. **会话内强制压缩压力测试与离线抽取召回基准（`npm run eval:compaction-stress` / `npm run eval:extraction-recall`）**：
+   - 合成可运行项目与 30 轮脚本化探测会话，划分 `dev` / `test` / `holdout2` / `holdout3` 独立数据集，配合双臂交替运行、`no-reveal` 阴性对照、Provenance 指纹校验与离线 `rejudge`，精确归因账本直读、`recall_output` 与 `grep` 回退对压缩后严格发现保留率的贡献。
+3. **受控代码接地归并消融（`npm run eval:grounding`）**：
+   - 在完全相同的提示词、模型与会话笔记下，配对对比 `blind`（无工作区路径/符号校验）与 `code-grounded` 归并，量化会话外静默重构后的过期引用泄漏率（`80.0% -> 0.0%`）与净 Token 成本变化。
+4. **跨会话记忆与接地专项基准（`npm run eval:memory`）**：
+   - 覆盖 9 类正交场景：跨会话精确召回、MMR 抗无关主题污染、跨工作区隔离、**代码删改后的陈旧记忆校准淘汰**、多会话矛盾消解、过程噪声过滤、常规问答 `NO_REPLY` 克制、超长多主题自动分拆与 FTS5 召回、以及凭据双端脱敏与 Prompt Injection 指令权免疫。

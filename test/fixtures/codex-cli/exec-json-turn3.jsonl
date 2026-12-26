@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a21832-9859-7bc0-b691-bd5ba987cb6f"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"(reply text)"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'cat \"data3.txt\"'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'cat \"data3.txt\"'","aggregated_output":"row-3-1\nrow-3-2\nrow-3-3\nrow-3-4\nrow-3-5\nrow-3-6\nrow-3-7\nrow-3-8\nrow-3-9\nrow-3-10\nrow-3-11\nrow-3-12\nrow-3-13\nrow-3-14\nrow-3-15\nrow-3-16\nrow-3-17\nrow-3-18\nrow-3-19\nrow-3-20\nrow-3-21\nrow-3-22\nrow-3-23\nro","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"(reply text)"}}
+{"type":"turn.completed","usage":{"input_tokens":122100,"cached_input_tokens":97664,"cache_write_input_tokens":0,"output_tokens":447,"reasoning_output_tokens":0}}

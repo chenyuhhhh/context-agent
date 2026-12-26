@@ -1,22 +1,91 @@
+import { existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
+import { isPathInside, resolveSymlinks, resolveSymlinksWithinRoot } from "../tool-policy/path-resolution.js";
+import {
+  buildWorkspaceSensitiveScanIndex,
+  evaluateWorkspacePathSensitivity,
+  isFileContentSensitive,
+  isPathDeniedBySensitiveScan,
+  isSensitiveDirectoryName,
+  isSensitivePath,
+  type WorkspaceSensitiveScanIndex,
+} from "../tool-policy/sensitive-paths.js";
 import type { ChangedFile } from "./results.js";
 import type { RunMeasurement, RunRequest } from "./run-manager.js";
 
 interface FileState { size: number; mtimeMs: number }
 interface LocalSnapshot { roots: string[]; files: Map<string, FileState>; directories: Set<string>; truncated: boolean }
 
-const SKIP_DIRECTORIES = new Set([".git", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox"]);
+const SKIP_DIRECTORIES = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".tox",
+  "references",
+  ".benchmark",
+  "benchmark-results",
+  "dist",
+  "release",
+]);
 const MAX_ENTRIES = 50_000;
 const MAX_REPORTED_CHANGES = 2_000;
-const SENSITIVE = /(^|[\\/])(\.ssh|\.aws|\.gnupg|credentials?|auth\.json)([\\/]|$)/i;
 
-async function collect(roots: string[]): Promise<LocalSnapshot> {
+function resolveRootSafe(target: string): string {
+  try {
+    return resolveSymlinks(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isExternalPathSensitive(target: string): boolean {
+  if (isSensitivePath(target)) return true;
+  try {
+    const real = resolveSymlinks(target);
+    if (isSensitivePath(real) || isFileContentSensitive(real)) return true;
+  } catch {
+    // Non-existent or inaccessible path: rely on lexical classification above.
+  }
+  return false;
+}
+
+async function collect(roots: string[], projectRoot: string): Promise<LocalSnapshot> {
+  const realProjectRoot = resolveRootSafe(projectRoot);
+  let workspaceScanIndex: WorkspaceSensitiveScanIndex | undefined;
+  if (existsSync(realProjectRoot)) {
+    try {
+      workspaceScanIndex = buildWorkspaceSensitiveScanIndex(realProjectRoot);
+    } catch {
+      workspaceScanIndex = undefined;
+    }
+  }
+
   const files = new Map<string, FileState>();
   const directories = new Set<string>();
   let truncated = false;
-  const visit = async (target: string): Promise<void> => {
+
+  const isExcludedInsideProject = (target: string): boolean => {
+    const resolved = resolveSymlinksWithinRoot(realProjectRoot, target, { aliasRoot: projectRoot });
+    if (!resolved.inside) return true;
+    if (workspaceScanIndex && isPathDeniedBySensitiveScan(workspaceScanIndex, resolved.real)) {
+      return true;
+    }
+    const evalResult = evaluateWorkspacePathSensitivity(realProjectRoot, target, { aliasRoot: projectRoot });
+    return !evalResult.inside || evalResult.sensitive;
+  };
+
+  const visit = async (target: string, insideProject: boolean): Promise<void> => {
     if (files.size >= MAX_ENTRIES) { truncated = true; return; }
+    if (insideProject) {
+      if (target !== projectRoot && target !== realProjectRoot && isExcludedInsideProject(target)) {
+        return;
+      }
+    } else if (isExternalPathSensitive(target)) {
+      return;
+    }
     let info;
     try { info = await lstat(target); } catch { return; }
     if (info.isSymbolicLink()) {
@@ -31,21 +100,25 @@ async function collect(roots: string[]): Promise<LocalSnapshot> {
     let entries;
     try { entries = await readdir(target, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      if (entry.isDirectory() && SKIP_DIRECTORIES.has(entry.name)) continue;
-      await visit(path.join(target, entry.name));
+      if (entry.isDirectory() && (SKIP_DIRECTORIES.has(entry.name) || isSensitiveDirectoryName(entry.name))) continue;
+      await visit(path.join(target, entry.name), insideProject);
       if (truncated) return;
     }
   };
-  for (const root of roots) await visit(root);
+  for (const root of roots) {
+    const insideProject = isPathInside(projectRoot, root) || isPathInside(realProjectRoot, root);
+    await visit(root, insideProject);
+  }
   return { roots, files, directories, truncated };
 }
 
 function explicitAbsoluteTargets(task: string, projectRoot: string): string[] {
+  const realProjectRoot = resolveRootSafe(projectRoot);
   const matches = task.match(/\/(?:[A-Za-z0-9._+@-]+\/?)+/g) ?? [];
   return [...new Set(matches.map((item) => item.replace(/[.,:;)]+$/, "")).filter((item) => {
-    if (item === projectRoot || item.startsWith(`${projectRoot}${path.sep}`)) return false;
+    if (isPathInside(projectRoot, item) || isPathInside(realProjectRoot, item)) return false;
     if (item === "/" || item.startsWith("/dev/") || item.startsWith("/proc/") || item.startsWith("/sys/")) return false;
-    return !SENSITIVE.test(item);
+    return !isExternalPathSensitive(item);
   }))].slice(0, 16);
 }
 
@@ -71,11 +144,11 @@ export function createLocalRunMeasurement(projectRoot: string, options: { includ
   return {
     begin: (_runId: string, request: RunRequest) => {
       const roots = [root, ...(options.includeTaskAbsolutePaths ? explicitAbsoluteTargets(request.task, root) : [])];
-      return collect([...new Set(roots)]);
+      return collect([...new Set(roots)], root);
     },
     changedFiles: async (value) => {
       const before = value as LocalSnapshot;
-      const after = await collect(before.roots);
+      const after = await collect(before.roots, root);
       const changed: ChangedFile[] = [];
       const addedDirectories = topChangedDirectories(after.directories, before.directories);
       const deletedDirectories = topChangedDirectories(before.directories, after.directories);

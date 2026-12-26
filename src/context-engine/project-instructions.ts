@@ -67,7 +67,6 @@ export async function loadProjectInstructions(options: ProjectInstructionsOption
       content,
       projectId: options.projectId,
       section: "Constraints",
-      normative: options.trusted,
     })];
   }
   return [];

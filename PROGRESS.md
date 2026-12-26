@@ -1,11 +1,11 @@
 # 项目构建进度
 
-> 最后更新：2026-09-01（阶段 24 第十二轮复审修复）
-> 依据：[DESIGN.md](./DESIGN.md) 第 13 节实现顺序。
+> 最后更新：2026-11-25（阶段 27：沙箱/Safe-Git 纵深收口、会话内压缩观察账本 Compaction Ledger 与受控压力评测）
+> 依据：[DESIGN.md](./DESIGN.md) v0.2 基线。
 
 ## 总体状态
 
-**阶段 1–24 已完成**。Guarded MVP、Docker Isolated 工具后端与可复现评测底座均可用；付费模型实验与普通验证保持分离。Memory current-head、forget、append/note consumption 已共享 crash-release coordination transaction，完整 generation journal 可恢复 projection，当前已知数据丢失与遗忘复活 P0 均关闭。
+**阶段 1–27 已完成**。在 v0.2 架构收敛基础上，进一步完成全链路纵深防御与压缩边界状态保留升级：统一 `bwrap` 沙箱、宿主 `GuardedToolPolicy`、`safe-git`（`GIT_CONFIG_COUNT` 全配置中和 + `worktree add --no-checkout`）与 `validateWorktreePatch` 的 Git/敏感路径保护画像；默认上线会话内观察账本（Compaction Ledger v2）+ `recall_output` + `grep` 零命中回退，在未接触独立保留集 `holdout2`（36 组双臂交替试验，9 簇）上将严格发现保留率从 **21% 提升至 72%（+51.6 pp，$p = 0.0039$）**；并通过 `N=20` 代码接地归并配对消融（过期引用泄漏率 **80.0% -> 0.0%**）与 **44 个测试文件 / 628 项 Hermetic 回归测试**。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -33,6 +33,9 @@
 | 22 | 第十轮复审修复：bounded append、generation winner 与 forget | ✅ 已被阶段 23 取代 |
 | 23 | 第十一轮复审修复：revision、range identity 与 forget epoch | ✅ 已被阶段 24 取代 |
 | 24 | 第十二轮复审修复：事务化 head/forget、expected identity 与恢复 journal | ✅ 已完成 |
+| 25 | 委派路由接线修复：Task Plan 接入、任务生命周期、审批与派发校验闭环 | ⤳ 已被阶段 26 精简取代 |
+| 26 | v0.2 架构收敛：bwrap 内核沙箱、Git Worktree 并行委派、代码接地分层记忆与 9/9 实测 | ✅ 已完成 |
+| 27 | 沙箱/Safe-Git 纵深加固、会话内 Compaction Ledger + 输出回溯、受控消融与强制压缩压力基准 | ✅ 已完成 |
 
 ## 阶段 1：基础 CLI 与 Pi SDK 底座
 
@@ -943,14 +946,107 @@ npm run build      通过
 npm run verify     通过（连续 2 次）
 ```
 
+## 阶段 25：委派路由接线修复
+
+**状态：已完成**
+
+对多 agent 交接与任务分配做专项审查。交接的机制层可靠 —— 角色工具表冻结、`ROLE_TOOLS` 二次校验、子会话拿不到 `delegate_*` 因而递归委派在结构上不可能、证据按 toolCallId 校验且自称通过会被观测到的工具失败推翻。问题集中在语义层与状态层。
+
+判断依据：
+
+- **ADR-0007 的 Task Plan 从未接线。** `DelegationScheduler.#validatePlan` 中"只有 execution-owned 步骤才能交给 Execution"是唯一能把路由变成不变量的规则，但 `delegation-tools.ts` 从不传 `plan`，该函数首行即返回 —— 对每一次真实委派都是空转。`uiState.plan` 全仓库无赋值，`/plan` 恒为空；`evaluateCompletion` 只在导出与单测中被调用。未接线部分的单元测试全部通过，因而长期不可见；
+- **路由已塌缩为单角色。** `benchmark-results/2026-08-22T09-12-39.232Z/` 四任务为 Research 0 / Execution 16，`build-cython-ext` 的 Research 由 9 降至 0 而成本由 $1.97 升至 $4.22。成因是工具描述不对称：Research 由一串禁令定义，Execution 由能力定义，叠加混合任务"立即 blocked"要求，委派 Research 的期望收益被压到最低，其并行与免锁优势闲置；
+- **只读硬拒会误杀正确路径。** `EXPLICIT_READ_ONLY_EXECUTION` 按措辞而非能力判断并抛错。用它匹配那次 4/4 成功的 pilot，命中 2 条真实委派，正是 `four-task-coordination.md` 记录为正确的两次（含响应 Shadow 证据缺口、随后通过外部 verifier 的那次）；
+- **`activeTaskId` 每会话只生成一次。** `!activeTaskId` 条件使 direct budget 的"一次原子单文件修改"在首个任务用尽后，整个会话的直接编辑永久被拒。
+
+已完成内容：
+
+- 新增 [`PlanRegistry`](./src/orchestration/plan-registry.ts) 作为活动 Task Plan 的权威持有者，并新增模型可调用的 [`record_task_plan` / `update_task_step`](./src/orchestration/plan-tools.ts)；plan id 强制取活动 task id，模型给出的 id 无法指向其他任务的计划；
+- `delegate_research` / `delegate_execution` 携带 plan 进入调度，`#validatePlan` 的 step ownership 校验首次真正生效；plan 变更发布到 `uiState.plan`，`/plan` 与计划 widget 有内容可渲染；
+- 每个 agent turn 续期 `activeTaskId`，`agent_end` 且 `willRetry` 为假时清除（重试仍属同一用户任务），direct budget 逐任务恢复额度；
+- 两个委派工具改为能力导向表述；Research 契约改为交付混合任务的静态部分并把其余标注为越界供 Orchestrator 路由，仅在无静态部分可答时 blocked；
+- 只读 Execution 委派由确定性拒绝改为附在结果上的 advisory；
+- 在 completion 扩展中运行 `evaluateCompletion`，未结步骤作为 advisory 随 Shadow 报告送达并记入 `completion_gate` 事件。依 ADR-0028 保持 advisory 而非硬阻断：只有 Orchestrator 判断任务状态；
+- 新增 [ADR-0033](./docs/adr/0033-enforce-delegation-routing-through-the-task-plan.md) 与审查记录 [`docs/evaluation/delegation-routing-review.md`](./docs/evaluation/delegation-routing-review.md)。
+
+主要文件：
+
+- [`src/orchestration/plan-registry.ts`](./src/orchestration/plan-registry.ts)
+- [`src/orchestration/plan-tools.ts`](./src/orchestration/plan-tools.ts)
+- [`src/orchestration/delegation-tools.ts`](./src/orchestration/delegation-tools.ts)
+- [`src/agent-runtime/contracts.ts`](./src/agent-runtime/contracts.ts)
+- [`src/shadow/completion-extension.ts`](./src/shadow/completion-extension.ts)
+- [`src/app-shell/runtime.ts`](./src/app-shell/runtime.ts)
+
+### 第二轮：调度闭环修复
+
+首轮接线通过了单元测试，但闭环仍有缺口。第二轮据此收口，详见 [调度闭环修复](./docs/evaluation/delegation-routing-follow-up.md)：
+
+- **任务不等于 agent run。** 首轮按 `agent_start` 续期任务，把重试、压缩续跑与扩展 follow-up 都算作新任务。改为 [`task-lifecycle-extension.ts`](./src/orchestration/task-lifecycle-extension.ts)：仅新的空闲用户输入开启任务，Context、委派、Main 日志与 Shadow 共用同一 id；
+- **校验不再可选。** 首轮 plan 为可选参数，未传即跳过校验。现要求有效 plan、stepId、owner 匹配、步骤 running 且依赖 completed；Shadow 作为观察者豁免。同一步骤禁止并发重复派发，排队取消不再占用容量或残留 Execution 屏障；
+- **记录、授权、验收分离。** `record_task_plan` 只产生 proposed；新增 `approve_task_plan` 走既有审批策略，风险/跨文件计划需 UI 确认，非交互需主机显式 `--auto-approve`（评测适配器显式传入，不按评测模式暗中豁免）。模型无法通过工具参数自行开启自动批准。新增 `update_task_status` 作为收尾入口；
+- **结构检查不是证据验收。** 首轮用空 evidence 与伪造的 recorded 标志调用完整 completion gate。改为独立的 [`plan-settlement-extension.ts`](./src/orchestration/plan-settlement-extension.ts)，日志标记 `scope: plan_structure_only`，未收尾至多提醒一次；
+- **过期审查不串任务。** Completion Shadow 在派发时捕获任务 id 与计划 revision，过期结果保留用量审计但不投递给新任务；
+- **策略拒绝必须抛错。** 独立复核确认 `pi-agent-core/dist/agent-loop.js:470` 对正常返回值硬编码 `isError: false`，仅 throw 才置 true —— 原 `deny()` 返回带 `isError: true` 的对象，**被拒绝的修改一直被记为成功的工具调用**。已改为抛出错误；
+- **并行入口接通。** Research 工具改为 parallel，Main 的 edit/write/bash 与计划变更保持 sequential，避免同批 Research 与直接修改/构建重叠。
+
+验证记录：
+
+```text
+npm run typecheck  通过
+npm test           16 个测试文件、180 个测试通过（阶段 24 为 144）
+npm run build      通过
+npm run verify     通过
+付费 trial         本轮未运行
+```
+
+新增三个回归测试文件：[`plan-policy.test.ts`](./test/plan-policy.test.ts)（缺 plan/stepId、角色错配、状态与依赖未满足、重复派发、排队取消、审批拒绝与过期、事务回滚）、[`completion-lifecycle.test.ts`](./test/completion-lifecycle.test.ts)（任务边界、压缩/重试/补充输入的连续性、结构检查与提醒去重、旧任务审查归属）、[`delegation-integration.test.ts`](./test/delegation-integration.test.ts)（真实产品会话中的重试、advisory follow-up、双 Research 并行与日志 id 一致）。全部使用脚本化 provider，不涉及付费模型或网络。
+
+**限制：** 路由塌缩是模型行为问题，工具描述改写能否把 Research 调度率拉回必须由真实 A/B trial 判定，本轮未运行；Research 调用次数本身不是成功指标。验收 explanation 是 Orchestrator 的判断，不是经工具证据交叉验证的事实，逐标准证据归集仍未实现。计划为内存态、按任务丢弃，不支持跨进程恢复。
+
+## 阶段 26：v0.2 架构收敛与双主线深度升级
+
+**状态：已完成**
+
+做减法，并做深两个关键工程维度（详见 [ADR-0034](./docs/adr/0034-replace-plan-bureaucracy-and-probabilistic-shadows-with-worktree-delegation.md) 与 [ADR-0035](./docs/adr/0035-enforce-kernel-process-confinement-with-bubblewrap-and-code-grounded-memory.md)）：
+
+- **编排减法与 Git Worktree 并行隔离**：移除强制 6 步打卡 `TaskPlan` 审批状态机、单文件直接修改预算及占 Pilot 35%+ 成本的随机概率 `Shadow` 旁路；新增 [`WorktreeManager`](./src/orchestration/worktree-manager.ts)，支持 `delegate_execution(isolation="worktree")` 在独立临时检出中多路并发编码与测试，提取二进制安全补丁经 `apply_worktree_run` 原子落地；
+- **Bubblewrap 内核进程沙箱与钩子写保护**：新增 [`BubblewrapSandbox`](./src/sandbox/bwrap-sandbox.ts)，以毫秒级开销实施 `/` 只读、`--unshare-net` 断网、凭据/`.env` 遮蔽，并在 `lstat` 校验非软链且 `nlink === 1` 后对 `.git/hooks`、`.git/config`、`.husky` 叠加 `--ro-bind` 写保护；同时以内核只读 VFS 安全解锁 `Research` 子代理的只读 `bash`（`git log/diff`、`python3 -c`）；
+- **代码接地分层记忆与 SQLite FTS5 混合检索**：在保留多进程 `O_APPEND` + `coordination.sqlite` 纪元栅栏与 generation journal 崩溃恢复底座之上，新增 [`grounding.ts`](./src/memory/grounding.ts) 核验记忆引用的真实文件与符号、[`partitionConsolidatedTopics`](./src/memory/consolidate.ts) 自动拆出 `topics/*.md` 专题文件，以及 [`MemorySearchIndex`](./src/memory/memory-index.ts)（SQLite FTS5 `bm25` × 来源权重 × 14 天半衰期衰减 + MMR 重排）；
+- **配对评测对账修复与 9/9 真模型记忆基准**：修正 [`harbor_agent.py`](./evaluation/terminal_bench/harbor_agent.py) 中 `pi-baseline` 调用计数缺失与 Orchestrator 用量去重逻辑；新增 9 场景跨会话记忆基准并在 `openai-codex/gpt-5.6-luna` 实测达成 **9/9 (100.0%，9 calls，$0.002450)**（见 [`docs/evaluation/memory-live-benchmark.md`](./docs/evaluation/memory-live-benchmark.md)）。
+
+验证记录：
+
+```text
+npm run verify                             13 个测试文件、130 个测试通过
+npm run smoke:sandbox                      bubblewrap 0.9.0 冒烟通过
+node scripts/memory-eval.mjs --live --yes  9/9 (100.0%), $0.002450
+npm run benchmark:prepare && check         Harbor 0.21.0 打包与配对配置校验通过
+```
+
+## 阶段 27：沙箱/Safe-Git 纵深收口、会话内压缩账本与受控压力评测
+
+**状态：已完成**
+
+围绕安全边界一致性与长会话压缩失忆问题完成深水区加固与实证闭环（详见 [ADR-0036](./docs/adr/0036-preserve-compacted-session-state-with-in-session-ledger-and-output-recall.md)）：
+
+- **统一安全与敏感路径策略底座**：新增 [`safe-git.ts`](./src/tool-policy/safe-git.ts)（强制 `git >= 2.31`、清空继承 `GIT_*`、拒绝前置全局参数、通过 `GIT_CONFIG_COUNT/KEY/VALUE` 中和钩子/外部驱动/GPG 签名器，要求 `worktree add --no-checkout` 后在新建 worktree 内中和检出）、[`git-protection.ts`](./src/tool-policy/git-protection.ts)（全树 `.git` 条目、子模块、`core.hooksPath` / `core.attributesFile` / `[includeIf]` 跨软链解析与 `O_NOFOLLOW | O_NONBLOCK` 非阻塞读取）及 [`sensitive-paths.ts`](./src/tool-policy/sensitive-paths.ts)（共享工作区扫描、256 KiB 私钥前缀嗅探与 `(dev, ino)` 硬链接追踪），并在 [`WorktreeManager`](./src/orchestration/worktree-manager.ts) 落地整包补丁审计 `validateWorktreePatch`；
+- **会话内压缩观察账本（Compaction Ledger）与双通道输出回溯**：新增 [`src/context-engine/compaction/`](./src/context-engine/compaction/)，在会话压缩时以 `medium` 思考等级抽取结构化环境观察并索引 `>1,500` 字符临时工具输出，提供 `recall_output(query=...)` 全局检索与非单文件 `grep` 零命中自动回退（`250 ms` `vm.Script` 预算 + 脱敏 + `data-untrusted="true"` 标记）；修复 `MemoryRunner` 逐次思考等级向下钳制（`clampThinkingLevelDown`）与超时单调计费汇总；
+- **受控配对消融与强制压缩压力评测体系**：完成 `N=20` 组代码接地归并真机配对消融（[`memory-grounding-ablation.md`](./docs/evaluation/memory-grounding-ablation.md)，过期引用泄漏率 **80.0% -> 0.0%**，成本净降 **8.1%**），并建成覆盖 `dev` / `test` / `holdout2` / `holdout3` 的 30 轮强制压缩压力测试、离线抽取召回与 `rejudge` 框架（[`compaction-probe.ts`](./src/evaluation/compaction-probe.ts)、[`compaction-stress.ts`](./src/evaluation/compaction-stress.ts)、[`extraction-recall.ts`](./src/evaluation/extraction-recall.ts)），在 `holdout2` 达成 **21% -> 72%（+51.6 pp，$p = 0.0039$）** 严格发现保留率与 `90.7%` 稳定缓存份额；
+- **Hermetic 测试防线**：新增 [`setup-hermetic.ts`](./test/setup-hermetic.ts)，单测启动自动清空 60+ 模型凭据环境变量并阻断非回环网络请求。
+
+验证记录：
+
+```text
+npm run typecheck                                        通过
+npm test                                                 44 个测试文件、628 个测试通过
+node scripts/grounding-ablation.mjs --trials 5 --live    80.0% -> 0.0% 过期泄漏率 ($0.010908)
+compaction-stress holdout2 (36 trials, 9 clusters)       21% -> 72% (+51.6 pp, p = 0.0039)
+```
+
 ## 下一步
 
-- Shadow 的稳定内核保持为低频、异步、独立、可取消的“观察者”，不要求把固定审阅类型写死进主流程。
-- 后续提供高度可定制的 Shadow registry：用户可读写的职责定义、按 Shadow 启用/禁用、Session 级 pause/resume、模型与工具白名单、概率、超时及调试策略；AI 修改持久配置前必须展示差异并取得用户确认。该能力当前只记录为 backlog，尚未实现。
-- 继续使用独立 Terminal-Bench trial 检查 Orchestrator、Research、Execution 与 Shadow 的实际协同；重点审阅 Shadow 参数调整后的及时性与建议价值，以及 Research 委派时机、任务边界、证据产出和是否发生不必要调度。
-- 新旧 Shadow 语义的 trial 不混合汇总。
-- 阶段 10 前后的 trial 同样不混合汇总：`full` 口径已变（评测不再启用长期记忆），`benchmark-results/` 中的历史数据产生于旧记忆系统，不能与新数据直接比较。
-- 记忆的跨会话专项评测（独立数据目录、first session / mutation / next session 三阶段）尚未以真实模型运行，目前只有确定性链路测试。
+- 运行最终 Terminal-Bench 2.1 配对实验（`pi-baseline` vs `single-agent` vs `full`，同 `gpt-5.6-sol` 与固定 seed），产出完整的成功率、Bootstrap 95% CI、耗时与成本对比表。
 
 ## 维护规则
 

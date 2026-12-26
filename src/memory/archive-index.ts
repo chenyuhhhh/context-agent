@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ArchiveArtifactKind, ArchiveArtifactRecord, RetrievalStore } from "./sqlite.js";
 
 const CURATED_KINDS = new Set<ArchiveArtifactKind>([
-  "user-message", "approved-plan", "run-result", "working-note", "shadow-report",
+  "user-message", "run-result", "working-note",
 ]);
 
 export interface ArchiveArtifactInput {

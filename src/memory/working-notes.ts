@@ -21,7 +21,7 @@ export interface WorkingNoteRecord {
 }
 
 export interface AcceptWorkingNoteOptions {
-  actor: "orchestrator" | "research" | "execution" | "shadow";
+  actor: "orchestrator" | "research" | "execution";
   projectId: string;
   sessionId: string;
   taskId: string;
