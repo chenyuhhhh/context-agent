@@ -11,6 +11,7 @@ import {
   type WorkspaceObservationStore,
 } from "../memory/observation-store.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
+import { readUserRules, rulesWithinLimit } from "../memory/user-rules.js";
 import { gatherContext } from "./gather.js";
 import {
   ContextPacketBuilder,
@@ -38,6 +39,8 @@ export interface ProductContextExtensionOptions {
   includeMemory?: boolean;
   /** Carry a short digest of notes from recent sessions that consolidation has not folded in yet. */
   includeRecentNotes?: boolean;
+  /** Carry the user's standing rules, with instruction authority. Needs `memoryStore`. */
+  includeUserRules?: boolean;
   /** Whether to include the "Recent observations" section from unconsolidated workspace observations. Default true when `observationStore` is supplied and `includeMemory !== false`. */
   includeRecentObservations?: boolean;
   /**
@@ -139,6 +142,30 @@ function buildCuratedMemoryCandidates(
         section: "Curated Memory",
         collectedAt: doc.modifiedAt,
         groundingWarning,
+      }),
+    );
+  }
+  return candidates;
+}
+
+/** The only place that builds `user-rule` candidates: everything in them comes from RULES.md. */
+async function readUserRuleCandidates(store: MemoryStore, projectId: string): Promise<ContextCandidate[]> {
+  const candidates: ContextCandidate[] = [];
+  // Global first, so that a project rule is the later of two conflicting ones.
+  for (const scope of ["global", "workspace"] as const) {
+    const rules = await readUserRules(store, scope).catch(() => []);
+    const kept = rulesWithinLimit(rules);
+    if (kept.length === 0) continue;
+    const omitted = rules.length - kept.length;
+    candidates.push(
+      createContextCandidate({
+        id: `user-rules:${scope}`,
+        sourceType: "user-rule",
+        sourceLocation: store.rulesFile(scope),
+        content: kept.map((rule) => `- ${rule.text}`).join("\n"),
+        projectId,
+        section: "User Rules",
+        ...(omitted > 0 ? { sectionNotice: `${omitted} more ${scope} rule(s) exceed the size limit and are not shown.` } : {}),
       }),
     );
   }
@@ -250,6 +277,8 @@ export function createProductContextExtension(options: ProductContextExtensionOp
     let latestRecentSnapshot: RecentObservationsRenderResult | undefined;
     // Notes from parallel sessions keep arriving; reading them once per context keeps the prompt prefix cacheable.
     let recentNotes: { epoch: number | undefined; candidates: ContextCandidate[] } | undefined;
+    // Likewise for rules: one collected from this session is already in the conversation, so it waits for compaction.
+    let userRules: { workspaceEpoch?: number; globalEpoch?: number; candidates: ContextCandidate[] } | undefined;
     let loaded = false;
     let failedClosedOnInput = false;
     let cachedEnvelopeMessage: { role: "user"; content: string; timestamp: number } | undefined;
@@ -273,6 +302,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
       frozenWorkspaceDoc = undefined;
       frozenActiveObservations = undefined;
       recentNotes = undefined;
+      userRules = undefined;
       loaded = false;
       failedClosedOnInput = false;
     };
@@ -354,6 +384,20 @@ export function createProductContextExtension(options: ProductContextExtensionOp
           memories = buildCuratedMemoryCandidates(docs, options.projectId, workspaceRoot);
         }
 
+        if (options.includeUserRules && options.includeMemory !== false && options.memoryStore) {
+          if (
+            !userRules ||
+            !isCurrentMemoryEpoch(userRules.workspaceEpoch, currentWorkspaceEpoch) ||
+            !isCurrentMemoryEpoch(userRules.globalEpoch, currentGlobalEpoch)
+          ) {
+            userRules = {
+              workspaceEpoch: currentWorkspaceEpoch,
+              globalEpoch: currentGlobalEpoch,
+              candidates: await readUserRuleCandidates(options.memoryStore, options.projectId),
+            };
+          }
+        }
+
         if (includeRecentObservations && options.observationStore) {
           const active =
             reuseFrozenWorkspace && frozenActiveObservations !== undefined
@@ -408,6 +452,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
           const globalChanged = !isCurrentMemoryEpoch(currentGlobalEpoch, afterGlobalEpoch);
           if (wsChanged || globalChanged) {
             if (wsChanged) recentNotes = undefined;
+            userRules = undefined;
             if (wsChanged) invalidateScopeSnapshot("workspace");
             if (globalChanged) invalidateScopeSnapshot("global");
             continue;
@@ -507,7 +552,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
         section: "Task",
       });
       const candidates = gatherContext({
-        current: [task, ...instructions, ...memories, ...recentObservations],
+        current: [task, ...instructions, ...(userRules?.candidates ?? []), ...memories, ...recentObservations],
       });
       const packet = builder.build({
         projectId: options.projectId,
@@ -524,7 +569,7 @@ export function createProductContextExtension(options: ProductContextExtensionOp
       }
 
       const ambientCandidates = gatherContext({
-        current: [...instructions, ...memories, ...recentObservations],
+        current: [...instructions, ...(userRules?.candidates ?? []), ...memories, ...recentObservations],
       });
       if (ambientCandidates.length === 0) {
         if (latestRecentSnapshot) {

@@ -10,6 +10,15 @@ import type { MemoryScope, MemoryStore } from "../memory/memory-store.js";
 import { WorkspaceObservationStore } from "../memory/observation-store.js";
 import { redactSecrets } from "../memory/redaction.js";
 import type { RetrievalStore } from "../memory/sqlite.js";
+import {
+  addUserRule,
+  dropUserRule,
+  MAX_USER_RULES,
+  readUserRules,
+  rulesWithinLimit,
+  takeNewUserRules,
+  type UserRule,
+} from "../memory/user-rules.js";
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { SafetyMode } from "../tool-policy/guarded-tools.js";
 
@@ -35,6 +44,8 @@ export interface ProductExtensionOptions {
     setTrusted: (trusted: boolean) => Promise<void>;
   };
   ledgerMode?: boolean;
+  /** Whether saved user rules reach the agent; the commands work either way. */
+  userRules?: boolean;
   startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
   onTrustChanged?: () => Promise<void> | void;
   /** Runs a dreaming pass now; absent when no memory model is available. */
@@ -77,6 +88,25 @@ function describeDream(outcome: DreamOutcome, preview: boolean): string {
     ...outcome.links.map((link) => `~ link [[${link.from}]] in ${link.page || "overview"} -> ${link.to ?? "plain text"}`),
     `Cost: $${outcome.usage.cost.toFixed(4)} (${outcome.usage.modelCalls} calls)`,
   ].join("\n");
+}
+
+async function describeRules(memory: MemoryStore, active: boolean): Promise<string> {
+  const describe = (rule: UserRule): string => {
+    const origin = [rule.at?.slice(0, 10), rule.session && `session ${rule.session.slice(0, 8)}`].filter(Boolean).join(", ");
+    return `${rule.id}  ${rule.text}${origin ? `  (${origin})` : ""}`;
+  };
+  const sections = await Promise.all(
+    (["workspace", "global"] as const).map(async (scope) => {
+      const rules = await readUserRules(memory, scope);
+      const omitted = rules.length - rulesWithinLimit(rules).length;
+      return [
+        `${scope === "workspace" ? "Workspace" : "Global"} rules (${rules.length}/${MAX_USER_RULES}) ${memory.rulesFile(scope)}`,
+        ...(rules.length ? rules.map(describe) : ["(none)"]),
+        ...(omitted > 0 ? [`The last ${omitted} exceed the size limit and do not reach the agent.`] : []),
+      ].join("\n");
+    }),
+  );
+  return [...sections, ...(active ? [] : ["User rules are off in this session; none of these reach the agent."])].join("\n\n");
 }
 
 function rememberEvent(state: ProductUiState, event: ProductEvent): void {
@@ -208,7 +238,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
     }
 
     pi.registerCommand("memory", {
-      description: "Show, verify grounding, list topics/sessions, clear, or export markdown-backed memory",
+      description: "Show, verify grounding, list topics/sessions/rules, clear, or export markdown-backed memory",
       handler: async (raw, ctx) => {
         const [action = "show", ...rest] = raw.trim().split(/\s+/).filter(Boolean);
         try {
@@ -219,6 +249,24 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             output = content
               ? `${memory.memoryFile(scope)}\n\n${content}`
               : `${memory.memoryFile(scope)}\n\n(empty)`;
+          } else if (action === "rules") {
+            const add = /^\s*rules\s+add\s+(--global\s+)?(\S[\s\S]*)$/.exec(raw);
+            if (rest.length === 0) {
+              output = await describeRules(memory, options.userRules === true);
+            } else if (add) {
+              const rule = await addUserRule(memory, add[1] ? "global" : "workspace", {
+                text: add[2]!,
+                session: options.sessionId,
+              });
+              await options.onMemoryChanged?.();
+              output = `Saved ${rule.id}: ${rule.text}`;
+            } else if (rest[0] === "drop" && rest.length === 2) {
+              const rule = await dropUserRule(memory, rest[1]!);
+              await options.onMemoryChanged?.();
+              output = `Removed ${rule.id}: ${rule.text}`;
+            } else {
+              throw new Error("Usage: /memory rules [add [--global] <text>|drop <id>]");
+            }
           } else if (action === "topics") {
             const topics = await memory.listTopics();
             output = topics.length
@@ -292,6 +340,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               ? [
                   `global:       ${memory.memoryFile("global")}`,
                   `workspace:    ${memory.memoryFile("workspace")}`,
+                  `rules:        ${memory.rulesFile("workspace")}`,
+                  `global rules: ${memory.rulesFile("global")}`,
                   `topics:       ${memory.topicsDir}`,
                   `sessions:     ${memory.sessionsDir}`,
                   `observations: ${memory.observationsFile}`,
@@ -301,6 +351,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
               : [
                   `global:    ${memory.memoryFile("global")}`,
                   `workspace: ${memory.memoryFile("workspace")}`,
+                  `rules:     ${memory.rulesFile("workspace")}`,
+                  `global rules: ${memory.rulesFile("global")}`,
                   `topics:    ${memory.topicsDir}`,
                   `sessions:  ${memory.sessionsDir}`,
                 ].join("\n");
@@ -310,10 +362,10 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             await options.onMemoryForget?.(scope, ctx);
             output =
               scope === "global"
-                ? "Cleared global memory."
+                ? "Cleared global memory and global user rules."
                 : options.ledgerMode
-                  ? "Cleared workspace memory, including consolidated knowledge, topic files, search index, observations, pending files, and session notes."
-                  : "Cleared workspace memory, including consolidated knowledge, topic files, search index, and pending session notes.";
+                  ? "Cleared workspace memory, including user rules, consolidated knowledge, topic files, search index, observations, pending files, and session notes."
+                  : "Cleared workspace memory, including user rules, consolidated knowledge, topic files, search index, and pending session notes.";
           } else if (action === "dream") {
             if (!options.dream) throw new Error("Dreaming needs a memory model; configure one or pass --memory-model.");
             const preview = rest[0] === "preview";
@@ -325,13 +377,17 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
           } else if (action === "export") {
             await mkdir(options.exportsDirectory, { recursive: true, mode: 0o700 });
             const file = path.join(options.exportsDirectory, `memory-${Date.now()}.md`);
-            const [globalMemory, workspaceMemory, topics, notes] = await Promise.all([
+            const [globalRules, workspaceRules, globalMemory, workspaceMemory, topics, notes] = await Promise.all([
+              memory.readRulesDocument("global"),
+              memory.readRulesDocument("workspace"),
               memory.readCurated("global"),
               memory.readCurated("workspace"),
               memory.listTopics(),
               memory.listSessionNotes(),
             ]);
             const document = [
+              ...(globalRules.trim() ? [`# Global rules\n\n${globalRules.trim()}`] : []),
+              ...(workspaceRules.trim() ? [`# Workspace rules\n\n${workspaceRules.trim()}`] : []),
               `# Global\n\n${globalMemory || "(empty)"}`,
               `# Workspace\n\n${workspaceMemory || "(empty)"}`,
               ...topics.map((topic) => `# Topic ${topic.slug}\n\n${topic.content}`),
@@ -342,8 +398,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
           } else {
             throw new Error(
               options.ledgerMode
-                ? "Usage: /memory [show [global|workspace]|topics|grounding|sessions|dream [preview]|quarantined|retry [id]|path|forget [global|workspace]|export]"
-                : "Usage: /memory [show [global|workspace]|topics|grounding|sessions|dream [preview]|path|forget [global|workspace]|export]",
+                ? "Usage: /memory [show [global|workspace]|rules [add [--global] <text>|drop <id>]|topics|grounding|sessions|dream [preview]|quarantined|retry [id]|path|forget [global|workspace]|export]"
+                : "Usage: /memory [show [global|workspace]|rules [add [--global] <text>|drop <id>]|topics|grounding|sessions|dream [preview]|path|forget [global|workspace]|export]",
             );
           }
           await record({ category: "memory", type: `memory_${action}` });
@@ -361,6 +417,18 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         startupNotified = true;
         for (const notification of options.startupNotifications) {
           ctx.ui.notify(notification.message, notification.level);
+        }
+      }
+      if (ctx.hasUI && options.userRules) {
+        const fresh = await takeNewUserRules(memory).catch(() => []);
+        if (fresh.length > 0) {
+          ctx.ui.notify(
+            [
+              `${fresh.length} user rule(s) collected from your earlier messages. /memory rules to review, /memory rules drop <id> to remove.`,
+              ...fresh.map((rule) => `${rule.id}  ${rule.text}`),
+            ].join("\n"),
+            "info",
+          );
         }
       }
       await record({ category: "lifecycle", type: "session_start", data: { reason: event.reason } });

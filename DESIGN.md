@@ -88,7 +88,7 @@ context-agent CLI
 
 ### 3.3 指令权隔离的最小上下文包 (`src/context-engine/`)
 
-- 仅组装模型无法自行调用工具获取的三项内容：`Task`（当前请求，`instruction-authority="true"`）、`Constraints`（项目指令文件，仅 `/trust project` 后 `instruction-authority="true"`，默认作为外部无权限数据）、`Curated Memory`（`instruction-authority="false"`）。
+- 仅组装模型无法自行调用工具获取的四项内容：`Task`（当前请求，`instruction-authority="true"`）、`Constraints`（项目指令文件，仅 `/trust project` 后 `instruction-authority="true"`，默认作为外部无权限数据）、`User Rules`（用户规则原文，`instruction-authority="true"`，没有规则时不出现）、`Curated Memory`（`instruction-authority="false"`）。
 - 每次组装时对工作区记忆执行实时 `verifyMemoryGrounding`：若历史记忆提到的文件或符号已在仓库中删除/重命名，自动注入 `<grounding-drift>` 警告，防止过时架构描述误导当前决策。
 
 ### 3.4 崩溃安全与代码接地的分层记忆 (`src/memory/`)
@@ -96,9 +96,11 @@ context-agent CLI
 ```text
 <dataDir>/memory/
   MEMORY.md                      全局用户偏好（仅显式 remember 追加）
+  RULES.md                       全局用户规则（仅 /memory rules add --global 或手动编辑）
   .global-coordination.sqlite    全局追加与 forget 顺序栅栏
   <project>-<hash>/
     MEMORY.md                    工作区显式追加日志（O_APPEND）
+    RULES.md                     工作区用户规则，逐字原文，可手动编辑
     CONSOLIDATED.md              内联主记忆与主题索引（≤8K 字符，原子替换）
     topics/<slug>.md             溢出专题文档（按需通过 search_memory / get_memory 读取）
     sessions/<sid>-<digest>.md   Flush 抽取的追加式会话笔记
@@ -108,6 +110,7 @@ context-agent CLI
     memory-search.sqlite         派生的 SQLite FTS5 分块检索缓存（forget 时同步清除）
 ```
 
+- **用户规则（`user-rules.ts`，[ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md)）**：记忆模型只在用户输入里指认句子，由程序逐字比对、扩展到完整句子或列表项、排除仅限本次会话或任务的要求，再写入 `RULES.md`。输入取自 Pi 的 `input` 事件，剔除扩展输入、文件块、代码块、引用和超过 4,000 字符的内容。在空闲、压缩和退出时提取，压缩不等待它完成。本会话新收的规则到压缩后或下个会话才注入，不改变提示前缀。是否提高规则遵守率没有做过对照。
 - **代码接地归并（Code-Grounded Consolidation）**：归并前扫描既有记忆与待处理笔记中的仓库路径及反引号符号，核验真实工作区后生成 `Workspace grounding verification` 报告一并送入归并模型，主动淘汰已被重构移除的历史结论。
 - **分层容量扩展**：当归并产物超过内联预算（8K 字符）或标记专题指令时，`partitionConsolidatedTopics` 自动将细分章节拆入 `topics/<slug>.md` 并在 `CONSOLIDATED.md` 生成 `## Topic Index`，使每轮固定上下文开销恒定有界，同时总记忆容量可扩展至 48K+。
 - **混合检索（`MemorySearchIndex`）**：按 Markdown 标题分块并记录起止行号，使用 SQLite FTS5 `bm25()` 词项相关性 × 来源权重（`curated=1.0`, `topic=0.95`, `session-note=0.85`）× 会话笔记指数时间衰减（半衰期 14 天，主记忆常青）计算得分，再经 MMR（`λ=0.75`）多样性重排消除重复笔记。

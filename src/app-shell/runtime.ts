@@ -58,6 +58,7 @@ import {
 } from "../memory/memory-runner.js";
 import { MemoryStore } from "../memory/memory-store.js";
 import { createMemoryTools } from "../memory/memory-tools.js";
+import { createUserRulesExtension, type UserRulesEvent } from "../memory/user-rules-extension.js";
 import { DEFAULT_DREAM_CONFIG, dreamMemory, type DreamOutcome } from "../memory/dream.js";
 import { TranscriptStore } from "../memory/transcripts.js";
 import {
@@ -115,6 +116,7 @@ export interface ProductLedgerOptions {
 
 export interface ProductRuntimeObserver {
   onFlush?: (event: FlushEvent) => void;
+  onUserRules?: (event: UserRulesEvent) => void;
   onConsolidation?: (outcome: ConsolidationOutcome) => void;
   onDream?: (outcome: DreamOutcome) => void;
   onContextPacket?: (packet: ContextPacket) => void;
@@ -166,6 +168,13 @@ export interface CreateProductRuntimeOptions {
    * opt-in until a multi-session evaluation shows a gain; `/memory dream` works in every mode.
    */
   memoryMode?: ProductMemoryMode;
+  /**
+   * Keep the user's standing rules verbatim in `RULES.md` and give them to later sessions with
+   * instruction authority. Needs `features.memory`. Default `true` for normal sessions and `false`
+   * when `evaluation` is set. `memoryMode: "ledger"` only injects saved rules: it has its own pass
+   * over user instructions.
+   */
+  userRules?: boolean;
   /**
    * Enable the in-session observation ledger v2 + `recall_output` when `memoryMode` is not
    * `"ledger"` (matching the `ledger2` evaluation arm: version 2, compaction-only, no workspace
@@ -313,6 +322,7 @@ export async function createProductRuntime(
     const memoryMode: ProductMemoryMode = options.memoryMode ?? "legacy-flush";
     const useLedgerMemory = runtimeFeatures.memory && memoryMode === "ledger";
     const useDreamMemory = runtimeFeatures.memory && memoryMode === "dream";
+    const useUserRules = runtimeFeatures.memory && (options.userRules ?? !options.evaluation);
     const useInSessionCompactionLedger =
       !useLedgerMemory && (options.compactionLedger ?? !options.evaluation);
     const carryPolicy: CarryPolicy = options.ledger?.carryPolicy ?? "workspace-only";
@@ -478,6 +488,7 @@ export async function createProductRuntime(
       sessionId: sessionManager.getSessionId(),
       contextWindow: selectedModel?.contextWindow,
       includeMemory: runtimeFeatures.memory,
+      includeUserRules: useUserRules,
       includeRecentObservations: useLedgerMemory,
       includeRecentNotes: useDreamMemory,
       freezeMemorySnapshot: useLedgerMemory,
@@ -552,6 +563,7 @@ export async function createProductRuntime(
       exportsDirectory: `${paths.logsDir}/exports`,
       state: uiState,
       ledgerMode: useLedgerMemory,
+      userRules: useUserRules,
       startupNotifications,
       trust: {
         root: effectiveCwd,
@@ -776,6 +788,19 @@ export async function createProductRuntime(
       });
     };
 
+    const recordUserRules = (event: UserRulesEvent): void => {
+      const safe = redactValueDeep(event) as UserRulesEvent;
+      options.observer?.onUserRules?.(safe);
+      void eventLog.append({
+        category: "memory",
+        type: "memory_user_rules",
+        projectId: effectiveCwd,
+        sessionId: sessionManager.getSessionId(),
+        status: safe.status,
+        data: { ...safe },
+      });
+    };
+
     const recordLedgerDisabled = (event: { reason: string; contextWindow?: number }): void => {
       const effectiveWindow =
         event.contextWindow ?? (currentSession?.model ? currentSession.model.contextWindow : activeContextWindow);
@@ -858,6 +883,27 @@ export async function createProductRuntime(
               },
             ]
           : [
+              // Ahead of the flush, whose compaction hook waits for its model call.
+              ...(useUserRules
+                ? [
+                    {
+                      name: "context-agent-user-rules",
+                      hidden: true,
+                      factory: createUserRulesExtension({
+                        store: memoryStore,
+                        runner: memoryRunner,
+                        sessionId: sessionManager.getSessionId(),
+                        resolveMaxChars: () =>
+                          memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
+                        isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
+                        track: trackSessionShutdownWork,
+                        signal: sessionShutdown.signal,
+                        onCompactionRules: safeInvalidate,
+                        onEvent: recordUserRules,
+                      }),
+                    },
+                  ]
+                : []),
               {
                 name: "context-agent-memory-flush",
                 hidden: true,

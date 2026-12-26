@@ -36,6 +36,7 @@ Options:
                          Select the memory model (<provider>/<modelId>[:thinking], omit :thinking for product defaults)
       --memory-mode MODE Cross-session memory mode: legacy-flush (default), ledger, or dream
                          (dream: search past sessions, take notes, and review memory in the background)
+      --no-user-rules    Do not collect standing rules from your messages or give saved ones to the agent (default: on)
       --no-compaction-ledger
                          Disable in-session compaction ledger v2 + recall_output (default: on)
       --compaction-ledger
@@ -61,6 +62,7 @@ export interface CliOptions {
   model?: { provider?: string; modelId?: string; thinkingLevel?: ThinkingLevel };
   memoryModel?: { provider: string; modelId: string; thinkingLevel?: ThinkingLevel };
   memoryMode?: ProductMemoryMode;
+  userRules?: boolean;
   compactionLedger?: boolean;
   importPiProviders?: string[];
   evaluation?: { variant?: Exclude<EvaluationVariant, "pi-baseline">; seed?: number };
@@ -151,6 +153,8 @@ export function parseArgs(args: string[]): CliOptions | "help" | "version" {
       }
       options.memoryMode = memoryMode;
       index += 1;
+    } else if (arg === "--no-user-rules") {
+      options.userRules = false;
     } else if (arg === "--compaction-ledger") {
       options.compactionLedger = true;
     } else if (arg === "--no-compaction-ledger") {

@@ -48,6 +48,7 @@ describe("parseArgs", () => {
     expect(parseArgs(["--no-compaction-ledger", "--compaction-ledger", "--print", "task"])).toMatchObject({
       compactionLedger: true,
     });
+    expect(parseArgs(["--no-user-rules", "--print", "task"])).toMatchObject({ userRules: false });
     const defaultParsed = parseArgs(["--print", "task"]);
     expect(typeof defaultParsed === "object" && defaultParsed.compactionLedger).toBeUndefined();
     expect(() => parseArgs(["--memory-mode", "invalid"])).toThrow(/--memory-mode/);
@@ -94,6 +95,7 @@ describe("parseArgs", () => {
     expect(helpText).toContain("--memory-model");
     expect(helpText).toContain("<provider>/<modelId>[:thinking]");
     expect(helpText).toContain("--no-compaction-ledger");
+    expect(helpText).toContain("--no-user-rules");
     expect(helpText).toContain("--compaction-ledger");
     expect(helpText).toContain("default: on");
     expect(helpText).not.toContain("default: off");

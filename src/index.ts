@@ -131,6 +131,12 @@ export {
   type DreamConfig,
   type DreamOutcome,
 } from "./memory/dream.js";
+export { addUserRule, dropUserRule, readUserRules, type UserRule } from "./memory/user-rules.js";
+export {
+  createUserRulesExtension,
+  type UserRulesEvent,
+  type UserRulesExtensionOptions,
+} from "./memory/user-rules-extension.js";
 export { TranscriptStore, type TranscriptEntry, type TranscriptHit, type TranscriptSession } from "./memory/transcripts.js";
 export { backlinksTo, linksIn, repairLinks, type LinkRepair } from "./memory/wiki.js";
 export { createMemoryTools, type MemoryToolContext } from "./memory/memory-tools.js";

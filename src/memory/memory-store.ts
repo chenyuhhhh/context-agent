@@ -318,6 +318,11 @@ export class MemoryStore {
     return path.join(scope === "global" ? this.globalDir : this.workspaceDir, "MEMORY.md");
   }
 
+  /** Standing rules in the user's own words, kept apart from everything a model writes. */
+  rulesFile(scope: MemoryScope): string {
+    return path.join(scope === "global" ? this.globalDir : this.workspaceDir, "RULES.md");
+  }
+
   /** Where consolidation writes. Only ever replaced, never appended to. */
   get consolidatedFile(): string { return path.join(this.workspaceDir, "CONSOLIDATED.md"); }
 
@@ -814,6 +819,7 @@ export class MemoryStore {
         // envelopes in other processes observe the erase immediately (Finding 13).
         this.#setMeta(database, "epoch", this.#meta(database, "epoch") + 1);
         await rm(this.memoryFile(scope), { force: true });
+        await rm(this.rulesFile(scope), { force: true });
       });
       return;
     }
@@ -826,6 +832,7 @@ export class MemoryStore {
       // force handles absence; every other error must reach the command instead of reporting a
       // successful erase while readable content remains.
       await rm(this.memoryFile(scope), { force: true });
+      await rm(this.rulesFile(scope), { force: true });
       await rm(this.consolidatedFile, { force: true });
       await rm(this.topicsDir, { recursive: true, force: true });
       await rm(this.searchIndexFile, { force: true });
@@ -867,6 +874,34 @@ export class MemoryStore {
     // record integrity; the transaction supplies only the erase boundary.
     if (scope === "workspace") await this.#withCoordination(async () => append());
     else await this.#withGlobalCoordination(async () => append());
+  }
+
+  /** Unlike `readMemory`, an unreadable file is an error: an edit based on "" would erase the rules. */
+  async readRulesDocument(scope: MemoryScope): Promise<string> {
+    try {
+      return await readFile(this.rulesFile(scope), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  }
+
+  /** Read-modify-write of the rules file, in the same per-scope order as `forget`. */
+  async editRulesDocument<T>(
+    scope: MemoryScope,
+    edit: (document: string) => { document: string; result: T },
+    expectedEpoch?: number,
+  ): Promise<T> {
+    const run = async (database: DatabaseSync): Promise<T> => {
+      if (expectedEpoch !== undefined && expectedEpoch !== this.#meta(database, "epoch")) {
+        throw new MemoryConflictError(this.rulesFile(scope));
+      }
+      const before = await this.readRulesDocument(scope);
+      const { document, result } = edit(before);
+      if (document !== before) await writeFileAtomic(this.rulesFile(scope), document);
+      return result;
+    };
+    return scope === "global" ? this.#withGlobalCoordination(run) : this.#withCoordination(run);
   }
 
   /** Where a note's consumed-through marker lives. */

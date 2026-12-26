@@ -39,7 +39,7 @@ export interface ProductArmConfig {
   runtimeOptions?: Partial<
     Pick<
       CreateProductRuntimeOptions,
-      "features" | "compaction" | "retry" | "debug" | "memoryMode" | "compactionLedger" | "ledger"
+      "features" | "compaction" | "retry" | "debug" | "memoryMode" | "userRules" | "compactionLedger" | "ledger"
     >
   >;
 }
@@ -181,6 +181,8 @@ export function buildProductProbeRuntimeOptions(
       ...(arm.runtimeOptions?.features ?? {}),
     },
     memoryMode: arm.runtimeOptions?.memoryMode,
+    // Off unless an arm asks, so results stay comparable with runs recorded before user rules existed.
+    userRules: arm.runtimeOptions?.userRules ?? false,
     compactionLedger: arm.runtimeOptions?.compactionLedger ?? false,
     ledger: arm.runtimeOptions?.ledger,
     compaction: arm.runtimeOptions?.compaction ?? plan,

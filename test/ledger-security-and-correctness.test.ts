@@ -75,6 +75,7 @@ import {
   type TornTailRepairEvent,
 } from "../src/memory/observation-store.js";
 import { NodeSqliteStore } from "../src/memory/sqlite.js";
+import { USER_RULES_SYSTEM_PROMPT } from "../src/memory/user-rules-extension.js";
 import { probeBubblewrap } from "../src/sandbox/bwrap-sandbox.js";
 
 const tempDirs: string[] = [];
@@ -4405,6 +4406,8 @@ describe("Product default (Invariant 11): default legacy-flush cross-session pat
         capturedConsolidationPrompts.push(sys);
         return fauxAssistantMessage("## Consolidated\n- Consolidated legacy notes.\n");
       }
+      // The default also collects user rules (ADR-0038), in a call of its own.
+      if (sys === USER_RULES_SYSTEM_PROMPT) return fauxAssistantMessage("[]");
       if (sys.includes("You are a memory assistant.")) {
         capturedFlushPrompts.push(sys);
         return fauxAssistantMessage("NO_REPLY");

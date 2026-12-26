@@ -5,7 +5,7 @@ A high-assurance coding agent harness built on the public Pi SDK (`@earendil-wor
 1. **Deterministic Runtime Assurance & Isolation**:
    - **Linux `bubblewrap` (`bwrap`) Kernel Sandbox**: Millisecond mount + PID + network namespace confinement (`--ro-bind / /`, `--unshare-pid`, `--die-with-parent`, `--unshare-net` by default; `read-only` keeps the workspace read-only even under `/tmp`). A symlinked root `.git` refuses sandbox launch (in both modes) and denies host writes. In `workspace-write` mode, every `.git` entry in the workspace tree (root `.git`, linked-worktree `commonGitDir`/`worktreeGitDir`/`.git` pointer, submodule `.git` gitfiles, and nested `.git/` repos, whose configs and subdirectory-workspace submodules are parsed through `resolveGitProtection`) plus every *existing* git-protected path (`core.hooksPath` and `core.attributesFile` resolved across symlinks including external symlinks pointing back into the workspace, submodule-relative and nested-repo configs, `[include]`/`[includeIf]` targets, `.gitattributes` when drivers are configured, `.husky`, `.gitmodules`, and `.context-agent`) is identity-checked against symlinks, special files, and hardlinks (refusing sandbox launch if any such path — including `.husky`/`.gitmodules`/`.gitattributes`/`.git/hooks` — is itself a symlink) and mounted read-only, while host `edit`/`write` (and `validateWorktreePatch`) uses the same `resolveGitProtection` profile, also protects in-workspace symlink targets of `.husky`/`.gitmodules`/`.gitattributes`/`.git/hooks`, and refuses symlink targets, special files, and targets with `nlink > 1`. Secret masking shares one computed workspace scan (including a bounded scan inside `.git/` directories that skips direct `.git/objects/`, non-blocking `O_NONBLOCK` + `fstat` regular-file inspection up to 256 KiB, `(dev, ino)` hardlink tracking on host, fail-closed `nlink > 1` refusal in `bwrap`, and always-on lexical sensitive-name checks on host reads) plus a home-directory credential deny-list across `bwrap` and host `read`/`grep`/`find`/`ls`.
    - **Parallel Subagent Offloading & Git Worktree Isolation**: Lightweight `delegate_research` (kernel read-only VFS + network-unshared `bash` for safe parallel `git`/`python3` inspection) and `delegate_execution` (`isolation: "worktree"` for concurrent detached Git checkouts created via `--no-checkout` and checked out under neutralized worktree-local `safe-git` — requiring `git >= 2.31`, passing all config/driver/GPG neutralizations via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`, and rejecting leading global git flags and `worktree add --checkout` — validated whole-patch by `validateWorktreePatch` and landed via pre-checked `git apply --check` / `--3way` in `apply_worktree_run`, or `isolation: "shared"` under heartbeat `ExecutionLease`), with independent runtime verification of `changedFiles` and `toolCallId` exit codes.
-   - **Trust-Gated Context Envelope**: Injects only what the model cannot fetch on its own — user request, project instruction file (`AGENTS.override.md` > `AGENTS.md` > `CLAUDE.md`), and curated memory — enforcing `instruction-authority` boundaries (`true` only after explicit `/trust project`).
+   - **Trust-Gated Context Envelope**: Injects only what the model cannot fetch on its own — user request, project instruction file (`AGENTS.override.md` > `AGENTS.md` > `CLAUDE.md`), the user's own standing rules, and curated memory — enforcing `instruction-authority` boundaries (an instruction file gets it only after explicit `/trust project`; memory never does).
 
    **Known limits** (explicitly accepted in the current sandbox design):
    - **Reads outside the workspace inside `bwrap`**: `/` is bound read-only and network is off by default, so reads outside the workspace remain allowed inside `bwrap` (to preserve host toolchains); secret masking is best-effort defense in depth over a deny-list (workspace scan + home-directory credential deny-list), not an allow-list `$HOME` guarantee.
@@ -44,7 +44,29 @@ node dist/cli.js --help
 node dist/cli.js --sandbox --print "Summarize this repository"
 ```
 
-Interactive slash commands: `/context`, `/memory [show|topics|grounding|sessions|dream [preview]|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
+Interactive slash commands: `/context`, `/memory [show|rules|topics|grounding|sessions|dream [preview]|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
+
+---
+
+## User rules (on by default)
+
+When you state a lasting rule ("new functions must start with `px_`"), it is saved word for word and given to later sessions on the project as an instruction. A memory model only points at the sentence. The harness checks that you typed it, takes the whole sentence or list item, and skips anything limited to the current session or task. See [ADR-0038](./docs/adr/0038-keep-user-rules-verbatim-with-instruction-authority.md).
+
+| Command | Effect |
+|---|---|
+| `/memory rules` | List workspace and global rules with their ids |
+| `/memory rules add [--global] <text>` | Add a rule yourself; it applies from the next message |
+| `/memory rules drop <id>` | Remove a rule |
+
+New rules are announced at the next interactive start. They are stored in `RULES.md` (see `/memory path`), which you can edit by hand, up to 40 rules or about 1,500 tokens per file. `/memory forget [global|workspace]` erases that scope's rules too. The current request wins over a rule, and no rule can relax the sandbox or tool policy.
+
+**Cost**: one small memory-model call over what you typed, when the session goes idle, compacts or ends. `--no-user-rules` turns collection and injection off. `--memory-mode ledger` only injects saved rules, and evaluation runs keep the feature off.
+
+**Known limits**:
+- Whether agents follow rules more often this way has not been measured.
+- A short plain-text paste looks the same as typing, so an instruction inside one could be saved. Check the announcement, and drop what you did not mean.
+- Without the `bwrap` sandbox, a shell command the agent runs can edit `RULES.md`, and what it writes there counts as your rule.
+- Input that was not processed before the process was killed is lost.
 
 ---
 
