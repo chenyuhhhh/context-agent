@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
+import { resolveSearchBinary } from "../src/tool-policy/search-binary.js";
 
 const entry = path.resolve("dist/cli.js");
 let root: string;
@@ -19,10 +20,16 @@ beforeEach(async () => {
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
 function run(args: string[], vars: Record<string, string> = {}) {
+  // The subprocess uses an isolated HOME with PI_OFFLINE=1, so forward host-discovered
+  // rg/fd paths (including Pi's managed bin dir) when they are not on system PATH.
+  const rg = resolveSearchBinary("rg", async () => null);
+  const fd = resolveSearchBinary("fd", async () => null);
   return promisify(execFile)(process.execPath, [entry, ...args], {
     cwd: workspace,
     env: {
       HOME: root, PATH: process.env.PATH, PI_OFFLINE: "1", LANG: "C.UTF-8",
+      ...(typeof rg === "string" ? { CONTEXT_AGENT_RG_BINARY: rg } : {}),
+      ...(typeof fd === "string" ? { CONTEXT_AGENT_FD_BINARY: fd } : {}),
       CONTEXT_AGENT_EVAL_RETRY_MAX_RETRIES: "0", ...vars,
     },
     timeout: 25_000,
