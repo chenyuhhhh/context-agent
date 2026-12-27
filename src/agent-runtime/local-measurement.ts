@@ -1,20 +1,19 @@
-import { existsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { scheduler } from "node:timers/promises";
 import path from "node:path";
-import { isPathInside, resolveSymlinks, resolveSymlinksWithinRoot } from "../tool-policy/path-resolution.js";
+import { isPathInside, resolveSymlinks } from "../tool-policy/path-resolution.js";
 import {
   buildWorkspaceSensitiveScanIndex,
   evaluateWorkspacePathSensitivity,
   isFileContentSensitive,
-  isPathDeniedBySensitiveScan,
   isSensitiveDirectoryName,
   isSensitivePath,
-  type WorkspaceSensitiveScanIndex,
 } from "../tool-policy/sensitive-paths.js";
 import type { ChangedFile } from "./results.js";
 import type { RunMeasurement, RunRequest } from "./run-manager.js";
 
-interface FileState { size: number; mtimeMs: number }
+// ctime catches a same-size rewrite with restored mtime. Inode identity also catches atomic replacement.
+interface FileState { size: number; mtimeMs: number; ctimeMs: number; ino: number; dev: number; mode: number }
 interface LocalSnapshot { roots: string[]; files: Map<string, FileState>; directories: Set<string>; truncated: boolean }
 
 const SKIP_DIRECTORIES = new Set([
@@ -54,31 +53,28 @@ function isExternalPathSensitive(target: string): boolean {
 
 async function collect(roots: string[], projectRoot: string): Promise<LocalSnapshot> {
   const realProjectRoot = resolveRootSafe(projectRoot);
-  let workspaceScanIndex: WorkspaceSensitiveScanIndex | undefined;
-  if (existsSync(realProjectRoot)) {
-    try {
-      workspaceScanIndex = buildWorkspaceSensitiveScanIndex(realProjectRoot);
-    } catch {
-      workspaceScanIndex = undefined;
-    }
-  }
+  // The scan also recognizes sensitive hardlink aliases, which lexical checks cannot recover.
+  const workspaceScanIndex = existsSync(realProjectRoot) ? buildWorkspaceSensitiveScanIndex(realProjectRoot) : undefined;
+  let deadline = performance.now() + 4;
 
   const files = new Map<string, FileState>();
   const directories = new Set<string>();
   let truncated = false;
 
   const isExcludedInsideProject = (target: string): boolean => {
-    const resolved = resolveSymlinksWithinRoot(realProjectRoot, target, { aliasRoot: projectRoot });
-    if (!resolved.inside) return true;
-    if (workspaceScanIndex && isPathDeniedBySensitiveScan(workspaceScanIndex, resolved.real)) {
-      return true;
-    }
-    const evalResult = evaluateWorkspacePathSensitivity(realProjectRoot, target, { aliasRoot: projectRoot });
-    return !evalResult.inside || evalResult.sensitive;
+    const result = evaluateWorkspacePathSensitivity(realProjectRoot, target, {
+      aliasRoot: projectRoot,
+      scanIndex: workspaceScanIndex,
+    });
+    return !result.inside || !result.real || result.sensitive;
   };
 
   const visit = async (target: string, insideProject: boolean): Promise<void> => {
     if (files.size >= MAX_ENTRIES) { truncated = true; return; }
+    if (performance.now() >= deadline) {
+      await scheduler.yield();
+      deadline = performance.now() + 4;
+    }
     if (insideProject) {
       if (target !== projectRoot && target !== realProjectRoot && isExcludedInsideProject(target)) {
         return;
@@ -87,18 +83,20 @@ async function collect(roots: string[], projectRoot: string): Promise<LocalSnaps
       return;
     }
     let info;
-    try { info = await lstat(target); } catch { return; }
-    if (info.isSymbolicLink()) {
-      files.set(target, { size: info.size, mtimeMs: info.mtimeMs });
-      return;
-    }
+    // The project root may be a symlink. Only descend through the canonical root and
+    // keep all reported names relative to the user's spelling.
+    const canonical = insideProject && projectRoot !== realProjectRoot && isPathInside(projectRoot, target)
+      ? path.join(realProjectRoot, path.relative(projectRoot, target))
+      : target;
+    try { info = lstatSync(canonical); } catch { return; }
     if (!info.isDirectory()) {
-      files.set(target, { size: info.size, mtimeMs: info.mtimeMs });
+      const { size, mtimeMs, ctimeMs, ino, dev, mode } = info;
+      files.set(target, { size, mtimeMs, ctimeMs, ino, dev, mode });
       return;
     }
     directories.add(target);
     let entries;
-    try { entries = await readdir(target, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(canonical, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (entry.isDirectory() && (SKIP_DIRECTORIES.has(entry.name) || isSensitiveDirectoryName(entry.name))) continue;
       await visit(path.join(target, entry.name), insideProject);
@@ -160,7 +158,10 @@ export function createLocalRunMeasurement(projectRoot: string, options: { includ
           if (!addedDirectories.some((directory) => target.startsWith(`${directory}${path.sep}`))) {
             changed.push({ path: displayPath(target, root), change: "added" });
           }
-        } else if (prior.size !== state.size || prior.mtimeMs !== state.mtimeMs) {
+        } else if (
+          prior.size !== state.size || prior.mtimeMs !== state.mtimeMs || prior.ctimeMs !== state.ctimeMs ||
+          prior.ino !== state.ino || prior.dev !== state.dev || prior.mode !== state.mode
+        ) {
           changed.push({ path: displayPath(target, root), change: "modified" });
         }
         if (changed.length >= MAX_REPORTED_CHANGES) break;

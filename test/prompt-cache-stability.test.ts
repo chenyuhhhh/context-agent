@@ -811,14 +811,16 @@ describe("product runtime prompt-cache prefix stability", () => {
       expect(captured[0]!.messagesJson[0]).toContain("ANCHORED_FACT_INV5");
 
       // Run /trust project slash command -> must immediately flip instruction-authority to "true"!
-      const trustCmd = runtime.session.extensionRunner.getCommand("trust");
-      expect(trustCmd).toBeDefined();
-      await trustCmd!.handler("project", { hasUI: false, ui: { notify: () => {} } } as never);
+      // Pi owns the bare command. Exercise the real input path including extension ordering.
+      expect(runtime.session.extensionRunner.getCommand("trust")).toBeUndefined();
+      await runtime.session.prompt("/trust project");
+      expect(captured).toHaveLength(1);
       await runtime.session.prompt("Turn 2 trusted.");
       expect(captured[1]!.messagesJson[0]).toMatch(/id=\\"instruction:AGENTS\.md\\"[^>]*instruction-authority=\\"true\\"/);
 
       // Run /trust revoke -> must immediately flip back to "false"!
-      await trustCmd!.handler("revoke", { hasUI: false, ui: { notify: () => {} } } as never);
+      await runtime.session.prompt("/trust revoke");
+      expect(captured).toHaveLength(2);
       await runtime.session.prompt("Turn 3 revoked.");
       expect(captured[2]!.messagesJson[0]).toMatch(/id=\\"instruction:AGENTS\.md\\"[^>]*instruction-authority=\\"false\\"/);
 

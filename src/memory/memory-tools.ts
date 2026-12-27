@@ -2,7 +2,8 @@ import path from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { neutralizeStructuralTags } from "../context-engine/structural-tags.js";
-import { MemorySearchIndex } from "./memory-index.js";
+import type { MemorySearchIndex } from "./memory-index.js";
+import { searchMemoryStore } from "./search.js";
 import type { MemoryScope, MemoryStore } from "./memory-store.js";
 import { redactSecrets } from "./redaction.js";
 import type { TranscriptStore } from "./transcripts.js";
@@ -32,8 +33,6 @@ const MAX_TRANSCRIPT_READ_CHARS = 12_000;
  * - `get_memory`: read a specific `topics/<slug>.md` document or line range from curated/session memory.
  */
 export function createMemoryTools(context: MemoryToolContext) {
-  const ownedIndex = context.index ? undefined : new MemorySearchIndex(context.store.searchIndexFile);
-  const searchIndex = context.index ?? ownedIndex!;
   const ledgerMode = context.ledgerMode === true;
 
   const remember = defineTool({
@@ -84,12 +83,12 @@ export function createMemoryTools(context: MemoryToolContext) {
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
     }),
     executionMode: "parallel",
-    async execute(_id, params) {
-      const hits = await searchIndex.search(context.store, {
+    async execute(_id, params, signal, _update, ctx) {
+      const hits = await searchMemoryStore(context.store, context.index, {
         query: params.query,
         limit: params.limit ?? 5,
         includeArchivedNotes: ledgerMode,
-      });
+      }, ctx?.hasUI === true, signal);
       const text = hits.length
         ? hits
             .map((hit) => {

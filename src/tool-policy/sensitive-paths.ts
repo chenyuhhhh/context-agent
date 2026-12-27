@@ -345,6 +345,15 @@ function parseNormalizedSegmentLower(lowerSegment: string): {
   return { base, hadBackupSuffix, parts, isExplicitTemplate, isExtensionless, ext, hasDataExt, stem };
 }
 
+/** Only non-dot regular names with a final non-data, non-backup extension can skip all rules. */
+function hasOrdinaryExtension(name: string): boolean {
+  if (name.startsWith(".") || name.endsWith("~")) return false;
+  const lastDot = name.lastIndexOf(".");
+  if (lastDot <= 0 || lastDot === name.length - 1) return false;
+  const tail = name.slice(lastDot + 1).toLowerCase();
+  return !SENSITIVE_DATA_EXT_SET.has(tail) && !SENSITIVE_BACKUP_EXT_SET.has(tail);
+}
+
 function classifySegmentLower(lower: string): boolean {
   if (!lower) return false;
   const firstCode = lower.charCodeAt(0);
@@ -387,16 +396,8 @@ function classifySegmentLower(lower: string): boolean {
         return true;
       }
     }
-  } else if (lastCode !== 126 /* '~' */) {
-    // Fast path for non-dot names with a non-data, non-backup final extension (e.g. `.ts`, `.js`, `.md`, `.map`):
-    // rules 4-8 only match extensionless names or names whose effective extension is in `SENSITIVE_DATA_EXT_SET`.
-    const lastDot = lower.lastIndexOf(".");
-    if (lastDot > 0 && lastDot < lower.length - 1) {
-      const tailExt = lower.slice(lastDot + 1);
-      if (!SENSITIVE_DATA_EXT_SET.has(tailExt) && !SENSITIVE_BACKUP_EXT_SET.has(tailExt)) {
-        return false;
-      }
-    }
+  } else if (hasOrdinaryExtension(lower)) {
+    return false;
   }
 
   // 4. Peel trailing backup extensions (`.bak`, `.old`, `.orig`, `.tmp`, `~`, etc.) for remaining rules.
@@ -663,7 +664,7 @@ export interface WorkspacePathSensitivityDecision {
 export function evaluateWorkspacePathSensitivity(
   realRoot: string,
   lexicalPath: string,
-  options: { aliasRoot?: string } = {},
+  options: { aliasRoot?: string; scanIndex?: WorkspaceSensitiveScanIndex } = {},
 ): WorkspacePathSensitivityDecision {
   const normalizedRoot = path.resolve(realRoot);
   const normalizedAlias = options.aliasRoot ? path.resolve(options.aliasRoot) : undefined;
@@ -681,6 +682,7 @@ export function evaluateWorkspacePathSensitivity(
     isSensitiveRelativePath(relLexical) ||
     isSensitiveRelativePath(relReal) ||
     resolved.visitedRelativePaths.some((hopRel) => isSensitiveRelativePath(hopRel)) ||
+    (options.scanIndex !== undefined && isPathDeniedBySensitiveScan(options.scanIndex, resolved.real)) ||
     isFileContentSensitive(resolved.real);
   return { inside: true, sensitive, real: resolved.real };
 }
@@ -898,10 +900,6 @@ export function collectWorkspaceSensitivePaths(
   let visitedEntries = 0;
   let gitScanEntries = 0;
 
-  const dirStack: string[] = [realRoot];
-  const relStack: string[] = [""];
-  const parentNameLowerStack: string[] = [""];
-
   const checkTimeout = (): void => {
     const elapsed = performance.now() - startMs;
     if (elapsed > maxScanMs) {
@@ -1068,154 +1066,75 @@ export function collectWorkspaceSensitivePaths(
     }
   };
 
-  /**
-   * Bounded sensitive-file scan inside a `.git` directory (skipping direct `objects/` packfiles/blobs)
-   * so secrets stored inside `.git/` or `nested/.git/` are masked identically for host tools and bwrap.
-   */
-  const scanGitDirForSensitivePaths = (gitAbsDir: string, gitRelDir: string): void => {
-    const gDirStack: string[] = [gitAbsDir];
-    const gRelStack: string[] = [gitRelDir];
-    const gParentLowerStack: string[] = [".git"];
-    while (gDirStack.length > 0) {
-      const curAbs = gDirStack.pop()!;
-      const curRel = gRelStack.pop()!;
-      const curParentLower = gParentLowerStack.pop()!;
-      let gitDirEntries;
+  // Git metadata uses the same classification and inode rules. Start a bounded sub-walk
+  // for each .git directory and skip only its direct objects/ directory. Recursion depth is one.
+  const walk = (root: string, relative: string, inGit: boolean): void => {
+    const pending = [{ dir: root, relative, parent: inGit ? ".git" : "" }];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      let entries;
       try {
-        gitDirEntries = readDir(curAbs);
+        entries = readDir(current.dir);
       } catch (error) {
         throw new SensitivePathScanError(
-          `Workspace sensitive-path scan failed reading git directory '${curAbs}': ${error instanceof Error ? error.message : String(error)}`,
+          `Workspace sensitive-path scan failed reading ${inGit ? "git directory " : ""}'${current.dir}': ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
       }
-      for (let i = 0; i < gitDirEntries.length; i += 1) {
-        visitedEntries += 1;
-        gitScanEntries += 1;
-        if (gitScanEntries > maxGitScanEntries) {
+      const isRoot = current.relative === "";
+      const prefix = current.dir + path.sep;
+      const multiSegment = MULTI_SEGMENT_PREFIX_SET.has(current.parent);
+      for (const entry of entries) {
+        visitedEntries++;
+        if (inGit && ++gitScanEntries > maxGitScanEntries) {
           throw new SensitivePathScanError(
-            `Workspace .git sensitive-path scan exceeded entry limit (${maxGitScanEntries}) under ${gitAbsDir}`,
+            `Workspace .git sensitive-path scan exceeded entry limit (${maxGitScanEntries}) under ${root}`,
           );
         }
         if ((visitedEntries & 1023) === 0) checkTimeout();
 
-        const sub = gitDirEntries[i]!;
-        const subName = sub.name;
-        const subFullPath = `${curAbs}${path.sep}${subName}`;
-        const subKind = classifyDirentKind(sub, subFullPath);
-
-        if (curAbs === gitAbsDir && subName === "objects" && subKind === "dir") {
-          continue;
-        }
-
-        const subNameLower = subName.toLowerCase();
-        const subPathIsSensitive = classifyChildSegment(curParentLower, subNameLower);
-        if (subKind === "file") {
-          if (subPathIsSensitive || isFileContentSensitiveInternal(subFullPath, subName, true, subNameLower)) {
-            files.add(subFullPath);
-            recordSensitiveFileIdentity(subFullPath);
-          }
-          continue;
-        }
-        if (subKind === "dir") {
-          if (subPathIsSensitive) {
-            directories.add(subFullPath);
-            collectSensitiveDirInodes(subFullPath);
+        const name = entry.name;
+        // Non-dot, non-data regular files cannot match any name, content or Git rule.
+        // Keep symlinks, DT_UNKNOWN and multi-segment rules on the full classification path.
+        if (entry.isFile() && !multiSegment && hasOrdinaryExtension(name)) continue;
+        const fullPath = prefix + name;
+        const kind = classifyDirentKind(entry, fullPath);
+        if (inGit && current.dir === root && name === "objects" && kind === "dir") continue;
+        if (!inGit) {
+          if (name === ".git") {
+            if (!isRoot && collectGitEntries) {
+              gitEntriesMap.set(fullPath, kind === "other" ? "symlink" : kind);
+            }
+            if (kind === "dir") walk(fullPath, isRoot ? name : current.relative + "/" + name, true);
             continue;
           }
-          gDirStack.push(subFullPath);
-          gRelStack.push(`${curRel}/${subName}`);
-          gParentLowerStack.push(subNameLower);
-          continue;
+          if (collectGitAttributes && name === ".gitattributes") gitAttributesFiles.add(fullPath);
+          if (collectNestedGitProtected && !isRoot && (name === ".gitmodules" || name === ".husky")) {
+            nestedProtectedPaths.set(fullPath, kind === "dir" ? "dir" : "file");
+          }
         }
-        if (subKind === "symlink") {
-          inspectSymlinkForSensitivity(subFullPath, `${curRel}/${subName}`, subName, subPathIsSensitive);
+
+        const lower = name.toLowerCase();
+        const sensitive = classifyChildSegment(current.parent, lower);
+        if (kind === "file") {
+          if (sensitive || isFileContentSensitiveInternal(fullPath, name, true, lower)) {
+            files.add(fullPath);
+            recordSensitiveFileIdentity(fullPath);
+          }
+        } else if (kind === "dir") {
+          if (sensitive) {
+            directories.add(fullPath);
+            collectSensitiveDirInodes(fullPath);
+          } else {
+            pending.push({ dir: fullPath, relative: isRoot ? name : current.relative + "/" + name, parent: lower });
+          }
+        } else if (kind === "symlink") {
+          inspectSymlinkForSensitivity(fullPath, isRoot ? name : current.relative + "/" + name, name, sensitive);
         }
       }
     }
   };
-
-  while (dirStack.length > 0) {
-    const absDir = dirStack.pop()!;
-    const relDir = relStack.pop()!;
-    const parentNameLower = parentNameLowerStack.pop()!;
-
-    let entries;
-    try {
-      entries = readDir(absDir);
-    } catch (error) {
-      throw new SensitivePathScanError(
-        `Workspace sensitive-path scan failed reading '${absDir}': ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-
-    const isRootDir = relDir === "";
-
-    for (let i = 0; i < entries.length; i += 1) {
-      visitedEntries += 1;
-      if ((visitedEntries & 1023) === 0) {
-        checkTimeout();
-      }
-
-      const entry = entries[i]!;
-      const name = entry.name;
-      const fullPath = `${absDir}${path.sep}${name}`;
-      const kind = classifyDirentKind(entry, fullPath);
-
-      if (name === ".git") {
-        // Root `.git` is handled by `resolveGitProtection`; non-root `.git` entries (submodule
-        // gitfiles and nested standalone `.git` repos) are yielded to git protection / bwrap RO.
-        // Sensitive files inside any `.git/` directory (skipping direct `objects/`) are scanned in a
-        // bounded pass so both host tools and bwrap mask them from the shared set.
-        if (!isRootDir && collectGitEntries) {
-          gitEntriesMap.set(
-            fullPath,
-            kind === "dir" ? "dir" : kind === "file" ? "file" : "symlink",
-          );
-        }
-        if (kind === "dir") {
-          scanGitDirForSensitivePaths(fullPath, isRootDir ? name : `${relDir}/${name}`);
-        }
-        continue;
-      }
-
-      if (collectGitAttributes && name === ".gitattributes") {
-        gitAttributesFiles.add(fullPath);
-      }
-      if (collectNestedGitProtected && !isRootDir && (name === ".gitmodules" || name === ".husky")) {
-        nestedProtectedPaths.set(fullPath, kind === "dir" ? "dir" : "file");
-      }
-
-      const nameLower = name.toLowerCase();
-      const pathIsSensitive = classifyChildSegment(parentNameLower, nameLower);
-
-      if (kind === "file") {
-        if (pathIsSensitive || isFileContentSensitiveInternal(fullPath, name, true, nameLower)) {
-          files.add(fullPath);
-          recordSensitiveFileIdentity(fullPath);
-        }
-        continue;
-      }
-
-      if (kind === "dir") {
-        if (pathIsSensitive) {
-          directories.add(fullPath);
-          collectSensitiveDirInodes(fullPath);
-          // Do not descend into the main walk for a directory that is hidden behind empty tmpfs.
-          continue;
-        }
-        dirStack.push(fullPath);
-        relStack.push(isRootDir ? name : `${relDir}/${name}`);
-        parentNameLowerStack.push(nameLower);
-        continue;
-      }
-
-      if (kind === "symlink") {
-        inspectSymlinkForSensitivity(fullPath, isRootDir ? name : `${relDir}/${name}`, name, pathIsSensitive);
-      }
-    }
-  }
+  walk(realRoot, "", false);
 
   checkTimeout();
 

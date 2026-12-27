@@ -1,6 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { writePrivateJson } from "./private-json.js";
 import type { ThinkingLevel } from "../agent-runtime/model-bindings.js";
 
 export const THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set<ThinkingLevel>([
@@ -124,19 +123,5 @@ export async function loadProductConfig(configFile: string): Promise<LoadedProdu
 }
 
 export async function saveProductConfig(configFile: string, config: ProductConfig): Promise<void> {
-  await mkdir(dirname(configFile), { recursive: true, mode: 0o700 });
-  const temporary = `${configFile}.${randomUUID()}.tmp`;
-  const handle = await open(temporary, "wx", 0o600);
-  try {
-    try {
-      await handle.writeFile(`${JSON.stringify(config, null, 2)}\n`, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await rename(temporary, configFile);
-  } catch (error) {
-    await unlink(temporary).catch(() => undefined);
-    throw error;
-  }
+  await writePrivateJson(configFile, config);
 }

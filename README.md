@@ -31,16 +31,17 @@ A high-assurance coding agent harness built on the public Pi SDK (`@earendil-wor
 Requires Node.js `>=22.19.0` (and `bubblewrap` on Linux for kernel sandboxing). The tests run offline, so they also need `ripgrep` and `fd` installed.
 
 ```bash
-npm install
+npm ci
 npm run verify
 npm run smoke:sandbox
 npm run eval:memory
 ```
 
-Run interactively or one-shot:
+For a local build, run `npm run build` before `npm start`, `npm test` or `npm pack`. It compiles the typed SDK, worker and CLI, bundles the executable with esbuild, and writes third-party notices. The CLI supports interactive sessions and one-shot requests.
 
 ```bash
 # Use any standard provider API key directly via environment variables
+node dist/cli.js --sandbox
 OPENAI_API_KEY=... node dist/cli.js --provider openai --model gpt-5.4 --sandbox --print "Summarize this repository"
 
 # Or store an API key in context-agent's own auth.json (mode 0600, no ~/.pi/agent needed)
@@ -49,7 +50,22 @@ node dist/cli.js auth list
 node dist/cli.js --help
 ```
 
-Interactive slash commands: `/context`, `/memory [show|rules|topics|grounding|sessions|dream [preview]|path|forget|export]`, `/trust [status|project|revoke]`, `/sandbox`, `/agents`, `/runs`.
+Use the exit status when scripting `--print`. A final assistant error or abort exits nonzero in both text and JSON modes. The event stream in JSON mode includes the error.
+
+### Terminal controls
+
+The status line shows active work, the current delegation budget and sandbox network access. Press `Ctrl+O` (the default expand-tools binding) for shortcuts and full sign-in diagnostics. Use `/login` to set up a provider.
+
+| Command | Action |
+|---|---|
+| `/agents`, `/runs`, `/context`, `/sandbox` | Inspect model bindings, recent events, context provenance and isolation |
+| `/trust` | Open Pi's resource trust selector |
+| `/trust status`, `/trust project`, `/trust revoke` | Inspect, grant or revoke instruction authority for this project |
+| `/memory show`, `rules`, `topics`, `grounding`, `sessions`, `path`, `export` | Inspect or export memory. Type `/memory ` to see available actions |
+| `/memory dream preview` | Review proposed changes without saving them. This can incur model charges |
+| `/memory forget [workspace\|global]` | Clear the selected scope. The interactive selector defaults to Cancel. Noninteractive calls execute directly |
+
+Project instruction files must be readable under the workspace policy. Use an ordinary file or a permitted in-project link. The trust prompt and context builder exclude outside targets, sensitive aliases and special files. The [performance notes](./docs/performance.md) describe the offline workloads, measured trade-offs and verification procedure.
 
 ---
 

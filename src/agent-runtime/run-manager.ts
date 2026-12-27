@@ -107,6 +107,14 @@ interface ActiveRun {
   attempt: number;
 }
 
+async function disposeFailedSession(session: ManagedRunSession): Promise<void> {
+  try {
+    await session.dispose();
+  } catch {
+    // A synchronous or async cleanup failure must not mask the original termination.
+  }
+}
+
 const noMeasurement: RunMeasurement = {
   begin: () => undefined,
   changedFiles: () => [],
@@ -302,16 +310,28 @@ export class RunManager {
       attempt: active.attempt,
       terminationReason: active.reason,
     };
-    for (const listener of this.#listeners) listener(event);
+    // Status observers must not prevent cancellation, retry a prompt, or hide a result.
+    for (const listener of this.#listeners) {
+      try {
+        void Promise.resolve(listener(event)).catch(() => {});
+      } catch {
+        continue;
+      }
+    }
   }
 
   async cancel(runId: string, reason: RunTerminationReason = "user_cancelled"): Promise<boolean> {
     const active = this.#active.get(runId);
     if (!active) return false;
+    if (active.reason) return true;
     active.reason = reason;
     this.#emit(runId, active, "cancelling");
     active.controller.abort(reason);
-    await active.session?.abort().catch(() => {});
+    try {
+      await active.session?.abort();
+    } catch {
+      // The signal is already set. run() owns the session and will dispose it.
+    }
     return true;
   }
 
@@ -325,36 +345,34 @@ export class RunManager {
     const contract = getRoleContract(request.role);
     const controller = new AbortController();
     const active: ActiveRun = { role: request.role, controller, attempt: 0 };
-    this.#active.set(runId, active);
-    this.#emit(runId, active, "starting");
+    if (this.#active.has(runId)) throw new Error(`Run already active: ${runId}`);
 
     const timeoutMs = request.timeoutMs ?? contract.defaultTimeoutMs;
-    const timer = setTimeout(() => {
-      active.reason = "timed_out";
-      controller.abort("timed_out");
-      void active.session?.abort().catch(() => {});
-    }, timeoutMs);
+    const timer = setTimeout(() => { void this.cancel(runId, "timed_out"); }, timeoutMs);
     timer.unref?.();
     const externalAbort = () => {
-      active.reason = request.cancellationReason ?? "user_cancelled";
-      controller.abort(active.reason);
-      void active.session?.abort().catch(() => {});
+      void this.cancel(runId, request.cancellationReason);
     };
-    if (request.signal?.aborted) externalAbort();
-    else request.signal?.addEventListener("abort", externalAbort, { once: true });
 
     let usage: UsageSummary = { ...EMPTY_USAGE };
     const effectiveCwd = request.cwd ?? this.#defaultCwd;
     const shouldSnapshotLocally = !request.cwd;
-    const measurementSnapshot = shouldSnapshotLocally ? await this.#measurement.begin(runId, request) : undefined;
     const maxAttempts = request.maxAttempts ?? (request.role === "research" ? 2 : 1);
 
+    this.#active.set(runId, active);
     try {
+      this.#emit(runId, active, "starting");
+      if (request.signal?.aborted) externalAbort();
+      else request.signal?.addEventListener("abort", externalAbort, { once: true });
+      const measurementSnapshot = shouldSnapshotLocally && !controller.signal.aborted
+        ? await this.#measurement.begin(runId, request)
+        : undefined;
       let lastError: unknown;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         active.attempt = attempt;
         if (controller.signal.aborted) break;
         let submitted: RunSubmission | undefined;
+        let promptFinished = false;
         const { tool } = createRunSubmissionTool((value) => {
           submitted = value;
         });
@@ -369,13 +387,16 @@ export class RunManager {
             signal: controller.signal,
           });
           active.session = session;
+          if (controller.signal.aborted) break;
           this.#emit(runId, active, "running");
+          if (controller.signal.aborted) break;
           await session.prompt(runPrompt(runId, request));
+          promptFinished = true;
           usage = addUsage(usage, session.usage());
           const activity = session.activity();
           const reportedFailure = session.failure?.();
-          await session.dispose();
           active.session = undefined;
+          await session.dispose();
 
           if (active.reason || controller.signal.aborted) break;
           if (reportedFailure && !submitted) {
@@ -409,11 +430,14 @@ export class RunManager {
           );
         } catch (error) {
           lastError = error;
+          // A failed teardown, measurement or verification must never replay a completed prompt.
+          if (promptFinished) break;
           if (active.session) {
             usage = addUsage(usage, active.session.usage());
             const hasActivity = active.session.activity().calls.size > 0;
-            await Promise.resolve(active.session.dispose()).catch(() => {});
+            const failedSession = active.session;
             active.session = undefined;
+            await disposeFailedSession(failedSession);
             if (hasActivity || attempt >= maxAttempts) break;
           } else if (attempt >= maxAttempts) {
             break;
@@ -442,9 +466,9 @@ export class RunManager {
     } finally {
       clearTimeout(timer);
       request.signal?.removeEventListener("abort", externalAbort);
-      if (active.session) await Promise.resolve(active.session.dispose()).catch(() => {});
-      this.#emit(runId, active, "settled");
+      if (active.session) await disposeFailedSession(active.session);
       this.#active.delete(runId);
+      this.#emit(runId, active, "settled");
     }
   }
 

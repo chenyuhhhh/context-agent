@@ -19,6 +19,8 @@ export interface ResolvedRoleModel {
   source: DelegatedRoleModelSource;
   usable: boolean;
   warning?: string;
+  /** Only a direct credential warning can be collapsed into a sign-in reminder. */
+  missingCredentials?: true;
 }
 
 export interface RoleModelResolutionOptions {
@@ -96,6 +98,7 @@ export class RoleModelController {
       const candidate = await this.#check(role, configured, "config");
       if (candidate.usable || !main) return candidate;
       const fallback = await this.#check(role, main, "main");
+      delete fallback.missingCredentials;
       fallback.warning = [
         candidate.warning,
         `Falling back to the main model ${main.provider}/${main.modelId}.`,
@@ -127,6 +130,7 @@ export class RoleModelController {
       return {
         ...binding,
         usable: false,
+        missingCredentials: true,
         warning: `No credentials found for the ${description}. Configure credentials for ${provider}.`,
       };
     }

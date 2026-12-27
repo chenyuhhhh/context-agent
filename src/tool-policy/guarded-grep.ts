@@ -1,128 +1,23 @@
-import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import { lstat as fsLstat, open as fsOpen } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 import {
   createGrepToolDefinition,
   DEFAULT_MAX_BYTES,
   formatSize,
-  getAgentDir,
-  getPackageDir,
   truncateHead,
   truncateLine,
   type GrepToolDetails,
   type GrepToolInput,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { resolveToolPathLikePi } from "./path-resolution.js";
-import { sensitiveRipgrepExcludeGlobs, type WorkspaceSensitiveScanIndex } from "./sensitive-paths.js";
+import { prepareSearch, type SearchPolicy } from "./search-policy.js";
+import { sensitiveRipgrepExcludeGlobs } from "./sensitive-paths.js";
 
 const DEFAULT_LIMIT = 100;
 const GREP_MAX_LINE_LENGTH = 500;
-
-/** Internal symbol marking a grep tool definition that already enforces read-access policy natively. */
-export const GUARDED_GREP_MARKER = Symbol("context-agent.guarded-grep");
-
-export interface GrepReadAccessChecker {
-  createSensitiveScanIndex?(): WorkspaceSensitiveScanIndex | undefined;
-  checkReadAccess(
-    lexicalPath: string,
-    scanIndex?: WorkspaceSensitiveScanIndex,
-  ): { allowed: true; real: string } | { allowed: false; reason: string };
-}
-
-export type PiEnsureToolFn = (tool: "rg" | "fd", silent?: boolean) => Promise<string | null | undefined>;
-
-let cachedPiEnsureToolPromise: Promise<PiEnsureToolFn | undefined> | undefined;
-
-/**
- * Dynamically load Pi's internal `ensureTool` helper so guarded `grep`/`find` preserve Pi's
- * automatic binary acquisition (`rg`/`fd`) when not installed locally.
- */
-export async function loadPiEnsureTool(): Promise<PiEnsureToolFn | undefined> {
-  if (!cachedPiEnsureToolPromise) {
-    cachedPiEnsureToolPromise = (async () => {
-      try {
-        const packageDir = getPackageDir();
-        const candidatePaths = [
-          path.join(packageDir, "dist", "utils", "tools-manager.js"),
-          path.join(packageDir, "utils", "tools-manager.js"),
-        ];
-        const modulePath = candidatePaths.find((candidate) => existsSync(candidate));
-        if (!modulePath) return undefined;
-        const mod = (await import(pathToFileURL(modulePath).href)) as { ensureTool?: PiEnsureToolFn };
-        return typeof mod.ensureTool === "function" ? mod.ensureTool : undefined;
-      } catch {
-        return undefined;
-      }
-    })();
-  }
-  return cachedPiEnsureToolPromise;
-}
-
-function expandLeadingTilde(input: string): string {
-  if (input === "~") return os.homedir();
-  if (input.startsWith("~/") || (process.platform === "win32" && input.startsWith("~\\"))) {
-    return path.join(os.homedir(), input.slice(2));
-  }
-  return input;
-}
-
-function commandExists(cmd: string): boolean {
-  try {
-    const result = spawnSync(cmd, ["--version"], { stdio: "pipe", timeout: 5_000, env: process.env });
-    return result.error === undefined || result.error === null;
-  } catch {
-    return false;
-  }
-}
-
-export interface ResolveRipgrepOptions {
-  ensureTool?: PiEnsureToolFn;
-}
-
-/**
- * Locate ripgrep (`rg`) in the same order Pi uses (explicit override, Pi managed bin dir, system PATH),
- * and fall back to Pi's `ensureTool("rg", true)` to acquire it when not installed.
- */
-export async function resolveRipgrepBinary(options: ResolveRipgrepOptions = {}): Promise<string | null> {
-  const override = process.env.CONTEXT_AGENT_RG_BINARY?.trim();
-  if (override && existsSync(override)) return override;
-
-  const binaryName = process.platform === "win32" ? "rg.exe" : "rg";
-  const agentDirs: string[] = [];
-  if (process.env.PI_CODING_AGENT_DIR?.trim()) {
-    agentDirs.push(expandLeadingTilde(process.env.PI_CODING_AGENT_DIR.trim()));
-  } else {
-    agentDirs.push(getAgentDir());
-  }
-
-  for (const agentDir of agentDirs) {
-    const localPath = path.join(agentDir, "bin", binaryName);
-    if (existsSync(localPath)) {
-      return localPath;
-    }
-  }
-
-  if (commandExists("rg")) {
-    return "rg";
-  }
-
-  const ensureTool = options.ensureTool ?? (await loadPiEnsureTool());
-  if (ensureTool) {
-    try {
-      const ensured = await ensureTool("rg", true);
-      if (ensured) return ensured;
-    } catch {
-      // Fall through to unavailable error below.
-    }
-  }
-
-  return null;
-}
 
 /**
  * Create a Pi-compatible `grep` tool definition that enforces the exact same read-access and
@@ -137,14 +32,13 @@ export async function resolveRipgrepBinary(options: ResolveRipgrepOptions = {}):
  */
 export function createGuardedGrepToolDefinition(
   cwd: string,
-  policy: GrepReadAccessChecker,
+  policy: SearchPolicy,
 ): ToolDefinition<any, GrepToolDetails | undefined, any> {
   const base = createGrepToolDefinition(cwd);
   const excludeGlobs = sensitiveRipgrepExcludeGlobs();
 
   const definition = {
     ...base,
-    [GUARDED_GREP_MARKER]: true as const,
     async execute(
       _toolCallId: string,
       { pattern, path: searchDir, glob, ignoreCase, literal, context, limit }: GrepToolInput,
@@ -165,36 +59,9 @@ export function createGuardedGrepToolDefinition(
 
         (async () => {
           try {
-            const rgPath = await resolveRipgrepBinary();
-            if (signal?.aborted) {
-              settle(() => reject(new Error("Operation aborted")));
-              return;
-            }
-            if (!rgPath) {
-              settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
-              return;
-            }
-
-            const searchPath = resolveToolPathLikePi(cwd, searchDir || ".");
-            let scanIndex: WorkspaceSensitiveScanIndex | undefined;
-            try {
-              scanIndex = policy.createSensitiveScanIndex?.();
-            } catch (error) {
-              settle(() =>
-                reject(
-                  new Error(
-                    `Tool policy denied grep: Workspace sensitive-path scan failed (${error instanceof Error ? error.message : String(error)})`,
-                  ),
-                ),
-              );
-              return;
-            }
-            const searchAccess = policy.checkReadAccess(searchPath, scanIndex);
-            if (!searchAccess.allowed) {
-              settle(() => reject(new Error(`Tool policy denied grep: ${searchAccess.reason}`)));
-              return;
-            }
-            const canonicalSearchPath = searchAccess.real;
+            const { searchPath, scanIndex, real: canonicalSearchPath, executable: rgPath } =
+              await prepareSearch("grep", cwd, searchDir, policy, signal);
+            if (signal?.aborted) throw new Error("Operation aborted");
 
             let isDirectory: boolean;
             try {
@@ -209,6 +76,7 @@ export function createGuardedGrepToolDefinition(
               return;
             }
 
+            if (signal?.aborted) throw new Error("Operation aborted");
             const contextValue = context && context > 0 ? context : 0;
             const effectiveLimit = Math.max(1, limit ?? DEFAULT_LIMIT);
 

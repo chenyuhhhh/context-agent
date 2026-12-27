@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
 import { createProductRuntime } from "../src/app-shell/runtime.js";
 import { consolidateMemory } from "../src/memory/consolidate.js";
@@ -175,6 +175,41 @@ describe("product runtime memory integration", () => {
       expect(calls[2]).not.toContain("Workspace fact marker");
       expect(calls[2]).not.toContain("workspace rule marker");
       expect(calls[2]).not.toContain("Recent note marker");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("rejects malformed destructive commands and clears only the confirmed scope in a TUI", async () => {
+    const { workspace, paths } = await harness();
+    const { modelRuntime, model } = await fakeModelRuntime({ assistant: "Done" });
+    const runtime = await createProductRuntime({
+      cwd: workspace, paths, modelRuntime, persistent: false,
+      model: { provider: model.provider, modelId: model.id, thinkingLevel: "off" },
+    });
+    try {
+      const store = new MemoryStore(paths.memoryDir, workspace);
+      await store.appendMemory("workspace", "workspace marker");
+      await store.appendMemory("global", "global marker");
+      const command = runtime.session.extensionRunner.getCommand("memory")!;
+      const select = vi.fn().mockResolvedValueOnce("Cancel").mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce("Clear global memory");
+      const notify = vi.fn();
+      const invoke = (args: string) => command.handler(args, { mode: "tui", hasUI: true, ui: { notify, select } } as never);
+      for (const input of ["forget globla", "forget workspace extra", "forget global extra", "dream previw"]) {
+        await invoke(input);
+        expect(notify).toHaveBeenLastCalledWith(expect.stringMatching(/Usage:/), "error");
+      }
+      expect(select).not.toHaveBeenCalled();
+      await invoke("forget");
+      expect(select).toHaveBeenLastCalledWith(expect.stringContaining("this project's"), ["Cancel", "Clear workspace memory"]);
+      await invoke("forget workspace");
+      expect(await store.readCurated("workspace")).toContain("workspace marker");
+      expect(await store.readCurated("global")).toContain("global marker");
+      await invoke("forget global");
+      expect(select).toHaveBeenLastCalledWith(expect.stringContaining("all projects"), ["Cancel", "Clear global memory"]);
+      expect(await store.readCurated("workspace")).toContain("workspace marker");
+      expect(await store.readCurated("global")).toBe("");
     } finally {
       await runtime.dispose();
     }

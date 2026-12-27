@@ -1,27 +1,10 @@
 import { homedir } from "node:os";
 import path from "node:path";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { readPrivateJson, updatePrivateJson } from "./private-json.js";
 import type { ProductPaths } from "./paths.js";
 
 interface ProviderDocument {
   providers?: Record<string, unknown>;
-}
-
-async function readJson(file: string): Promise<Record<string, unknown>> {
-  try {
-    const value: unknown = JSON.parse(await readFile(file, "utf8"));
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a JSON object");
-    return value as Record<string, unknown>;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw new Error(`Cannot read Pi configuration ${file}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-async function writePrivateJson(file: string, value: unknown): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  await writeFile(file, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await chmod(file, 0o600);
 }
 
 export interface ImportPiConfigurationOptions {
@@ -41,33 +24,29 @@ export async function importPiConfiguration(options: ImportPiConfigurationOption
   const providers = [...new Set(options.providers.map((item) => item.trim()).filter(Boolean))];
   if (providers.length === 0) throw new Error("At least one Pi provider must be selected for import");
   const source = options.sourceDirectory ?? path.join(homedir(), ".pi", "agent");
-  const [sourceAuth, targetAuth, sourceModels, targetModels] = await Promise.all([
-    readJson(path.join(source, "auth.json")),
-    readJson(options.paths.authFile),
-    readJson(path.join(source, "models.json")) as Promise<ProviderDocument>,
-    readJson(options.paths.modelsFile) as Promise<ProviderDocument>,
+  const [sourceAuth, sourceModels] = await Promise.all([
+    readPrivateJson(path.join(source, "auth.json")),
+    readPrivateJson(path.join(source, "models.json")) as Promise<ProviderDocument>,
   ]);
+  const sourceProviders = sourceModels.providers ?? {};
+  const credentialsImported = providers.filter(provider => Object.hasOwn(sourceAuth, provider));
+  const modelDefinitionsImported = providers.filter(provider => Object.hasOwn(sourceProviders, provider));
 
-  const credentialsImported: string[] = [];
-  for (const provider of providers) {
-    if (provider in sourceAuth) {
-      targetAuth[provider] = structuredClone(sourceAuth[provider]);
-      credentialsImported.push(provider);
-    }
+  // Validate both destinations before publishing either one. The locked edit re-reads the
+  // latest file so another process cannot lose an unrelated provider update.
+  if (credentialsImported.length && modelDefinitionsImported.length) {
+    await readPrivateJson(options.paths.modelsFile);
   }
-  if (credentialsImported.length > 0) await writePrivateJson(options.paths.authFile, targetAuth);
-
-  const sourceProviderModels = sourceModels.providers ?? {};
-  const mergedProviderModels = { ...(targetModels.providers ?? {}) };
-  const modelDefinitionsImported: string[] = [];
-  for (const provider of providers) {
-    if (provider in sourceProviderModels) {
-      mergedProviderModels[provider] = structuredClone(sourceProviderModels[provider]);
-      modelDefinitionsImported.push(provider);
-    }
+  if (credentialsImported.length) {
+    const credentials = Object.fromEntries(credentialsImported.map(name => [name, sourceAuth[name]]));
+    await updatePrivateJson(options.paths.authFile, current => ({ ...current, ...credentials }));
   }
-  if (modelDefinitionsImported.length > 0) {
-    await writePrivateJson(options.paths.modelsFile, { ...targetModels, providers: mergedProviderModels });
+  if (modelDefinitionsImported.length) {
+    const definitions = Object.fromEntries(modelDefinitionsImported.map(name => [name, sourceProviders[name]]));
+    await updatePrivateJson(options.paths.modelsFile, (current: ProviderDocument) => ({
+      ...current,
+      providers: { ...current.providers, ...definitions },
+    }));
   }
   if (credentialsImported.length === 0 && modelDefinitionsImported.length === 0) {
     throw new Error(`Selected providers were not found in ${source}`);

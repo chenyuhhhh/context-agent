@@ -98,9 +98,14 @@ export class NodeSqliteStore implements RetrievalStore {
   constructor(file: string = ":memory:") {
     if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.#database = new DatabaseSync(file);
-    this.#database.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
-    this.#database.exec(SCHEMA);
-    this.#migrateLegacyPacketAudits();
+    try {
+      this.#database.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+      this.#database.exec(SCHEMA);
+      this.#migrateLegacyPacketAudits();
+    } catch (error) {
+      this.#database.close();
+      throw error;
+    }
   }
 
   #hasLegacyRequiredPacketAuditColumns(): boolean {

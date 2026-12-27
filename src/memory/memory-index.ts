@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contentHash, type MemoryStore } from "./memory-store.js";
+import type { MemoryStore } from "./memory-store.js";
 
 export type MemoryChunkSource = "curated" | "topic" | "session-note" | "session-note-archived";
 
@@ -15,6 +15,16 @@ export interface MemoryChunk {
   endLine: number;
   content: string;
   mtimeMs: number;
+}
+
+interface IndexedDocument {
+  filePath: string;
+  source: MemoryChunkSource;
+  content: string;
+  mtimeMs: number;
+  lineOffset: number;
+  signature: string;
+  ordinal: number;
 }
 
 export interface MemorySearchHit {
@@ -219,7 +229,6 @@ export class MemorySearchIndex {
   #database!: DatabaseSync;
   #openedInode?: { dev: number; ino: number };
   #lastEpoch?: number;
-  #lastFingerprint = "";
 
   constructor(databaseFile = ":memory:") {
     this.#databaseFile = databaseFile;
@@ -231,27 +240,43 @@ export class MemorySearchIndex {
       mkdirSync(path.dirname(this.#databaseFile), { recursive: true, mode: 0o700 });
     }
     const db = new DatabaseSync(this.#databaseFile);
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS memory_chunks (
-        id TEXT PRIMARY KEY,
-        source TEXT NOT NULL,
-        path TEXT NOT NULL,
-        heading TEXT NOT NULL,
-        start_line INTEGER NOT NULL,
-        end_line INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        mtime_ms REAL NOT NULL
-      ) STRICT;
-      CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
-        id UNINDEXED,
-        heading,
-        content,
-        tokenize='unicode61'
-      );
-    `);
+    try {
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_snapshot (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          fingerprint TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS memory_documents (
+          path TEXT NOT NULL,
+          source TEXT NOT NULL,
+          signature TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          PRIMARY KEY (path, source)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS memory_chunks (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          path TEXT NOT NULL,
+          heading TEXT NOT NULL,
+          start_line INTEGER NOT NULL,
+          end_line INTEGER NOT NULL,
+          content TEXT NOT NULL,
+          mtime_ms REAL NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS memory_chunk_document ON memory_chunks(path, source);
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_chunks_fts USING fts5(
+          id UNINDEXED,
+          heading,
+          content,
+          tokenize='unicode61'
+        );
+      `);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
     this.#database = db;
-    this.#lastFingerprint = "";
     this.#openedInode = this.#statInode();
   }
 
@@ -297,16 +322,21 @@ export class MemorySearchIndex {
     this.#lastEpoch = currentEpoch;
   }
 
-  /** Rebuild the derived FTS5 index whenever the underlying Markdown memory files or epoch changed. */
+  /** Synchronize the derived FTS5 index with the current Markdown files and forget epoch. */
   async syncFromStore(
     store: MemoryStore,
     options: { includeArchivedNotes?: boolean } = {},
   ): Promise<void> {
-    const includeArchivedNotes = options.includeArchivedNotes === true;
+    await this.#withSnapshot(store, options.includeArchivedNotes === true, () => undefined);
+  }
 
+  // Match the fingerprint and read FTS rows in one SQLite snapshot. Another process can
+  // publish a different archive scope at any await boundary, even when no file changed.
+  async #withSnapshot<T>(store: MemoryStore, includeArchivedNotes: boolean, read: () => T): Promise<T> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const epochBefore = await store.readEpoch("workspace");
       this.#ensureFreshDatabase(epochBefore);
+      const original = this.#database;
 
       const [workspaceDoc, topics, notes] = await Promise.all([
         store.readCuratedDocument("workspace"),
@@ -325,101 +355,112 @@ export class MemorySearchIndex {
             ),
       ]);
 
-      const epochAfter = await store.readEpoch("workspace");
-      if (epochAfter !== epochBefore) {
-        // A concurrent `forget("workspace")` occurred during the markdown reads: drop pre-forget
-        // snapshot and retry under the new epoch (Finding 23).
-        this.#ensureFreshDatabase(epochAfter);
-        continue;
+      // The same Markdown file can contribute both a consumed prefix and a pending suffix.
+      // Hash the exact content, without the Unicode normalization used by consolidation.
+      const documents = new Map<string, IndexedDocument>();
+      const snapshot = createHash("sha256").update(JSON.stringify([store.workspaceDir, epochBefore, includeArchivedNotes]));
+      const add = (source: MemoryChunkSource, filePath: string, content: string, mtimeMs: number, lineOffset = 0) => {
+        const key = source + ":" + filePath;
+        const signature = JSON.stringify([mtimeMs, lineOffset, hash("sha256", content)]);
+        snapshot.update(JSON.stringify([key, signature]));
+        documents.set(key, { source, filePath, content, mtimeMs, lineOffset, signature, ordinal: documents.size });
+      };
+      if (workspaceDoc?.content.trim()) {
+        add("curated", store.memoryFile("workspace"), workspaceDoc.content, Date.parse(workspaceDoc.modifiedAt) || Date.now());
       }
-
-      const fingerprintInput = JSON.stringify({
-        epoch: epochAfter,
-        includeArchivedNotes,
-        workspace: workspaceDoc
-          ? [workspaceDoc.modifiedAt, workspaceDoc.content.length, contentHash(workspaceDoc.content)]
-          : null,
-        topics: topics.map((topic) => [topic.slug, topic.mtimeMs, topic.content.length, contentHash(topic.content)]),
-        notes: notes.map((note) => [note.stem, note.consumed, note.lineOffset, note.mtimeMs, note.hash]),
-      });
-      const fingerprint = createHash("sha256").update(fingerprintInput).digest("hex");
-      if (fingerprint === this.#lastFingerprint) return;
-
-      const chunks: MemoryChunk[] = [];
-      if (workspaceDoc && workspaceDoc.content.trim()) {
-        chunks.push(
-          ...chunkMarkdownDocument({
-            source: "curated",
-            filePath: store.memoryFile("workspace"),
-            content: workspaceDoc.content,
-            mtimeMs: Date.parse(workspaceDoc.modifiedAt) || Date.now(),
-          }),
-        );
-      }
-      for (const topic of topics) {
-        chunks.push(
-          ...chunkMarkdownDocument({
-            source: "topic",
-            filePath: topic.file,
-            content: topic.content,
-            mtimeMs: topic.mtimeMs,
-          }),
-        );
-      }
+      for (const topic of topics) add("topic", topic.file, topic.content, topic.mtimeMs);
       for (const note of notes) {
-        chunks.push(
-          ...chunkMarkdownDocument({
-            source: note.consumed ? "session-note-archived" : "session-note",
-            filePath: path.join(store.sessionsDir, `${note.stem}.md`),
-            content: note.content,
-            mtimeMs: note.mtimeMs,
-            lineOffset: note.lineOffset,
-          }),
+        add(
+          note.consumed ? "session-note-archived" : "session-note",
+          path.join(store.sessionsDir, note.stem + ".md"), note.content, note.mtimeMs, note.lineOffset,
         );
       }
+      // A read-only epoch check can see the previous value while another process is
+      // unlinking the index inside forget(). Publish under the same workspace lock,
+      // after the Markdown reads, and never transfer old data to a replacement file.
+      const result = await store.runWithWorkspaceCoordination(async ({ epoch }) => {
+        this.#ensureFreshDatabase(epoch);
+        if (epoch !== epochBefore || original !== this.#database) return undefined;
+        return { value: this.#readOrPublish(snapshot.digest("hex"), documents, read) };
+      });
+      if (!result) continue;
 
-      this.#ensureFreshDatabase(epochAfter);
-      this.#database.exec("BEGIN IMMEDIATE");
-      try {
-        this.#database.exec("DELETE FROM memory_chunks_fts; DELETE FROM memory_chunks;");
-        const insertChunk = this.#database.prepare(
-          "INSERT INTO memory_chunks(id, source, path, heading, start_line, end_line, content, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        );
-        const insertFts = this.#database.prepare(
-          "INSERT INTO memory_chunks_fts(id, heading, content) VALUES (?, ?, ?)",
-        );
-        for (const chunk of chunks) {
-          insertChunk.run(
-            chunk.id,
-            chunk.source,
-            chunk.path,
-            chunk.heading,
-            chunk.startLine,
-            chunk.endLine,
-            chunk.content,
-            chunk.mtimeMs,
-          );
-          insertFts.run(chunk.id, chunk.heading, chunk.content);
-        }
-        this.#database.exec("COMMIT");
-        this.#lastFingerprint = fingerprint;
-      } catch (error) {
-        this.#database.exec("ROLLBACK");
-        throw error;
-      }
-
-      // Post-commit epoch/inode check: if `forget()` raced our commit, reopen & clear immediately.
       const epochFinal = await store.readEpoch("workspace");
-      if (epochFinal !== epochAfter) {
-        this.#ensureFreshDatabase(epochFinal);
-        continue;
+      this.#ensureFreshDatabase(epochFinal);
+      if (epochFinal === epochBefore && original === this.#database) return result.value;
+    }
+    throw new Error("Workspace memory changed during all search attempts");
+  }
+
+  #readOrPublish<T>(fingerprint: string, documents: Map<string, IndexedDocument>, read: () => T): T {
+    const db = this.#database;
+    const current = db.prepare("SELECT fingerprint FROM memory_snapshot WHERE id = 1");
+    db.exec("BEGIN");
+    try {
+      if (current.get()?.fingerprint !== fingerprint) {
+        // Do not upgrade a WAL read transaction. A concurrent publisher may have won the
+        // writer lock in between, so compare again against the actual locked contents.
+        db.exec("COMMIT; BEGIN IMMEDIATE");
+        const latest = current.get();
+        if (latest?.fingerprint !== fingerprint) {
+          if (!latest) this.#deleteAll();
+          this.#updateDocuments(documents);
+          db.prepare("INSERT OR REPLACE INTO memory_snapshot VALUES (1, ?)").run(fingerprint);
+        }
       }
-      return;
+      const result = read();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
     }
   }
 
+  /** Run synchronously under the writer lock. Unchanged files keep their original FTS rows. */
+  #updateDocuments(documents: Map<string, IndexedDocument>): void {
+    const db = this.#database;
+    const removeFts = db.prepare(
+      "DELETE FROM memory_chunks_fts WHERE rowid IN (SELECT rowid FROM memory_chunks WHERE path = ? AND source = ?)",
+    );
+    const removeChunks = db.prepare("DELETE FROM memory_chunks WHERE path = ? AND source = ?");
+    const removeDoc = db.prepare("DELETE FROM memory_documents WHERE path = ? AND source = ?");
+    const moveDoc = db.prepare("UPDATE memory_documents SET ordinal = ? WHERE path = ? AND source = ?");
+    const previous = db.prepare("SELECT * FROM memory_documents").all();
+    for (const row of previous) {
+      const key = row.source + ":" + row.path;
+      const doc = documents.get(key);
+      if (doc && doc.signature === row.signature) {
+        if (doc.ordinal !== row.ordinal) moveDoc.run(doc.ordinal, row.path, row.source);
+        documents.delete(key);
+        continue;
+      }
+      removeFts.run(row.path, row.source);
+      removeChunks.run(row.path, row.source);
+      removeDoc.run(row.path, row.source);
+    }
+
+    const insertDoc = db.prepare("INSERT INTO memory_documents(path, source, signature, ordinal) VALUES (?, ?, ?, ?)");
+    const insertChunk = db.prepare(
+      "INSERT INTO memory_chunks(id, source, path, heading, start_line, end_line, content, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const insertFts = db.prepare("INSERT INTO memory_chunks_fts(rowid, id, heading, content) VALUES (?, ?, ?, ?)");
+    for (const doc of documents.values()) {
+      insertDoc.run(doc.filePath, doc.source, doc.signature, doc.ordinal);
+      for (const chunk of chunkMarkdownDocument(doc)) {
+        const { lastInsertRowid } = insertChunk.run(
+          chunk.id, chunk.source, chunk.path, chunk.heading, chunk.startLine, chunk.endLine, chunk.content, chunk.mtimeMs,
+        );
+        insertFts.run(lastInsertRowid, chunk.id, chunk.heading, chunk.content);
+      }
+    }
+  }
+
+  #deleteAll(): void {
+    this.#database.exec("DELETE FROM memory_snapshot; DELETE FROM memory_documents; DELETE FROM memory_chunks_fts; DELETE FROM memory_chunks;");
+  }
+
   async search(store: MemoryStore, options: SearchMemoryOptions): Promise<MemorySearchHit[]> {
-    await this.syncFromStore(store, { includeArchivedNotes: options.includeArchivedNotes });
     const matchExpr = buildFtsMatchExpression(options.query);
     if (!matchExpr) return [];
 
@@ -430,17 +471,18 @@ export class MemorySearchIndex {
     const mmrLambda = Math.max(0, Math.min(1, options.mmrLambda ?? 0.75));
 
     // SQLite FTS5 bm25() returns negative numbers where more negative = stronger match.
-    const rows = this.#database
+    const rows = await this.#withSnapshot(store, options.includeArchivedNotes === true, () => this.#database
       .prepare(
         `SELECT c.id, c.source, c.path, c.heading, c.start_line, c.end_line, c.content, c.mtime_ms,
                 (-bm25(memory_chunks_fts, 0.0, 2.0, 1.0)) AS raw_bm25
          FROM memory_chunks_fts
-         JOIN memory_chunks c ON c.id = memory_chunks_fts.id
+         JOIN memory_chunks c ON c.rowid = memory_chunks_fts.rowid
+         JOIN memory_documents d ON d.path = c.path AND d.source = c.source
          WHERE memory_chunks_fts MATCH ?
-         ORDER BY raw_bm25 DESC
+         ORDER BY raw_bm25 DESC, d.ordinal, c.start_line
          LIMIT ?`,
       )
-      .all(matchExpr, Math.max(limit * 4, 20)) as Array<Record<string, unknown>>;
+      .all(matchExpr, Math.max(limit * 4, 20)) as Array<Record<string, unknown>>);
 
     if (rows.length === 0) return [];
 
@@ -471,6 +513,7 @@ export class MemorySearchIndex {
           decayFactor,
         } satisfies MemorySearchHit,
         tokens: tokenize(`${String(row.heading)} ${content}`),
+        maxSimilarity: 0,
       };
     });
 
@@ -480,14 +523,12 @@ export class MemorySearchIndex {
     while (selected.length < limit && pool.length > 0) {
       let bestIndex = 0;
       let bestScore = -Infinity;
+      const latest = selected.at(-1);
       for (let i = 0; i < pool.length; i += 1) {
         const item = pool[i]!;
-        let maxSim = 0;
-        for (const chosen of selected) {
-          const sim = jaccardSimilarity(item.tokens, chosen.tokens);
-          if (sim > maxSim) maxSim = sim;
-        }
-        const mmrScore = mmrLambda * item.hit.score - (1 - mmrLambda) * maxSim;
+        // Only the latest winner can increase this candidate's maximum similarity.
+        if (latest) item.maxSimilarity = Math.max(item.maxSimilarity, jaccardSimilarity(item.tokens, latest.tokens));
+        const mmrScore = mmrLambda * item.hit.score - (1 - mmrLambda) * item.maxSimilarity;
         if (mmrScore > bestScore) {
           bestScore = mmrScore;
           bestIndex = i;
@@ -501,8 +542,14 @@ export class MemorySearchIndex {
   }
 
   clear(): void {
-    this.#database.exec("DELETE FROM memory_chunks_fts; DELETE FROM memory_chunks;");
-    this.#lastFingerprint = "";
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      this.#deleteAll();
+      this.#database.exec("COMMIT");
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close(): void {

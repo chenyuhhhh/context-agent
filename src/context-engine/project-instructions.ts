@@ -1,5 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import { open } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { buildWorkspaceSensitiveScanIndex, evaluateWorkspacePathSensitivity } from "../tool-policy/sensitive-paths.js";
 import { createContextCandidate, type ContextCandidate } from "./context-packet.js";
 
 /**
@@ -21,53 +24,74 @@ export interface ProjectInstructionsOptions {
   trusted: boolean;
 }
 
-/**
- * Load the project's instruction file verbatim.
- *
- * The file is never chunked into the knowledge index, so retrieval cannot dilute or partially
- * surface it. A trusted project's file carries instruction authority; an untrusted one stays inert
- * data. Oversized files are truncated rather than dropped: silently ignoring a project's
- * instructions is worse than applying the part that fits, and the truncation is stated in-band so
- * the model knows it is not seeing everything.
- */
-/** The instruction file this project would use, if any, without loading its full content. */
-export async function findProjectInstructionFile(root: string): Promise<{ filename: string; chars: number } | undefined> {
+/** Count trimmed UTF-16 characters for /trust while retaining only the allowed prompt prefix. */
+async function readInstruction(file: string): Promise<{ chars: number; content: string } | undefined> {
+  const expected = lstatSync(file);
+  if (!expected.isFile()) return;
+  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.ino !== expected.ino || info.dev !== expected.dev || !info.size) return;
+    let content = "";
+    let chars = 0;
+    let length = 0;
+    const add = (text: string) => {
+      if (!length) text = text.trimStart();
+      if (content.length < MAX_INSTRUCTION_CHARS) content += text.slice(0, MAX_INSTRUCTION_CHARS - content.length);
+      const trimmed = text.trimEnd();
+      if (trimmed) chars = length + trimmed.length;
+      length += text.length;
+    };
+    const decoder = new StringDecoder("utf8");
+    let sample = 8192;
+    for await (const chunk of handle.createReadStream({ autoClose: false, end: info.size - 1 })) {
+      if (sample > 0 && chunk.subarray(0, sample).includes(0)) return;
+      sample -= chunk.length;
+      add(decoder.write(chunk));
+    }
+    add(decoder.end());
+    if (chars) return { chars, content: content.slice(0, chars) };
+  } finally {
+    await handle.close();
+  }
+}
+
+/** An instruction is a workspace read even when it will be presented as untrusted data. */
+async function projectInstruction(root: string) {
   for (const filename of INSTRUCTION_FILENAMES) {
+    const absolute = path.resolve(root, filename);
     try {
-      const bytes = await readFile(path.join(root, filename));
-      if (bytes.subarray(0, 8192).includes(0)) continue;
-      const content = bytes.toString("utf8").trim();
-      if (content) return { filename, chars: content.length };
+      if (!lstatSync(absolute, { throwIfNoEntry: false })) continue;
+      const scanIndex = buildWorkspaceSensitiveScanIndex(root, { collectGitEntries: true });
+      const access = evaluateWorkspacePathSensitivity(scanIndex.realRoot, absolute, { aliasRoot: root, scanIndex });
+      if (!access.inside || access.sensitive || !access.real) continue;
+      const result = await readInstruction(access.real);
+      if (result) return { filename, ...result };
     } catch {
+      // Exclude unreadable or unverified candidates from both inspection and the actual prompt.
       continue;
     }
   }
   return undefined;
 }
 
+export async function findProjectInstructionFile(root: string): Promise<{ filename: string; chars: number } | undefined> {
+  const file = await projectInstruction(root);
+  return file && { filename: file.filename, chars: file.chars };
+}
+
 export async function loadProjectInstructions(options: ProjectInstructionsOptions): Promise<ContextCandidate[]> {
-  for (const filename of INSTRUCTION_FILENAMES) {
-    const absolute = path.join(options.root, filename);
-    let content: string;
-    try {
-      const bytes = await readFile(absolute);
-      if (bytes.subarray(0, 8192).includes(0)) continue;
-      content = bytes.toString("utf8").trim();
-    } catch {
-      continue;
-    }
-    if (!content) continue;
-    if (content.length > MAX_INSTRUCTION_CHARS) {
-      content = `${content.slice(0, MAX_INSTRUCTION_CHARS)}\n\n[${filename} was truncated here; read the file directly for the rest.]`;
-    }
-    return [createContextCandidate({
-      id: `instruction:${filename}`,
-      sourceType: options.trusted ? "trusted-instruction" : "external",
-      sourceLocation: filename,
-      content,
-      projectId: options.projectId,
-      section: "Constraints",
-    })];
-  }
-  return [];
+  const file = await projectInstruction(options.root);
+  if (!file) return [];
+  const { filename, chars, content } = file;
+  return [createContextCandidate({
+    id: `instruction:${filename}`,
+    sourceType: options.trusted ? "trusted-instruction" : "external",
+    sourceLocation: filename,
+    content: chars > MAX_INSTRUCTION_CHARS
+      ? `${content}\n\n[${filename} was truncated here; read the file directly for the rest.]`
+      : content,
+    projectId: options.projectId,
+    section: "Constraints",
+  })];
 }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
+import { writePrivateJson } from "./private-json.js";
 
 /**
  * Explicit, per-project trust for repository instruction files.
@@ -31,10 +32,7 @@ function markerName(projectId: string): string {
 export class TrustStore {
   readonly #directory: string;
 
-  /**
-   * @param file Historical path of the trust document; its directory now holds one marker per
-   * trusted project. Accepting the old path keeps callers and `ProductPaths` unchanged.
-   */
+  /** Store decisions independently under trust.d in the product data directory. */
   constructor(readonly file: string) {
     this.#directory = `${file.replace(/\.json$/, "")}.d`;
   }
@@ -62,7 +60,7 @@ export class TrustStore {
   /**
    * Grant or revoke trust for one project.
    *
-   * Creating or removing that project's own marker is a single filesystem operation, so there is no
+   * Publishing or removing a project's marker is a single filesystem operation, so there is no
    * read-modify-write to lose and no lock to acquire.
    */
   async setTrusted(projectId: string, trusted: boolean): Promise<void> {
@@ -71,9 +69,8 @@ export class TrustStore {
       await rm(marker, { force: true });
       return;
     }
-    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
     const record: TrustRecord = { version: 1, projectId, trustedAt: new Date().toISOString() };
-    await writeFile(marker, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    await writePrivateJson(marker, record);
   }
 
   /** Every project currently trusted, for inspection and export. */
@@ -96,7 +93,4 @@ export class TrustStore {
     }
     return projects.sort();
   }
-
-  /** Retained for callers that previously dropped a cached snapshot; reads are now uncached. */
-  invalidate(): void {}
 }

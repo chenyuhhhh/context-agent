@@ -9,10 +9,10 @@ import {
   createLsToolDefinition,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BubblewrapSandbox, probeBubblewrap } from "../src/sandbox/bwrap-sandbox.js";
 import { createSandboxedToolDefinitions } from "../src/sandbox/sandbox-tools.js";
-import { loadPiEnsureTool, resolveRipgrepBinary } from "../src/tool-policy/guarded-grep.js";
+import * as searchBinary from "../src/tool-policy/search-binary.js";
 import { applyToolPolicy, createGuardedToolDefinitions, GuardedToolPolicy } from "../src/tool-policy/guarded-tools.js";
 
 const tempDirs: string[] = [];
@@ -595,8 +595,8 @@ describe("Host-side search tools secret exclusion and policy invariants", () => 
     expect(limited).not.toContain("LIMIT_SECRET");
   });
 
-  it("resolveRipgrepBinary must fall back to Pi's tool acquisition when rg is not found statically", async () => {
-    expect(typeof (await loadPiEnsureTool())).toBe("function");
+  it("resolveSearchBinary must fall back to Pi's tool acquisition when rg is not found statically", async () => {
+    expect(typeof (await searchBinary.loadPiEnsureTool())).toBe("function");
     const emptyBinDir = await makeTempDir("context-agent-empty-agent-dir-");
     const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     const prevOverride = process.env.CONTEXT_AGENT_RG_BINARY;
@@ -606,11 +606,9 @@ describe("Host-side search tools secret exclusion and policy invariants", () => 
       delete process.env.CONTEXT_AGENT_RG_BINARY;
       process.env.PI_CODING_AGENT_DIR = emptyBinDir;
       process.env.PATH = emptyBinDir;
-      const resolved = await resolveRipgrepBinary({
-        ensureTool: async (name) => {
-          calledTool = name;
-          return "/acquired/rg";
-        },
+      const resolved = await searchBinary.resolveSearchBinary("rg", async name => {
+        calledTool = name;
+        return "/acquired/rg";
       });
       expect(calledTool).toBe("rg");
       expect(resolved).toBe("/acquired/rg");
@@ -1030,4 +1028,35 @@ describe("Host-side search tools secret exclusion and policy invariants", () => 
     expect(dockerGrepOut).not.toContain("BLK_DOCKER_SYMLINK_CFG");
     expect(dockerGrepOut).not.toContain("BLK_DOCKER_SYMLINK_BAK");
   });
+});
+
+it.each(["ls", "find", "grep"])("authorizes an explicit %s root once per call and rejects a newly masked alias", async name => {
+  const workspace = await makeWorkspace();
+  const definition = tool(createGuardedToolDefinitions({ role: "execution", projectRoot: workspace }), name);
+  const scan = vi.spyOn(GuardedToolPolicy.prototype, "createSensitiveScanIndex");
+  try {
+    const params = { path: "src", pattern: name === "find" ? "*.ts" : "export" };
+    expect(resultText(await run(definition, params))).toContain("a.ts");
+    expect(scan).toHaveBeenCalledTimes(1);
+    await symlink("src", path.join(workspace, ".ssh"));
+    await expect(run(definition, params)).rejects.toThrow(/sensitive/);
+    expect(scan).toHaveBeenCalledTimes(2);
+  } finally {
+    scan.mockRestore();
+  }
+});
+
+it.each(["grep", "find"])("rechecks %s access after waiting for a managed search binary", async name => {
+  const workspace = await makeWorkspace();
+  const definition = tool(createGuardedToolDefinitions({ role: "execution", projectRoot: workspace }), name);
+  const binary = vi.spyOn(searchBinary, "resolveSearchBinary").mockImplementationOnce(async () => {
+    await symlink("src", path.join(workspace, ".ssh"));
+    return path.join(workspace, "must-not-execute");
+  });
+  try {
+    await expect(run(definition, { path: "src", pattern: "export" })).rejects.toThrow(/sensitive/);
+    expect(binary).toHaveBeenCalledOnce();
+  } finally {
+    binary.mockRestore();
+  }
 });

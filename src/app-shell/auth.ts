@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import path from "node:path";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { stat } from "node:fs/promises";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { readPrivateJson, updatePrivateJson } from "./private-json.js";
 import type { ProductPaths } from "./paths.js";
 
 const PROVIDER_PATTERN = /^[a-zA-Z0-9._-]+$/;
@@ -25,38 +24,6 @@ function validateProvider(provider: string): string {
   return normalized;
 }
 
-async function readAuthDocument(authFile: string): Promise<Record<string, unknown>> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(authFile, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("expected a JSON object");
-    }
-    return parsed as Record<string, unknown>;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw new Error(`Cannot read auth file ${authFile}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-async function writeAuthDocument(authFile: string, data: Record<string, unknown>): Promise<void> {
-  await mkdir(path.dirname(authFile), { recursive: true, mode: 0o700 });
-  const tempFile = `${authFile}.${randomUUID()}.tmp`;
-  const handle = await open(tempFile, "wx", 0o600);
-  try {
-    try {
-      await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await chmod(tempFile, 0o600);
-    await rename(tempFile, authFile);
-  } catch (error) {
-    await unlink(tempFile).catch(() => undefined);
-    throw error;
-  }
-}
-
 /** Save a provider API key in product-owned `auth.json` (`0o600`), independent of `~/.pi/agent`. */
 export async function setProviderApiKey(authFile: string, provider: string, apiKey: string): Promise<string> {
   const normalizedProvider = validateProvider(provider);
@@ -64,20 +31,21 @@ export async function setProviderApiKey(authFile: string, provider: string, apiK
   if (!key || /[\r\n]/.test(key)) {
     throw new Error("API key must be a non-empty single-line value");
   }
-  const document = await readAuthDocument(authFile);
-  document[normalizedProvider] = { type: "api_key", key };
-  await writeAuthDocument(authFile, document);
+  await updatePrivateJson(authFile, document => ({
+    ...document,
+    [normalizedProvider]: { type: "api_key", key },
+  }));
   return normalizedProvider;
 }
 
 /** Remove stored credentials for a provider from product-owned `auth.json`. */
 export async function removeProviderAuth(authFile: string, provider: string): Promise<boolean> {
   const normalizedProvider = validateProvider(provider);
-  const document = await readAuthDocument(authFile);
-  if (!(normalizedProvider in document)) return false;
-  delete document[normalizedProvider];
-  await writeAuthDocument(authFile, document);
-  return true;
+  return updatePrivateJson(authFile, document => {
+    if (!Object.hasOwn(document, normalizedProvider)) return undefined;
+    delete document[normalizedProvider];
+    return document;
+  });
 }
 
 /** List providers configured in product-owned `auth.json` and via process environment variables. */
@@ -85,7 +53,7 @@ export async function listProviderAuth(
   paths: ProductPaths,
   modelRuntime?: ModelRuntime,
 ): Promise<ProviderAuthStatus> {
-  const document = await readAuthDocument(paths.authFile);
+  const document = await readPrivateJson(paths.authFile);
   const stored: StoredProviderAuthSummary[] = Object.entries(document)
     .map(([provider, value]) => {
       const type =
@@ -97,13 +65,24 @@ export async function listProviderAuth(
     .sort((left, right) => left.provider.localeCompare(right.provider));
 
   const storedSet = new Set(stored.map((item) => item.provider));
-  const runtime =
-    modelRuntime ??
-    (await ModelRuntime.create({
+  let runtime = modelRuntime;
+  if (!runtime) {
+    // A custom catalog can override the built-in provider authentication rules.
+    // Without one, stored IDs are already accounted for and only Pi's built-in checks are needed.
+    const custom = await stat(paths.modelsFile).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!custom) {
+      const { configuredBuiltins } = await import("./builtin-auth.js");
+      return { authFile: paths.authFile, stored, environment: await configuredBuiltins(storedSet) };
+    }
+    const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+    runtime = await ModelRuntime.create({
       authPath: paths.authFile,
       modelsPath: paths.modelsFile,
       modelsStorePath: paths.modelsStoreFile,
-    }));
+    });
+  }
 
   const knownProviders = new Set<string>([
     ...runtime.getProviders().map((provider) => provider.id),

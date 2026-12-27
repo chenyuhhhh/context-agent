@@ -2,7 +2,6 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type AgentSessionRuntime,
-  type AgentSessionRuntimeDiagnostic,
   type CreateAgentSessionRuntimeFactory,
   createAgentSessionFromServices,
   createAgentSessionRuntime,
@@ -47,11 +46,10 @@ import {
   type EvaluationVariant,
 } from "../evaluation/config.js";
 import { featuresForVariant, productFeatures, type EvaluationFeatures } from "../evaluation/features.js";
-import { consolidateMemory, MAX_GLOBAL_CHARS, type ConsolidationOutcome } from "../memory/consolidate.js";
+import type { ConsolidationOutcome } from "../memory/consolidate.js";
 import { createFlushExtension, type FlushEvent } from "../memory/flush-extension.js";
-import { MemorySearchIndex } from "../memory/memory-index.js";
+import { drain, track, waitWithin } from "./runtime-work.js";
 import {
-  checkProviderUsableOffline,
   isMemoryModelUnavailableError,
   MemoryModelResolver,
 } from "../memory/memory-model.js";
@@ -85,8 +83,11 @@ import { createGuardedToolDefinitions, type SafetyMode } from "../tool-policy/gu
 import { DEFAULT_MAX_DELEGATIONS_PER_TASK, formatModelSpec, loadProductConfig, type ModelSpec } from "./config.js";
 import { ensureProductDirectories } from "./directories.js";
 import { resolveProductPaths, type ProductPaths } from "./paths.js";
-import { createProductExtension, type ProductUiState } from "./product-extension.js";
+import { createProductExtension, rememberEvent, type ProductDiagnostic, type ProductUiState } from "./product-extension.js";
 import { BASE_SYSTEM_PROMPT, ORCHESTRATION_SKILL_PROMPT, productResourceOptions } from "./resources.js";
+import { consolidateWorkspace } from "./memory-maintenance.js";
+import { initialSessionModel, selectPlanner } from "./planner-model.js";
+import { createProjectTrustExtension } from "./project-trust.js";
 import { TrustStore } from "./trust.js";
 
 const CONSOLIDATION_TIMEOUT_MS = 120_000;
@@ -234,7 +235,6 @@ export async function createProductRuntime(
   const cwd = options.cwd ?? process.cwd();
   const paths = options.paths ?? resolveProductPaths();
   await ensureProductDirectories(paths);
-  const retrievalStore = new NodeSqliteStore(paths.databaseFile);
   const eventLog = new EventLog({ directory: paths.logsDir, debug: options.debug });
   await eventLog.enforceRetention();
 
@@ -249,24 +249,8 @@ export async function createProductRuntime(
   const backgroundRuns = new Set<Promise<unknown>>();
   /** Shutdown-critical runs across sessions (flush/ledger extraction); consolidation NEVER enters this set (Finding 19). */
   const shutdownCriticalRuns = new Set<Promise<unknown>>();
-  const memoryIndexes = new Set<MemorySearchIndex>();
   const memoryShutdown = new AbortController();
-  const trackBackground = <T>(promise: Promise<T>): Promise<T> => {
-    backgroundRuns.add(promise);
-    void promise.then(
-      () => backgroundRuns.delete(promise),
-      () => backgroundRuns.delete(promise),
-    );
-    return promise;
-  };
-  const trackShutdownCritical = <T>(promise: Promise<T>): Promise<T> => {
-    shutdownCriticalRuns.add(promise);
-    void promise.then(
-      () => shutdownCriticalRuns.delete(promise),
-      () => shutdownCriticalRuns.delete(promise),
-    );
-    return trackBackground(promise);
-  };
+  const trackBackground = <T>(work: Promise<T>): Promise<T> => track(work, backgroundRuns);
 
   const modelRuntime =
     options.modelRuntime ??
@@ -305,56 +289,19 @@ export async function createProductRuntime(
       retry: mainRetrySettings,
     });
     const compactionSettings = settingsManager.getCompactionSettings();
-    const runtimeDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
-    const startupNotifications: Array<{ message: string; level: "info" | "warning" | "error" }> = [];
-    const warn = (warning: string): void => {
+    const runtimeDiagnostics: ProductDiagnostic[] = [];
+    const warn = (warning: string, missingCredentials?: ProductDiagnostic["missingCredentials"]): void => {
       const message = redactSecrets(warning).content;
       if (runtimeDiagnostics.some((entry) => entry.type === "warning" && entry.message === message)) return;
-      runtimeDiagnostics.push({ type: "warning", message });
-      startupNotifications.push({ message, level: "warning" });
+      const credentialHint = missingCredentials && {
+        role: missingCredentials.role, provider: redactSecrets(missingCredentials.provider).content,
+      };
+      runtimeDiagnostics.push({ type: "warning", message, missingCredentials: credentialHint });
     };
-    loadedConfig?.warnings.forEach(warn);
+    loadedConfig?.warnings.forEach(message => warn(message));
 
-    let selectedModel = options.model
-      ? modelRuntime.getModel(options.model.provider, options.model.modelId)
-      : undefined;
-    if (options.model && !selectedModel) {
-      throw new Error(`Configured model ${options.model.provider}/${options.model.modelId} is unavailable`);
-    }
-    let resolvedConfigPlannerThinking: ThinkingLevel | undefined;
-    const planner = configured?.planner;
-    if (!options.model && planner) {
-      const candidate = modelRuntime.getModel(planner.provider, planner.modelId);
-      if (candidate && await checkProviderUsableOffline(modelRuntime, planner.provider)) {
-        selectedModel = candidate;
-        resolvedConfigPlannerThinking = options.thinkingLevel ?? planner.thinkingLevel ?? "high";
-      } else {
-        const reason = candidate ? "has no configured credentials" : "is not registered";
-        warn(`Configured planner ${planner.provider}/${planner.modelId} ${reason}. Falling back to Pi's model selection.`);
-      }
-    }
-    if (selectedModel) {
-      activeMainModel = selectedModel;
-    } else {
-      // Match Pi's `createAgentSession` initial model rule (`sdk.js`): a restored session model
-      // counts only when the session has existing messages AND its provider has configured auth;
-      // otherwise fall back to settings default (with auth) or an authenticated available model.
-      const existingSession = sessionManager.buildSessionContext();
-      const hasExistingSession = existingSession.messages.length > 0;
-      const restored = hasExistingSession ? existingSession.model : undefined;
-      const restoredModel = restored ? modelRuntime.getModel(restored.provider, restored.modelId) : undefined;
-      const usableRestored =
-        restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider) ? restoredModel : undefined;
-      const defaultProvider = settingsManager.getDefaultProvider();
-      const defaultModelId = settingsManager.getDefaultModel();
-      const settingsDefault =
-        !usableRestored && defaultProvider && defaultModelId
-          ? modelRuntime.getModel(defaultProvider, defaultModelId)
-          : undefined;
-      const usableDefault =
-        settingsDefault && modelRuntime.hasConfiguredAuth(settingsDefault.provider) ? settingsDefault : undefined;
-      activeMainModel = usableRestored ?? usableDefault ?? modelRuntime.getAvailableSnapshot()[0];
-    }
+    const { model: selectedModel, thinkingLevel } = await selectPlanner(modelRuntime, options, configured?.planner, warn);
+    activeMainModel = selectedModel ?? initialSessionModel(modelRuntime, sessionManager, settingsManager);
     currentSession = undefined;
 
     const memoryMode: ProductMemoryMode = options.memoryMode ?? "legacy-flush";
@@ -409,6 +356,7 @@ export async function createProductRuntime(
       get activeRoles() { return new Set(activeDelegatedRuns.values()); },
       recentEvents: [],
       safetyMode,
+      networkEnabled: mainSandbox?.networkEnabled,
       sandboxStatus: mainSandbox
         ? `Bubblewrap kernel sandbox active (network=${mainSandbox.networkEnabled ? "enabled" : "unshared"}, .git & existing protected paths read-only)`
         : safetyMode === "external-isolated"
@@ -435,14 +383,12 @@ export async function createProductRuntime(
           },
         })
       : undefined;
-    const memoryIndex = new MemorySearchIndex(memoryStore.searchIndexFile);
     const transcripts = new TranscriptStore({
       sessionsDir: paths.sessionsDir,
       cwd: effectiveCwd,
       excludeSessionId: sessionManager.getSessionId(),
       forgottenThroughMs: async () => (await memoryStore.readEpochInfo("workspace")).lastForgetMs,
     });
-    memoryIndexes.add(memoryIndex);
 
     const evaluationUsesCustomModels =
       Boolean(options.evaluation) &&
@@ -463,8 +409,11 @@ export async function createProductRuntime(
     // Seed the registry now, but report warnings only once Pi has selected the actual session model.
     await roleModels.sync();
     const syncRoleModels = async (): Promise<void> => {
-      const { warnings } = await roleModels.sync();
-      if (!options.evaluation) warnings.forEach(warn);
+      const { resolved } = await roleModels.sync();
+      if (options.evaluation) return;
+      for (const { warning, missingCredentials, provider, role } of Object.values(resolved)) {
+        if (warning) warn(warning, missingCredentials ? { provider, role } : undefined);
+      }
     };
     const runManager = new RunManager({
       bindings: roleModels.registry,
@@ -479,7 +428,6 @@ export async function createProductRuntime(
         maskedDirectories,
         maskedFiles,
         memoryStore: runtimeFeatures.memory ? memoryStore : undefined,
-        memoryIndex: runtimeFeatures.memory ? memoryIndex : undefined,
         memoryLedgerMode: useLedgerMemory,
         ...(useDreamMemory ? { transcripts } : {}),
         retry: delegatedRetrySettings,
@@ -528,21 +476,9 @@ export async function createProductRuntime(
     /** Shutdown-critical work owned by this session (ledger/flush extraction only — never consolidation). */
     const sessionShutdownWork = new Set<Promise<unknown>>();
     const sessionShutdown = new AbortController();
-    const onRuntimeAbort = (): void => sessionShutdown.abort();
-    if (memoryShutdown.signal.aborted) {
-      sessionShutdown.abort();
-    } else {
-      memoryShutdown.signal.addEventListener("abort", onRuntimeAbort, { once: true });
-    }
-    const trackSessionShutdownWork = <T>(promise: Promise<T>): Promise<T> => {
-      trackShutdownCritical(promise);
-      sessionShutdownWork.add(promise);
-      void promise.then(
-        () => sessionShutdownWork.delete(promise),
-        () => sessionShutdownWork.delete(promise),
-      );
-      return promise;
-    };
+    const sessionSignal = AbortSignal.any([memoryShutdown.signal, sessionShutdown.signal]);
+    const trackSessionShutdownWork = <T>(work: Promise<T>): Promise<T> =>
+      track(work, sessionShutdownWork, shutdownCriticalRuns, backgroundRuns);
 
     let sessionActive = true;
     let invalidateContextSources: (() => void) | undefined;
@@ -603,12 +539,19 @@ export async function createProductRuntime(
     const wantsMemoryWork = runtimeFeatures.memory || useInSessionCompactionLedger;
     let resolvedMemoryModel = await memoryModelResolver.resolve();
     const memoryWorkEnabled = () => (memoryModelResolver.peek() ?? resolvedMemoryModel).source !== "disabled";
+    const reportMissingMemoryCredentials = (): void => {
+      const { source, unavailableReason } = resolvedMemoryModel;
+      if (!wantsMemoryWork || source !== "disabled" || !unavailableReason) return;
+      const main = currentSession?.model ?? activeMainModel;
+      warn(unavailableReason, main && modelRuntime.getModel(main.provider, main.id)
+        ? { provider: main.provider, role: "memory" }
+        : undefined);
+    };
     if (wantsMemoryWork && resolvedMemoryModel.unavailableReason) {
       const safeReason = redactSecrets(resolvedMemoryModel.unavailableReason).content;
-      const level = resolvedMemoryModel.source === "explicit" ? "error" : "warning";
-      runtimeDiagnostics.push({ type: level, message: safeReason });
-      startupNotifications.push({ message: safeReason, level });
+      if (resolvedMemoryModel.source === "explicit") runtimeDiagnostics.push({ type: "error", message: safeReason });
       if (resolvedMemoryModel.source === "disabled") {
+        reportMissingMemoryCredentials();
         const disabledEvent = await eventLog.append({
           category: "memory",
           type: "memory_disabled",
@@ -639,7 +582,7 @@ export async function createProductRuntime(
       state: uiState,
       ledgerMode: useLedgerMemory,
       userRules: useUserRules,
-      startupNotifications,
+      startupNotifications: runtimeDiagnostics,
       getAgentStatus: () => {
         const main = currentSession?.model ?? activeMainModel;
         const taskId = uiState.taskId ?? "adhoc-task";
@@ -653,14 +596,6 @@ export async function createProductRuntime(
             limit: maxDelegationsPerTask,
           },
         };
-      },
-      trust: {
-        root: effectiveCwd,
-        isTrusted: () => trustStore.isTrusted(effectiveCwd),
-        setTrusted: (trusted) => trustStore.setTrusted(effectiveCwd, trusted),
-      },
-      onTrustChanged: () => {
-        safeInvalidate();
       },
       dream: runtimeFeatures.memory
         ? async (preview) => {
@@ -683,6 +618,7 @@ export async function createProductRuntime(
         }
         await syncRoleModels();
         resolvedMemoryModel = await memoryModelResolver.resolve();
+        reportMissingMemoryCredentials();
         syncLedgerBudget?.(activeContextWindow);
       },
       onSessionShutdown: async () => {
@@ -693,42 +629,9 @@ export async function createProductRuntime(
         await runManager.cancelAll("session_replaced");
         // Invariant 9: session replacement (/new, /resume, /fork) waits ONLY for shutdown-critical
         // extraction work, never for workspace consolidation, and closes per-session resources.
-        if (sessionShutdownWork.size > 0) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              Promise.allSettled([...sessionShutdownWork]),
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS);
-                timer.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
+        await drain(sessionShutdownWork, SHUTDOWN_WORK_TIMEOUT_MS);
         sessionShutdown.abort();
-        if (sessionShutdownWork.size > 0) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              Promise.allSettled([...sessionShutdownWork]),
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS);
-                timer.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
-        memoryShutdown.signal.removeEventListener("abort", onRuntimeAbort);
-        memoryIndexes.delete(memoryIndex);
-        try {
-          memoryIndex.close();
-        } catch {
-          // Ignore close errors during session teardown.
-        }
+        await drain(sessionShutdownWork, SHUTDOWN_SETTLE_TIMEOUT_MS);
       },
     });
 
@@ -743,6 +646,9 @@ export async function createProductRuntime(
       agentDir: paths.configDir,
     });
 
+    const completeMaintenance = (systemPrompt: string, userMessage: string) =>
+      memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS);
+
     const runDream = async (mode: { force?: boolean; preview?: boolean }): Promise<DreamOutcome> => {
       const outcome = await trackBackground(
         dreamMemory({
@@ -752,8 +658,7 @@ export async function createProductRuntime(
           ...mode,
           signal: memoryShutdown.signal,
           config: { maxInputChars: Math.min(DEFAULT_DREAM_CONFIG.maxInputChars, resolvedMemoryModel.maxSpanChars) },
-          complete: (systemPrompt, userMessage) =>
-            memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
+          complete: completeMaintenance,
         }),
       );
       const safe: DreamOutcome =
@@ -927,6 +832,24 @@ export async function createProductRuntime(
 
     const extensionFactories = [
       {
+        name: "context-agent-project-trust",
+        hidden: true,
+        factory: createProjectTrustExtension({
+          projectId: effectiveCwd,
+          store: trustStore,
+          onChanged: safeInvalidate,
+          record: async (action, trusted) => {
+            rememberEvent(uiState, await eventLog.append({
+              category: "policy",
+              projectId: effectiveCwd,
+              sessionId: sessionManager.getSessionId(),
+              type: `trust_${action}`,
+              data: { trusted },
+            }));
+          },
+        }),
+      },
+      {
         name: "context-agent-task-lifecycle",
         hidden: true,
         factory: createTaskLifecycleExtension({
@@ -967,7 +890,7 @@ export async function createProductRuntime(
                   memoryStore,
                   observationStore,
                   track: trackSessionShutdownWork,
-                  signal: sessionShutdown.signal,
+                  signal: sessionSignal,
                   onExtraction: recordLedgerExtraction,
                   onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
                   onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
@@ -997,7 +920,7 @@ export async function createProductRuntime(
                           memoryModelResolver.peek()?.maxSpanChars ?? resolvedMemoryModel.maxSpanChars,
                         isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
                         track: trackSessionShutdownWork,
-                        signal: sessionShutdown.signal,
+                        signal: sessionSignal,
                         onCompactionRules: safeInvalidate,
                         onEvent: recordUserRules,
                       }),
@@ -1018,7 +941,7 @@ export async function createProductRuntime(
                   isEnabled: async () => (await memoryModelResolver.resolve()).source !== "disabled",
                   onModelCall: (phase) => options.observer?.onMemoryModelCall?.({ kind: "flush", phase }),
                   track: trackSessionShutdownWork,
-                  signal: sessionShutdown.signal,
+                  signal: sessionSignal,
                   onFlush: (event) => {
                     options.observer?.onFlush?.(event);
                     const currentSessionId = sessionManager.getSessionId();
@@ -1070,7 +993,7 @@ export async function createProductRuntime(
                 timeoutMs: options.ledger?.timeoutMs ?? COMPACTION_LEDGER_TIMEOUT_MS,
                 ...(runtimeFeatures.memory ? { memoryStore } : {}),
                 track: trackSessionShutdownWork,
-                signal: sessionShutdown.signal,
+                signal: sessionSignal,
                 onExtraction: recordLedgerExtraction,
                 onRecallOutput: (record) => options.observer?.onRecallOutput?.(record),
                 onGrepFallthrough: (record) => options.observer?.onGrepFallthrough?.(record),
@@ -1146,7 +1069,7 @@ export async function createProductRuntime(
               data: {
                 contextPacketId: exchange.contextPacketId,
                 isolation: exchange.isolation,
-                content: redactValueDeep(exchange),
+                content: eventLog.debug ? redactValueDeep(exchange) : undefined,
               },
             });
           },
@@ -1168,7 +1091,7 @@ export async function createProductRuntime(
                 cost: result.usage.cost,
                 modelCalls: result.usage.modelCalls,
               },
-              data: { content: redactValueDeep(result) },
+              data: { content: eventLog.debug ? redactValueDeep(result) : undefined },
             });
           },
         })
@@ -1177,7 +1100,6 @@ export async function createProductRuntime(
     const memoryTools = runtimeFeatures.memory
       ? createMemoryTools({
           store: memoryStore,
-          index: memoryIndex,
           projectId: effectiveCwd,
           sessionId: sessionManager.getSessionId(),
           ledgerMode: useLedgerMemory,
@@ -1198,7 +1120,7 @@ export async function createProductRuntime(
       noTools: "builtin",
       customTools: tools,
       model: selectedModel,
-      thinkingLevel: options.model?.thinkingLevel ?? resolvedConfigPlannerThinking ?? options.thinkingLevel,
+      thinkingLevel,
     });
     currentSession = created.session;
     if (created.session.model && modelRuntime.getModel(created.session.model.provider, created.session.model.id)) {
@@ -1206,6 +1128,7 @@ export async function createProductRuntime(
     }
     await syncRoleModels();
     resolvedMemoryModel = await memoryModelResolver.resolve();
+    reportMissingMemoryCredentials();
     if (wantsMemoryWork && configuredMemory && resolvedMemoryModel.source === "main") {
       warn(
         `Configured memory model ${configuredMemory.provider}/${configuredMemory.modelId} is unavailable. ` +
@@ -1240,7 +1163,7 @@ export async function createProductRuntime(
           recentObservationsMaxAgeDays: options.ledger?.recentMaxAgeDays,
           budgetMs: options.ledger?.pendingDrainTimeoutMs ?? DEFAULT_PENDING_DRAIN_BUDGET_MS,
           timeoutMs: options.ledger?.timeoutMs,
-          signal: sessionShutdown.signal,
+          signal: sessionSignal,
           onPendingEvent: recordPendingEvent,
           onExtraction: recordLedgerExtraction,
         }).catch((error) => {
@@ -1261,78 +1184,15 @@ export async function createProductRuntime(
     }
 
     if (runtimeFeatures.memory && memoryWorkEnabled() && !options.evaluation) {
+      // No session-level drain or envelope refresh for background consolidation.
       trackBackground(
-        memoryStore
-          .readCurated("global")
-          .then((content) =>
-            content.length > MAX_GLOBAL_CHARS
-              ? eventLog.append({
-                  category: "memory",
-                  type: "memory_consolidation",
-                  projectId: effectiveCwd,
-                  sessionId: sessionManager.getSessionId(),
-                  data: { status: "global_memory_oversized", chars: content.length },
-                })
-              : undefined,
-          )
-          .catch(() => undefined),
-      );
-
-      const auditConsolidation = (data: Record<string, unknown>): Promise<unknown> =>
-        eventLog.append({
-          category: "memory",
-          type: "memory_consolidation",
-          projectId: effectiveCwd,
-          sessionId: sessionManager.getSessionId(),
-          data,
-        });
-
-      // Consolidation runs in runtime-level backgroundRuns: never blocks /new, /resume, or /fork
-      // (Invariant 9) and never rewrites the active session's frozen envelope mid-session (Invariant 5).
-      trackBackground(
-        consolidateMemory({
+        consolidateWorkspace({
           store: memoryStore,
           projectRoot: effectiveCwd,
           ledgerMode: useLedgerMemory,
           maxInputChars: resolvedMemoryModel.maxSpanChars,
-          complete: (systemPrompt, userMessage) =>
-            memoryRunner.complete(systemPrompt, userMessage, memoryShutdown.signal, CONSOLIDATION_TIMEOUT_MS),
-          onOversizedGlobal: (chars) => {
-            void auditConsolidation({ status: "global_memory_oversized", chars });
-          },
-        })
-          .then((outcome) => {
-            const sanitizedOutcome =
-              "reason" in outcome && outcome.reason
-                ? { ...outcome, reason: redactSecrets(outcome.reason).content }
-                : outcome;
-            options.observer?.onConsolidation?.(sanitizedOutcome);
-            return auditConsolidation({
-              status: sanitizedOutcome.status,
-              ...(sanitizedOutcome.status === "completed"
-                ? {
-                    charsWritten: sanitizedOutcome.charsWritten,
-                    topicsWritten: sanitizedOutcome.topicsWritten,
-                    cleaned: sanitizedOutcome.cleanedStems.length,
-                    ...(sanitizedOutcome.stalePathsDetected
-                      ? { stalePathsDetected: sanitizedOutcome.stalePathsDetected }
-                      : {}),
-                    ...(sanitizedOutcome.redacted ? { redacted: sanitizedOutcome.redacted } : {}),
-                  }
-                : sanitizedOutcome.status === "nothing-to-consolidate"
-                  ? { declined: sanitizedOutcome.declinedStems.length }
-                  : { reason: sanitizedOutcome.reason }),
-              ...("usage" in sanitizedOutcome && sanitizedOutcome.usage ? { usage: sanitizedOutcome.usage } : {}),
-            });
-          })
-          .catch((error) => {
-            const reason = redactSecrets(error instanceof Error ? error.message : String(error)).content;
-            options.observer?.onConsolidation?.({ status: "failed", reason });
-            return auditConsolidation({
-              status: "failed",
-              reason,
-            }).catch(() => undefined);
-          })
+          complete: completeMaintenance,
+        }, eventLog, sessionManager.getSessionId(), outcome => options.observer?.onConsolidation?.(outcome))
           // After consolidation, so the two never race for the same revision.
           .then(() => (useDreamMemory && !memoryShutdown.signal.aborted ? runDream({}) : undefined))
           .catch(() => undefined),
@@ -1343,7 +1203,7 @@ export async function createProductRuntime(
       if (event.type !== "message_end" || event.message.role !== "assistant") return;
       const usage = event.message.usage;
       const exchange: Array<Record<string, unknown>> = [];
-      for (const part of event.message.content) {
+      for (const part of eventLog.debug ? event.message.content : []) {
         // Redact assistant text and tool-call arguments BEFORE writing to debug event logs (Finding 15).
         if (part.type === "text") {
           exchange.push({ type: "text", text: redactSecrets(part.text).content });
@@ -1387,78 +1247,44 @@ export async function createProductRuntime(
       ? SessionManager.continueRecent(cwd, paths.sessionsDir)
       : SessionManager.create(cwd, paths.sessionsDir);
 
-  const runtime = await createAgentSessionRuntime(createRuntime, {
-    cwd,
-    agentDir: paths.configDir,
-    sessionManager,
-  });
+  // Open the audit store only once the configuration, model catalog and session path are ready.
+  const retrievalStore = new NodeSqliteStore(paths.databaseFile);
+  let runtime: AgentSessionRuntime;
+  try {
+    runtime = await createAgentSessionRuntime(createRuntime, {
+      cwd,
+      agentDir: paths.configDir,
+      sessionManager,
+    });
+  } catch (error) {
+    memoryShutdown.abort();
+    try {
+      currentSession?.dispose();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Session initialization and cleanup failed");
+    } finally {
+      retrievalStore.close();
+    }
+    throw error;
+  }
 
   const dispose = runtime.dispose.bind(runtime);
   let disposePromise: Promise<void> | undefined;
-  runtime.dispose = () => {
-    if (disposePromise) return disposePromise;
-    disposePromise = (async () => {
+  const shutdown = async (): Promise<void> => {
+    try {
+      await dispose();
+      await drain(shutdownCriticalRuns, SHUTDOWN_WORK_TIMEOUT_MS);
+    } finally {
+      // Consolidation is cancellable. Never make shutdown wait for a full model timeout.
+      memoryShutdown.abort();
       try {
-        await dispose();
-        // Wait up to SHUTDOWN_WORK_TIMEOUT_MS ONLY for shutdown-critical extraction work —
-        // NEVER block disposal for 20s waiting on slow background consolidation (Finding 19).
-        if (shutdownCriticalRuns.size > 0) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              Promise.allSettled([...shutdownCriticalRuns]),
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, SHUTDOWN_WORK_TIMEOUT_MS);
-                timer.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
-        // Abort non-shutdown background work (e.g. consolidation) immediately before the short settle wait.
-        memoryShutdown.abort();
-        if (backgroundRuns.size > 0) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              Promise.allSettled([...backgroundRuns]),
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, SHUTDOWN_SETTLE_TIMEOUT_MS);
-                timer.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
-        {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              eventLog.flush(),
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, EVENT_LOG_FLUSH_TIMEOUT_MS);
-                timer.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        }
+        await drain(backgroundRuns, SHUTDOWN_SETTLE_TIMEOUT_MS);
+        await waitWithin(eventLog.flush(), EVENT_LOG_FLUSH_TIMEOUT_MS);
       } finally {
-        for (const index of memoryIndexes) {
-          try {
-            index.close();
-          } catch {
-            // Ignore close errors during teardown.
-          }
-        }
-        memoryIndexes.clear();
         retrievalStore.close();
       }
-    })();
-    return disposePromise;
+    }
   };
+  runtime.dispose = () => disposePromise ??= shutdown();
   return runtime;
 }

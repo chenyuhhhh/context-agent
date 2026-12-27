@@ -1,14 +1,12 @@
-import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { lstat as fsLstat, readdir as fsReaddir, stat as fsStat } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import {
   createFindToolDefinition,
   createLsToolDefinition,
   DEFAULT_MAX_BYTES,
   formatSize,
-  getAgentDir,
   truncateHead,
   type FindToolDetails,
   type FindToolInput,
@@ -16,74 +14,16 @@ import {
   type LsToolInput,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { loadPiEnsureTool, type PiEnsureToolFn } from "./guarded-grep.js";
-import { resolveSymlinks, resolveSymlinksWithinRoot, resolveToolPathLikePi } from "./path-resolution.js";
+import { authorizeSearchRoot, prepareSearch, type SearchPolicy } from "./search-policy.js";
+import { resolveSymlinks, resolveSymlinksWithinRoot } from "./path-resolution.js";
 import {
   hasMaskedDirectoryAncestor,
   hasSensitiveDirectoryAncestor,
   SENSITIVE_DIR_SEGMENTS,
-  type WorkspaceSensitiveScanIndex,
 } from "./sensitive-paths.js";
 
 const DEFAULT_LS_LIMIT = 500;
 const DEFAULT_FIND_LIMIT = 1000;
-
-export const GUARDED_LS_MARKER = Symbol("context-agent.guarded-ls");
-export const GUARDED_FIND_MARKER = Symbol("context-agent.guarded-find");
-
-export interface FsPolicyChecker {
-  readonly root: string;
-  readonly externalIsolated: boolean;
-  createSensitiveScanIndex?(): WorkspaceSensitiveScanIndex | undefined;
-  checkReadAccess(
-    lexicalPath: string,
-    scanIndex?: WorkspaceSensitiveScanIndex,
-  ): { allowed: true; real: string } | { allowed: false; reason: string };
-}
-
-function expandLeadingTilde(input: string): string {
-  if (input === "~") return os.homedir();
-  if (input.startsWith("~/") || (process.platform === "win32" && input.startsWith("~\\"))) {
-    return path.join(os.homedir(), input.slice(2));
-  }
-  return input;
-}
-
-function commandExists(cmd: string): boolean {
-  try {
-    const result = spawnSync(cmd, ["--version"], { stdio: "pipe", timeout: 5_000, env: process.env });
-    return result.error === undefined || result.error === null;
-  } catch {
-    return false;
-  }
-}
-
-export async function resolveFdBinary(options: { ensureTool?: PiEnsureToolFn } = {}): Promise<string | null> {
-  const override = process.env.CONTEXT_AGENT_FD_BINARY?.trim();
-  if (override && existsSync(override)) return override;
-
-  const binaryName = process.platform === "win32" ? "fd.exe" : "fd";
-  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim()
-    ? expandLeadingTilde(process.env.PI_CODING_AGENT_DIR.trim())
-    : getAgentDir();
-  const localPath = path.join(agentDir, "bin", binaryName);
-  if (existsSync(localPath)) return localPath;
-
-  for (const name of ["fd", "fdfind"]) {
-    if (commandExists(name)) return name;
-  }
-
-  const ensureTool = options.ensureTool ?? (await loadPiEnsureTool());
-  if (ensureTool) {
-    try {
-      const ensured = await ensureTool("fd", true);
-      if (ensured) return ensured;
-    } catch {
-      // Fall through to unavailable error below.
-    }
-  }
-  return null;
-}
 
 function relativizeFindResultPath(resultPath: string, searchPath: string): string {
   const hadTrailingSeparator = resultPath.endsWith(path.sep) || (path.sep === "\\" && resultPath.endsWith("/"));
@@ -105,35 +45,18 @@ function relativizeFindResultPath(resultPath: string, searchPath: string): strin
  */
 export function createGuardedLsToolDefinition(
   cwd: string,
-  policy: FsPolicyChecker,
+  policy: SearchPolicy,
 ): ToolDefinition<any, LsToolDetails | undefined, any> {
   const base = createLsToolDefinition(cwd);
 
   const definition = {
     ...base,
-    [GUARDED_LS_MARKER]: true as const,
     async execute(_toolCallId: string, { path: dirArg, limit }: LsToolInput, signal?: AbortSignal) {
       if (signal?.aborted) {
         throw new Error("Operation aborted");
       }
 
-      const dirPath = resolveToolPathLikePi(cwd, dirArg || ".");
-      let scanIndex: WorkspaceSensitiveScanIndex | undefined;
-      try {
-        scanIndex = policy.createSensitiveScanIndex?.();
-      } catch (error) {
-        throw new Error(
-          `Tool policy denied ls: Workspace sensitive-path scan failed (${error instanceof Error ? error.message : String(error)})`,
-        );
-      }
-      const access = policy.checkReadAccess(dirPath, scanIndex);
-      if (!access.allowed) {
-        throw new Error(`Tool policy denied ls: ${access.reason}`);
-      }
-
-      // Always operate on the canonical directory under `realRoot` so symlinked `projectRoot`
-      // does not cause `resolveSymlinksWithinRoot` to reject valid in-workspace symlinks.
-      const canonicalDir = access.real;
+      const { searchPath: dirPath, scanIndex, real: canonicalDir } = authorizeSearchRoot("ls", cwd, dirArg, policy);
       const realRoot = resolveSymlinks(policy.root);
       const effectiveLimit = Math.max(1, limit ?? DEFAULT_LS_LIMIT);
 
@@ -245,7 +168,7 @@ export function createGuardedLsToolDefinition(
  * Guarded `find` tool:
  * - Canonicalizes `searchPath` via `policy.checkReadAccess` so symlinked `projectRoot` preserves
  *   in-workspace symlinks and keeps `hasSensitiveDirectoryAncestor` strictly workspace-relative.
- * - Uses Pi's `fd` binary (via `resolveFdBinary` -> Pi `ensureTool("fd", true)`) with NUL-delimited
+ * - Uses Pi's `fd` binary (via `resolveSearchBinary` -> Pi `ensureTool("fd", true)`) with NUL-delimited
  *   output (`--print0`) so filenames with newlines are parsed unambiguously.
  * - Never descends into sensitive directories (e.g. `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`) and
  *   never follows symlinks into sensitive directories.
@@ -254,13 +177,12 @@ export function createGuardedLsToolDefinition(
  */
 export function createGuardedFindToolDefinition(
   cwd: string,
-  policy: FsPolicyChecker,
+  policy: SearchPolicy,
 ): ToolDefinition<any, FindToolDetails | undefined, any> {
   const base = createFindToolDefinition(cwd);
 
   const definition = {
     ...base,
-    [GUARDED_FIND_MARKER]: true as const,
     async execute(_toolCallId: string, { pattern, path: searchDir, limit }: FindToolInput, signal?: AbortSignal) {
       return new Promise((resolve, reject) => {
         if (signal?.aborted) {
@@ -284,26 +206,9 @@ export function createGuardedFindToolDefinition(
 
         (async () => {
           try {
-            const searchPath = resolveToolPathLikePi(cwd, searchDir || ".");
-            let scanIndex: WorkspaceSensitiveScanIndex | undefined;
-            try {
-              scanIndex = policy.createSensitiveScanIndex?.();
-            } catch (error) {
-              settle(() =>
-                reject(
-                  new Error(
-                    `Tool policy denied find: Workspace sensitive-path scan failed (${error instanceof Error ? error.message : String(error)})`,
-                  ),
-                ),
-              );
-              return;
-            }
-            const access = policy.checkReadAccess(searchPath, scanIndex);
-            if (!access.allowed) {
-              settle(() => reject(new Error(`Tool policy denied find: ${access.reason}`)));
-              return;
-            }
-            const canonicalSearchPath = access.real;
+            const { searchPath, scanIndex, real: canonicalSearchPath, executable: fdPath } =
+              await prepareSearch("find", cwd, searchDir, policy, signal);
+            if (signal?.aborted) throw new Error("Operation aborted");
             try {
               const searchStat = lstatSync(canonicalSearchPath);
               if (searchStat.isSymbolicLink() || (!searchStat.isDirectory() && !searchStat.isFile())) {
@@ -312,16 +217,6 @@ export function createGuardedFindToolDefinition(
               }
             } catch {
               settle(() => reject(new Error(`Path not found: ${searchPath}`)));
-              return;
-            }
-
-            const fdPath = await resolveFdBinary();
-            if (signal?.aborted) {
-              settle(() => reject(new Error("Operation aborted")));
-              return;
-            }
-            if (!fdPath) {
-              settle(() => reject(new Error("fd is not available and could not be downloaded")));
               return;
             }
 

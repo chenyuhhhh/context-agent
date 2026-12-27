@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -111,6 +112,38 @@ describe("Attributed Context Envelope", () => {
 });
 
 describe("Project instructions", () => {
+  it.runIf(process.platform === "linux")("excludes special files, outside links and sensitive aliases even after trust", async () => {
+    const parent = await mkdtemp(path.join(os.tmpdir(), "context-instructions-policy-"));
+    directories.push(parent);
+    const root = path.join(parent, "project");
+    await mkdir(root);
+    await writeFile(path.join(parent, "outside.md"), "outside");
+    await writeFile(path.join(root, ".env"), "synthetic marker");
+    await symlink("../outside.md", path.join(root, "AGENTS.override.md"));
+    await symlink(".env", path.join(root, "AGENTS.md"));
+    await link(path.join(root, ".env"), path.join(root, "AGENTS.MD"));
+    execFileSync("mkfifo", [path.join(root, "CLAUDE.md")]);
+    expect(await findProjectInstructionFile(root)).toBeUndefined();
+    for (const trusted of [false, true]) {
+      expect(await loadProjectInstructions({ root, projectId: root, trusted })).toEqual([]);
+    }
+    await writeFile(path.join(root, "ordinary.md"), "allowed");
+    await symlink("ordinary.md", path.join(root, "CLAUDE.MD"));
+    expect(await findProjectInstructionFile(root)).toEqual({ filename: "CLAUDE.MD", chars: 7 });
+    expect(await loadProjectInstructions({ root, projectId: root, trusted: true })).toMatchObject([{ content: "allowed" }]);
+  });
+
+  it("counts trimmed Unicode across chunk boundaries while retaining only the bounded prefix", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "context-instructions-long-"));
+    directories.push(root);
+    await writeFile(path.join(root, "AGENTS.override.md"), "binary\x00file");
+    const value = " ".repeat(65_535) + "界".repeat(24_001) + " ".repeat(80_000) + "keep" + "\n".repeat(75_000);
+    await writeFile(path.join(root, "AGENTS.md"), value);
+    expect(await findProjectInstructionFile(root)).toEqual({ filename: "AGENTS.md", chars: value.trim().length });
+    const [file] = await loadProjectInstructions({ root, projectId: root, trusted: true });
+    expect(file?.content).toBe("界".repeat(24_000) + "\n\n[AGENTS.md was truncated here; read the file directly for the rest.]");
+  });
+
   it("grants instruction authority only to trusted projects", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "context-agent-instructions-"));
     directories.push(root);

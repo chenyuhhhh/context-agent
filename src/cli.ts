@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
-import { pathToFileURL } from "node:url";
-import { InteractiveMode, runPrintMode } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "./agent-runtime/model-bindings.js";
 import { listProviderAuth, removeProviderAuth, setProviderApiKey } from "./app-shell/auth.js";
 import {
@@ -13,7 +10,7 @@ import {
 import { ensureProductDirectories } from "./app-shell/directories.js";
 import { resolveProductPaths } from "./app-shell/paths.js";
 import { importPiConfiguration } from "./app-shell/pi-config-import.js";
-import { createProductRuntime, type CreateProductRuntimeOptions, type ProductMemoryMode } from "./app-shell/runtime.js";
+import type { CreateProductRuntimeOptions, ProductMemoryMode } from "./app-shell/runtime.js";
 import type { EvaluationVariant } from "./evaluation/config.js";
 import { parseProductEvaluationVariant } from "./evaluation/features.js";
 import { EventLog } from "./observability/event-log.js";
@@ -62,7 +59,7 @@ Options:
       --no-compaction-ledger
                          Disable in-session compaction ledger v2 + recall_output (default: on)
       --compaction-ledger
-                         Enable in-session compaction ledger (default; accepted as a no-op for compatibility)
+                         Enable in-session compaction ledger, including during evaluation
       --import-pi-provider NAME
                          Explicitly import one provider from ~/.pi/agent and exit
       --eval-variant NAME
@@ -406,6 +403,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
           },
         }
       : undefined;
+  const [{ createProductRuntime }, { InteractiveMode, runPrintMode }] = await Promise.all([
+    import("./app-shell/runtime.js"),
+    import("@earendil-works/pi-coding-agent"),
+  ]);
   const runtime = await createProductRuntime({
     ...options,
     headless: Boolean(options.message),
@@ -413,17 +414,22 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     evaluation: variant ? { variant, seed: options.evaluation?.seed ?? environmentSeed ?? 0 } : undefined,
   });
   try {
-    for (const diagnostic of runtime.diagnostics) {
-      process.stderr.write(`[${diagnostic.type}] ${diagnostic.message}\n`);
+    if (options.message || !process.stdin.isTTY || !process.stdout.isTTY) {
+      for (const diagnostic of runtime.diagnostics) {
+        process.stderr.write(`[${diagnostic.type}] ${diagnostic.message}\n`);
+      }
     }
-
     if (options.message) {
-      await runPrintMode(runtime, {
+      const exitCode = await runPrintMode(runtime, {
         mode: options.outputMode ?? "text",
         initialMessage: options.message,
         initialImages: [],
         messages: [],
       });
+      // Pi emits errors in the JSON event stream, but only sets its exit code in text mode.
+      const last = runtime.session.state.messages.at(-1);
+      const failed = last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted");
+      if (exitCode || failed) process.exitCode = exitCode || 1;
       return;
     }
 
@@ -443,16 +449,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
 }
 
-function isMainModule(): boolean {
-  if (!process.argv[1]) return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
-  } catch {
-    return import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-}
-
-if (isMainModule()) {
+if (import.meta.main) {
   main().catch((error: unknown) => {
     process.stderr.write(`context-agent: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

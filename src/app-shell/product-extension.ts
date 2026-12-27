@@ -1,11 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionRuntimeDiagnostic, ExtensionFactory, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DelegatedRole } from "../agent-runtime/contracts.js";
 import type { ResolvedRoleModel } from "../agent-runtime/role-models.js";
 import type { ProductContextRuntimeState } from "../context-engine/pi-context-extension.js";
-import { findProjectInstructionFile } from "../context-engine/project-instructions.js";
 import { verifyMemoryGrounding } from "../memory/grounding.js";
 import type { DreamOutcome } from "../memory/dream.js";
 import type { ResolvedMemoryModel } from "../memory/memory-model.js";
@@ -25,6 +24,7 @@ import {
 import type { EventLog, ProductEvent } from "../observability/event-log.js";
 import type { SafetyMode } from "../tool-policy/guarded-tools.js";
 import { formatModelSpec, type ModelSpec } from "./config.js";
+import { completions, mountTerminal, presentFields, terminalText } from "./terminal-ui.js";
 
 interface AgentStatus {
   planner?: ModelSpec;
@@ -41,6 +41,11 @@ export interface ProductUiState extends ProductContextRuntimeState {
   recentEvents: ProductEvent[];
   safetyMode?: SafetyMode;
   sandboxStatus?: string;
+  networkEnabled?: boolean;
+}
+
+export interface ProductDiagnostic extends AgentSessionRuntimeDiagnostic {
+  missingCredentials?: { provider: string; role: DelegatedRole | "memory" };
 }
 
 export interface ProductExtensionOptions {
@@ -53,16 +58,10 @@ export interface ProductExtensionOptions {
   exportsDirectory: string;
   state: ProductUiState;
   getAgentStatus?: () => AgentStatus;
-  trust?: {
-    root: string;
-    isTrusted: () => Promise<boolean>;
-    setTrusted: (trusted: boolean) => Promise<void>;
-  };
   ledgerMode?: boolean;
   /** Whether saved user rules reach the agent; the commands work either way. */
   userRules?: boolean;
-  startupNotifications?: readonly { message: string; level: "info" | "warning" | "error" }[];
-  onTrustChanged?: () => Promise<void> | void;
+  startupNotifications?: readonly ProductDiagnostic[];
   /** Runs a dreaming pass after checking the current memory model. */
   dream?: (preview: boolean) => Promise<DreamOutcome>;
   onMemoryChanged?: () => Promise<void> | void;
@@ -176,7 +175,7 @@ async function describeRules(memory: MemoryStore, active: boolean): Promise<stri
   return [...sections, ...(active ? [] : ["User rules are off in this session; none of these reach the agent."])].join("\n\n");
 }
 
-function rememberEvent(state: ProductUiState, event: ProductEvent): void {
+export function rememberEvent(state: ProductUiState, event: ProductEvent): void {
   state.recentEvents.push(event);
   if (state.recentEvents.length > 100) state.recentEvents.splice(0, state.recentEvents.length - 100);
 }
@@ -196,37 +195,13 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       rememberEvent(options.state, saved);
     };
 
-    const updateUi = (ctx: ExtensionContext): void => {
-      if (!ctx.hasUI) return;
-      const mode = options.state.safetyMode ?? "guarded";
-      ctx.ui.setStatus(
-        "context-agent-security",
-        ctx.ui.theme.fg(mode === "guarded" ? "warning" : "success", mode),
-      );
-      ctx.ui.setStatus("context-agent-task", options.state.taskId ? `task:${options.state.taskId}` : undefined);
-      options.state.refreshRoles = () => {
-        const roles = [...options.state.activeRoles];
-        try {
-          ctx.ui.setStatus("context-agent-roles", roles.length ? `agents:${roles.join(",")}` : undefined);
-        } catch {
-          // A detached UI must not interrupt RunManager's synchronous lifecycle notifications.
-          options.state.refreshRoles = undefined;
-        }
-      };
-      options.state.refreshRoles();
-      ctx.ui.setStatus(
-        "context-agent-packet",
-        options.state.packet ? `packet:${options.state.packet.id.slice(0, 8)}` : undefined,
-      );
-    };
-
     pi.registerCommand("context", {
       description: "Explain Context Packet provenance, authority, and token budget",
-      handler: async (_args, ctx) => ctx.ui.notify(packetSummary(options.state), "info"),
+      handler: async (_args, ctx) => ctx.ui.notify(presentFields(packetSummary(options.state), ctx), "info"),
     });
     pi.registerCommand("agents", {
       description: "Show model bindings, active delegated runs and the current task's delegation budget",
-      handler: async (_args, ctx) => ctx.ui.notify(describeAgents(options.state, options.getAgentStatus?.()), "info"),
+      handler: async (_args, ctx) => ctx.ui.notify(presentFields(describeAgents(options.state, options.getAgentStatus?.()), ctx), "info"),
     });
     pi.registerCommand("runs", {
       description: "Show recent structured lifecycle events",
@@ -239,7 +214,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
                 event.runId ? ` run=${event.runId}` : ""
               }`,
           );
-        ctx.ui.notify(lines.join("\n") || "No run events recorded in this process.", "info");
+        ctx.ui.notify(terminalText(lines.join("\n") || "No run events recorded in this process.", ctx), "info");
       },
     });
     pi.registerCommand("sandbox", {
@@ -248,66 +223,31 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         const mode = options.state.safetyMode ?? "guarded";
         const isolated = mode !== "guarded";
         ctx.ui.notify(
-          isolated
+          presentFields(isolated
             ? `Safety mode: ${mode}\n${options.state.sandboxStatus ?? "Kernel sandbox active."}`
-            : "Safety mode: guarded\nHost path/credential policy is active without a kernel mount/network namespace.",
+            : "Safety mode: guarded\nHost path/credential policy is active without a kernel mount/network namespace.", ctx),
           isolated ? "info" : "warning",
         );
       },
     });
 
-    if (options.trust) {
-      const trust = options.trust;
-      pi.registerCommand("trust", {
-        description: "Show or change whether this project's instruction file may direct the agent",
-        handler: async (raw, ctx) => {
-          const [action = "status"] = raw.trim().split(/\s+/).filter(Boolean);
-          try {
-            const trusted = await trust.isTrusted();
-            const instruction = await findProjectInstructionFile(trust.root);
-            const describe = instruction
-              ? `${instruction.filename} (${instruction.chars} characters)`
-              : "no instruction file found";
-
-            let output: string;
-            let nowTrusted = trusted;
-            if (action === "status") {
-              output = [
-                `Project: ${options.projectId}`,
-                `Trusted: ${trusted ? "yes" : "no"}`,
-                `Instruction file: ${describe}`,
-                trusted
-                  ? "This file directs the agent. It cannot override role contracts, result protocols, credential exclusions, or sandbox policy."
-                  : "This file is supplied as attributed data only and cannot direct the agent. Run /trust project to grant it instruction authority.",
-              ].join("\n");
-            } else if (action === "project") {
-              if (!instruction) throw new Error("There is no instruction file in this project to trust.");
-              await trust.setTrusted(true);
-              await options.onTrustChanged?.();
-              nowTrusted = true;
-              output = `Trusted ${options.projectId}.\n${instruction.filename} directs the agent from your next message onward. Run /trust revoke to undo.`;
-            } else if (action === "revoke") {
-              await trust.setTrusted(false);
-              await options.onTrustChanged?.();
-              nowTrusted = false;
-              output = `Revoked trust for ${options.projectId}.\n${
-                instruction ? `${instruction.filename} is ` : "Instruction files are "
-              }attributed data again from your next message onward.`;
-            } else {
-              throw new Error("Usage: /trust [status|project|revoke]");
-            }
-
-            await record({ category: "policy", type: `trust_${action}`, data: { trusted: nowTrusted } });
-            ctx.ui.notify(output, action === "project" ? "warning" : "info");
-          } catch (error) {
-            ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-          }
-        },
-      });
-    }
-
     pi.registerCommand("memory", {
-      description: "Show, verify grounding, list topics/sessions/rules, clear, or export markdown-backed memory",
+      description: "Review and manage memory, rules and grounding",
+      getArgumentCompletions: prefix => completions([
+        ["show", "Read workspace memory"],
+        ["rules", "Review saved instructions"],
+        ["topics", "Browse topic pages"],
+        ["sessions", "List pending session notes"],
+        ["grounding", "Verify paths and symbols"],
+        ["path", "Locate memory files"],
+        ["export", "Save a Markdown copy"],
+        ...(options.dream ? [["dream preview", "Review proposed updates without saving"] as const] : []),
+        ...(options.ledgerMode ? [
+          ["quarantined", "Inspect failed extractions"] as const,
+          ["retry", "Requeue failed extractions"] as const,
+        ] : []),
+        ["forget", "Clear workspace or global memory"],
+      ], prefix),
       handler: async (raw, ctx) => {
         const [action = "show", ...rest] = raw.trim().split(/\s+/).filter(Boolean);
         try {
@@ -413,7 +353,18 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
                   `sessions:  ${memory.sessionsDir}`,
                 ].join("\n");
           } else if (action === "forget") {
-            const scope = rest[0] === "global" ? "global" : "workspace";
+            const scope = rest[0] ?? "workspace";
+            if (rest.length > 1 || (scope !== "workspace" && scope !== "global")) {
+              throw new Error("Usage: /memory forget [global|workspace]");
+            }
+            if (ctx.mode === "tui") {
+              const detail = scope === "global"
+                ? "Permanently delete global memory and rules across all projects?"
+                : "Permanently delete this project's memory, rules, topics, notes and search index?";
+              // Pi's confirm() selects Yes by default. An extra Enter must never clear data.
+              const clear = `Clear ${scope} memory`;
+              if (await ctx.ui.select(detail, ["Cancel", clear]) !== clear) return;
+            }
             await memory.forget(scope);
             await options.onMemoryForget?.(scope, ctx);
             output =
@@ -423,6 +374,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
                   ? "Cleared workspace memory, including user rules, consolidated knowledge, topic files, search index, observations, pending files, and session notes."
                   : "Cleared workspace memory, including user rules, consolidated knowledge, topic files, search index, and pending session notes.";
           } else if (action === "dream") {
+            if (rest.length > 1 || (rest.length && rest[0] !== "preview")) throw new Error("Usage: /memory dream [preview]");
             if (!options.dream) throw new Error("Dreaming needs a memory model; configure one or pass --memory-model.");
             const preview = rest[0] === "preview";
             ctx.ui.notify("Reviewing past sessions; this makes several memory-model calls...", "info");
@@ -459,21 +411,18 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
             );
           }
           await record({ category: "memory", type: `memory_${action}` });
-          ctx.ui.notify(output, "info");
+          ctx.ui.notify(["path", "grounding"].includes(action) ? presentFields(output, ctx) : terminalText(output, ctx), "info");
         } catch (error) {
-          ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+          ctx.ui.notify(terminalText(error instanceof Error ? error.message : String(error), ctx), "error");
         }
       },
     });
 
     let startupNotified = false;
     pi.on("session_start", async (event, ctx) => {
-      updateUi(ctx);
-      if (!startupNotified && ctx.hasUI && options.startupNotifications?.length) {
+      if (ctx.hasUI) {
+        mountTerminal(ctx, options, !startupNotified);
         startupNotified = true;
-        for (const notification of options.startupNotifications) {
-          ctx.ui.notify(notification.message, notification.level);
-        }
       }
       if (ctx.hasUI && options.userRules) {
         const fresh = await takeNewUserRules(memory).catch(() => []);
@@ -481,7 +430,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
           ctx.ui.notify(
             [
               `${fresh.length} user rule(s) collected from your earlier messages. /memory rules to review, /memory rules drop <id> to remove.`,
-              ...fresh.map((rule) => `${rule.id}  ${rule.text}`),
+              ...fresh.map((rule) => terminalText(rule.id + "  " + rule.text, ctx)),
             ].join("\n"),
             "info",
           );
@@ -489,18 +438,18 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
       }
       await record({ category: "lifecycle", type: "session_start", data: { reason: event.reason } });
     });
-    pi.on("input", async (event, ctx) => {
-      updateUi(ctx);
+    pi.on("input", async (event) => {
+      options.state.refreshRoles?.();
       await record({
         category: "task",
         type: "input_received",
         taskId: options.state.taskId,
-        data: { source: event.source, content: redactSecrets(event.text).content },
+        data: { source: event.source, content: options.eventLog.debug ? redactSecrets(event.text).content : undefined },
       });
     });
-    pi.on("agent_start", async (_event, ctx) => {
+    pi.on("agent_start", async () => {
       options.state.orchestratorActive = true;
-      updateUi(ctx);
+      options.state.refreshRoles?.();
       await record({
         category: "run",
         type: "agent_start",
@@ -509,9 +458,9 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         taskId: options.state.taskId,
       });
     });
-    pi.on("agent_settled", async (_event, ctx) => {
+    pi.on("agent_settled", async () => {
       options.state.orchestratorActive = false;
-      updateUi(ctx);
+      options.state.refreshRoles?.();
       await record({
         category: "run",
         type: "agent_settled",
@@ -528,8 +477,8 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
         data: { tool: event.toolName, toolCallId: event.toolCallId },
       }),
     );
-    pi.on("tool_execution_end", async (event, ctx) => {
-      updateUi(ctx);
+    pi.on("tool_execution_end", async (event) => {
+      options.state.refreshRoles?.();
       await record({
         category: "tool",
         type: "tool_end",
@@ -540,6 +489,7 @@ export function createProductExtension(options: ProductExtensionOptions): Extens
     });
     pi.on("model_select", async (event) => {
       await options.onModelSelect?.(event.model);
+      options.state.refreshRoles?.();
     });
     pi.on("session_shutdown", async (event) => {
       options.state.refreshRoles = undefined;

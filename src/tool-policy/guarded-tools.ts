@@ -5,6 +5,7 @@ import {
   createEditToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  type BashOperations,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { CognitiveRole } from "../agent-runtime/contracts.js";
@@ -421,41 +422,44 @@ export function applyToolPolicy(
   definitions: readonly ToolDefinition<any, any, any>[],
   context: GuardedPolicyContext,
 ): ToolDefinition[] {
-  const root = path.resolve(context.projectRoot);
   const policy = new GuardedToolPolicy(context);
   return definitions
-    .filter((tool) => {
-      if (!ROLE_TOOLS[context.role].has(tool.name)) return false;
-      if (context.role === "research" && tool.name === "bash") {
-        return Boolean(context.kernelSandboxed && context.sandboxMode === "read-only");
+    .filter(({ name }) => isAvailable(name, context))
+    .map((tool): ToolDefinition<any, any, any> => {
+      // These tools authorize the root and every result against the same fresh scan.
+      // Never accept an arbitrary implementation of a multi-file tool from the caller.
+      switch (tool.name) {
+        case "grep": return createGuardedGrepToolDefinition(policy.root, policy);
+        case "find": return createGuardedFindToolDefinition(policy.root, policy);
+        case "ls": return createGuardedLsToolDefinition(policy.root, policy);
+        default: return wrapWithPolicy(tool, policy, context);
       }
-      return true;
-    })
-    .map((tool) => {
-      let effectiveTool = tool;
-      if (tool.name === "grep") {
-        effectiveTool = createGuardedGrepToolDefinition(root, policy);
-      } else if (tool.name === "ls") {
-        effectiveTool = createGuardedLsToolDefinition(root, policy);
-      } else if (tool.name === "find") {
-        effectiveTool = createGuardedFindToolDefinition(root, policy);
-      }
-      return wrapWithPolicy(effectiveTool, policy, context);
     });
 }
 
-/** Host-fallback tool definitions when running in `guarded` or `external-isolated` mode. */
-export function createGuardedToolDefinitions(context: GuardedPolicyContext): ToolDefinition[] {
-  const root = path.resolve(context.projectRoot);
+function isAvailable(name: string, context: GuardedPolicyContext): boolean {
+  if (!ROLE_TOOLS[context.role].has(name)) return false;
+  if (name !== "bash" || context.role !== "research") return true;
+  return Boolean(context.kernelSandboxed && context.sandboxMode === "read-only");
+}
+
+/** Only the process backend differs between the host and Bubblewrap. */
+export function createGuardedToolDefinitions(
+  context: GuardedPolicyContext,
+  operations?: BashOperations,
+): ToolDefinition[] {
   const policy = new GuardedToolPolicy(context);
-  const definitions: ToolDefinition<any, any, any>[] = [
-    createReadToolDefinition(root),
+  const { root } = policy;
+  const tools: ToolDefinition<any, any, any>[] = [
+    wrapWithPolicy(createReadToolDefinition(root), policy, context),
     createGuardedGrepToolDefinition(root, policy),
     createGuardedFindToolDefinition(root, policy),
     createGuardedLsToolDefinition(root, policy),
-    createBashToolDefinition(root, { exposeSessionEnvironment: false }),
-    createEditToolDefinition(root),
-    createWriteToolDefinition(root),
   ];
-  return applyToolPolicy(definitions, context);
+  if (isAvailable("bash", context)) {
+    tools.push(wrapWithPolicy(createBashToolDefinition(root, { operations, exposeSessionEnvironment: false }), policy, context));
+  }
+  if (isAvailable("edit", context)) tools.push(wrapWithPolicy(createEditToolDefinition(root), policy, context));
+  if (isAvailable("write", context)) tools.push(wrapWithPolicy(createWriteToolDefinition(root), policy, context));
+  return tools;
 }

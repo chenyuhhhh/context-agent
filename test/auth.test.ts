@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listProviderAuth, removeProviderAuth, setProviderApiKey } from "../src/app-shell/auth.js";
 import { resolveProductPaths } from "../src/app-shell/paths.js";
+import { createHermeticModelRuntime } from "./helpers/hermetic-model-runtime.js";
 import { main, parseArgs } from "../src/cli.js";
 
 const dirs: string[] = [];
@@ -63,6 +64,31 @@ describe("Standalone provider auth", () => {
     expect(await removeProviderAuth(paths.authFile, "openrouter")).toBe(false);
     const after = await listProviderAuth(paths);
     expect(after.stored).toEqual([]);
+  });
+
+  it("agrees with the full Pi registry on environment, stored and file-based providers", async () => {
+    const { root, paths } = await makePaths();
+    const adc = path.join(root, "dummy.json");
+    await writeFile(adc, "{}");
+    for (const [name, value] of Object.entries({
+      ANTHROPIC_API_KEY: "fake-key", OPENAI_API_KEY: "fake-key", AWS_PROFILE: "synthetic",
+      GOOGLE_APPLICATION_CREDENTIALS: adc, GOOGLE_CLOUD_LOCATION: "example", GOOGLE_CLOUD_PROJECT: "example",
+    })) setEnv(name, value);
+    await setProviderApiKey(paths.authFile, "openai", "stored-value");
+    const builtin = await listProviderAuth(paths);
+    expect(builtin.environment).toEqual(expect.arrayContaining(["anthropic", "amazon-bedrock", "google-vertex"]));
+    expect(builtin.environment).not.toContain("openai");
+    const registry = await createHermeticModelRuntime({
+      modelsPath: paths.modelsFile, modelsStorePath: paths.modelsStoreFile, authPath: paths.authFile,
+    });
+    expect(builtin).toEqual(await listProviderAuth(paths, registry));
+    await mkdir(paths.configDir, { recursive: true });
+    await writeFile(paths.modelsFile, JSON.stringify({ providers: {
+      local: { api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", apiKey: "$FAKE_API_KEY", models: [{ id: "mock" }] },
+    } }));
+    expect((await listProviderAuth(paths)).environment).not.toContain("local");
+    setEnv("FAKE_API_KEY", "synthetic");
+    expect((await listProviderAuth(paths)).environment).toContain("local");
   });
 
   it("rejects invalid provider names and empty or multiline API keys", async () => {

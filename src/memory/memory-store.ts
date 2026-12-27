@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { appendFile, link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { withLocalQueue } from "./local-queue.js";
+import { readMarkdownFiles, readMemoryFile } from "./markdown-files.js";
 import {
   buildDeterministicSessionNoteContent,
   extractProjectedSessionsFromJsonl,
@@ -63,24 +65,6 @@ function filterDeltaLinesByExistingIds(delta: string, existingIds: ReadonlySet<s
     i += 1;
   }
   return pruned.join("\n").trim();
-}
-
-/** In-process queue: a synchronous SQLite wait must never block the holder's promise continuation. */
-const coordinationQueues = new Map<string, Promise<void>>();
-
-async function withLocalQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  const previous = coordinationQueues.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
-  const tail = previous.then(() => current);
-  coordinationQueues.set(key, tail);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (coordinationQueues.get(key) === tail) coordinationQueues.delete(key);
-  }
 }
 
 export type MemoryScope = "global" | "workspace";
@@ -336,43 +320,31 @@ export class MemoryStore {
   }
 
   async #withCoordination<T>(operation: (database: DatabaseSync) => Promise<T>): Promise<T> {
-    await mkdir(this.workspaceDir, { recursive: true });
-    return withLocalQueue(this.coordinationFile, async () => {
-      const database = new DatabaseSync(this.coordinationFile);
-      // Coordination uses one short writer transaction and does not need WAL. Changing journal mode
-      // on every concurrent opener itself requires an exclusive lock and can fail before the busy
-      // handler runs, so leave the database's stable mode alone.
-      database.exec("PRAGMA busy_timeout=30000;");
-      database.exec("CREATE TABLE IF NOT EXISTS memory_coordination (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;");
-      database.exec("INSERT OR IGNORE INTO memory_coordination(key,value) VALUES ('epoch',0),('revision',0);");
-      database.exec("BEGIN IMMEDIATE");
-      try {
-        const result = await operation(database);
-        database.exec("COMMIT");
-        return result;
-      } catch (error) {
-        try { database.exec("ROLLBACK"); } catch { /* process-level failure already wins */ }
-        throw error;
-      } finally {
-        database.close();
-      }
-    });
+    return this.#coordinate(this.coordinationFile, operation);
   }
 
   async #withGlobalCoordination<T>(operation: (database: DatabaseSync) => Promise<T>): Promise<T> {
-    await mkdir(this.globalDir, { recursive: true });
-    return withLocalQueue(this.globalCoordinationFile, async () => {
-      const database = new DatabaseSync(this.globalCoordinationFile);
-      database.exec("PRAGMA busy_timeout=30000;");
-      database.exec("CREATE TABLE IF NOT EXISTS memory_coordination (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;");
-      database.exec("INSERT OR IGNORE INTO memory_coordination(key,value) VALUES ('epoch',0),('revision',0);");
-      database.exec("BEGIN IMMEDIATE;");
+    return this.#coordinate(this.globalCoordinationFile, operation);
+  }
+
+  async #coordinate<T>(file: string, operation: (database: DatabaseSync) => Promise<T>): Promise<T> {
+    await mkdir(path.dirname(file), { recursive: true });
+    return withLocalQueue(file, async () => {
+      const database = new DatabaseSync(file);
       try {
+        // Leave the journal mode alone. Changing it on every open can take an exclusive lock
+        // before the busy handler runs, racing other sessions at startup.
+        database.exec("PRAGMA busy_timeout=30000;");
+        database.exec("CREATE TABLE IF NOT EXISTS memory_coordination (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;");
+        database.exec("INSERT OR IGNORE INTO memory_coordination(key,value) VALUES ('epoch',0),('revision',0);");
+        database.exec("BEGIN IMMEDIATE");
         const result = await operation(database);
         database.exec("COMMIT");
         return result;
       } catch (error) {
-        try { database.exec("ROLLBACK"); } catch { /* process-level failure already wins */ }
+        if (database.isTransaction) {
+          try { database.exec("ROLLBACK"); } catch { /* preserve the original error */ }
+        }
         throw error;
       } finally {
         database.close();
@@ -911,12 +883,15 @@ export class MemoryStore {
 
   async #readConsumedMarkerValidated(
     stem: string,
+    observed?: string,
   ): Promise<{ through: number; prefix: string; consolidatedRanges?: Array<[number, number]>; raw: string } | undefined> {
     let through = 0;
     let recordedPrefix: string | undefined;
     let consolidatedRanges: Array<[number, number]> | undefined;
     try {
-      const parsed = JSON.parse(await readFile(this.#consumedMarker(stem), "utf8")) as {
+      const marker = await readMemoryFile(this.#consumedMarker(stem));
+      if (!marker) return undefined;
+      const parsed = JSON.parse(marker.raw) as {
         through?: number;
         prefix?: string;
         consolidatedRanges?: unknown;
@@ -939,7 +914,7 @@ export class MemoryStore {
     // An offset only means anything against the file it was measured on. If that file was deleted,
     // truncated, or recreated under the same session id, the offset would slice into unrelated
     // content and hide all of it, so it resets instead.
-    const raw = await this.#rawForStem(stem);
+    const raw = observed ?? await this.#rawForStem(stem);
     if (raw === undefined || raw.length < through) return undefined;
     // A legacy numeric marker cannot prove that the current file is the one it measured. Adopting
     // it would authenticate a replacement and hide its prefix, so fail safe by re-reading from zero.
@@ -1422,92 +1397,39 @@ export class MemoryStore {
     for (const stem of stems) await rm(this.#declinedMarker(stem), { force: true }).catch(() => {});
   }
 
+  // Validate the cursor against the exact bytes read for this query. Reading the file a
+  // second time can pair a newer marker with an older body during consolidation.
+  async #noteOffsets(stem: string, raw: string) {
+    const recorded = (await this.#readConsumedMarkerValidated(stem, raw))?.through ?? 0;
+    const pending = raw.slice(recorded).trimStart();
+    return { recorded, pending, start: raw.length - pending.length };
+  }
+
   async listSessionNotes(): Promise<SessionNote[]> {
-    let entries: string[];
-    try {
-      entries = await readdir(this.sessionsDir);
-    } catch {
-      return [];
-    }
-    const notes: SessionNote[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith(".md")) continue;
-      const file = path.join(this.sessionsDir, entry);
-      try {
-        const [info, raw] = await Promise.all([stat(file), readFile(file, "utf8")]);
-        if (!info.isFile()) continue;
-        const stem = entry.slice(0, -3);
-        // Only the part past the consumed offset is still pending; earlier bytes are already folded
-        // into curated memory. Leading separator whitespace is skipped by moving the offset rather
-        // than by trimming the string, so every offset and hash refers to the same substring.
-        const recorded = await this.readConsumed(stem);
-        const leading = raw.slice(recorded).length - raw.slice(recorded).trimStart().length;
-        const consumed = recorded + leading;
-        const content = raw.slice(consumed);
-        if (!content.trim()) continue;
-        notes.push({ stem, content, mtimeMs: info.mtimeMs, hash: contentHash(content),
-          consumedThrough: consumed, prefix: raw.slice(0, consumed) });
-      } catch {
-        continue;
-      }
-    }
+    const notes = await readMarkdownFiles<SessionNote>(this.sessionsDir, async ({ stem, raw, mtimeMs }) => {
+      const { pending, start } = await this.#noteOffsets(stem, raw);
+      if (!pending) return [];
+      return [{ stem, content: pending, mtimeMs, hash: contentHash(pending),
+        consumedThrough: start, prefix: raw.slice(0, start) }];
+    });
     return notes.sort((left, right) => left.mtimeMs - right.mtimeMs);
   }
 
-  /**
-   * List all readable session-note slices for `MemorySearchIndex`, separating already-consumed
-   * prefixes (`consumed: true`) from pending suffixes (`consumed: false`) while preserving exact
-   * file line offsets.
-   */
+  /** Keep the archived prefix separate from the pending suffix, with original line numbers. */
   async listSessionNotesForSearch(): Promise<SearchableSessionNoteSlice[]> {
-    let entries: string[];
-    try {
-      entries = await readdir(this.sessionsDir);
-    } catch {
-      return [];
-    }
-    const slices: SearchableSessionNoteSlice[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith(".md")) continue;
-      const file = path.join(this.sessionsDir, entry);
-      try {
-        const [info, raw] = await Promise.all([stat(file), readFile(file, "utf8")]);
-        if (!info.isFile() || !raw.trim()) continue;
-        const stem = entry.slice(0, -3);
-        const recorded = await this.readConsumed(stem);
-        const leading = raw.slice(recorded).length - raw.slice(recorded).trimStart().length;
-        const consumed = recorded + leading;
-
-        if (recorded > 0) {
-          const consumedPart = raw.slice(0, recorded);
-          if (consumedPart.trim()) {
-            slices.push({
-              stem,
-              content: consumedPart,
-              mtimeMs: info.mtimeMs,
-              hash: contentHash(consumedPart),
-              consumed: true,
-              lineOffset: 0,
-            });
-          }
-        }
-
-        const pendingPart = raw.slice(consumed);
-        if (pendingPart.trim()) {
-          const prefixLines = consumed > 0 ? raw.slice(0, consumed).split(/\r?\n/).length - 1 : 0;
-          slices.push({
-            stem,
-            content: pendingPart,
-            mtimeMs: info.mtimeMs,
-            hash: contentHash(pendingPart),
-            consumed: false,
-            lineOffset: prefixLines,
-          });
-        }
-      } catch {
-        continue;
+    const slices = await readMarkdownFiles<SearchableSessionNoteSlice>(this.sessionsDir, async ({ stem, raw, mtimeMs }) => {
+      const { recorded, pending, start } = await this.#noteOffsets(stem, raw);
+      const archived = raw.slice(0, recorded);
+      const rows: SearchableSessionNoteSlice[] = [];
+      if (archived.trim()) {
+        rows.push({ stem, content: archived, mtimeMs, hash: contentHash(archived), consumed: true, lineOffset: 0 });
       }
-    }
+      if (pending) {
+        const lineOffset = start > 0 ? raw.slice(0, start).split(/\r?\n/).length - 1 : 0;
+        rows.push({ stem, content: pending, mtimeMs, hash: contentHash(pending), consumed: false, lineOffset });
+      }
+      return rows;
+    });
     return slices.sort(
       (left, right) => left.mtimeMs - right.mtimeMs || left.stem.localeCompare(right.stem) || Number(left.consumed) - Number(right.consumed),
     );
@@ -1681,30 +1603,9 @@ export class MemoryStore {
 
   async listTopics(): Promise<TopicDocument[]> {
     await this.recoverGenerations();
-    let entries: string[];
-    try {
-      entries = await readdir(this.topicsDir);
-    } catch {
-      return [];
-    }
-    const topics: TopicDocument[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith(".md")) continue;
-      const file = path.join(this.topicsDir, entry);
-      try {
-        const [info, raw] = await Promise.all([stat(file), readFile(file, "utf8")]);
-        if (!info.isFile() || !raw.trim()) continue;
-        topics.push({
-          slug: entry.slice(0, -3),
-          file,
-          content: raw.trim(),
-          mtimeMs: info.mtimeMs,
-        });
-      } catch {
-        continue;
-      }
-    }
-    return topics.sort((a, b) => a.slug.localeCompare(b.slug));
+    const topics = await readMarkdownFiles<TopicDocument>(this.topicsDir, ({ stem, raw, file, mtimeMs }) =>
+      [{ slug: stem, file, content: raw.trim(), mtimeMs }]);
+    return topics.sort((left, right) => left.slug.localeCompare(right.slug));
   }
 
   async readTopic(rawSlug: string): Promise<TopicDocument | undefined> {
